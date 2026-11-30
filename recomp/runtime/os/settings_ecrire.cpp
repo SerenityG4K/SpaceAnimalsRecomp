@@ -45,6 +45,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"language", s.language.empty() ? "auto" : s.language},
         {"vibration", std::to_string(s.vibration)},
         {"show_fps", s.show_fps ? "true" : "false"},
+        {"hide_cursor", s.hide_cursor ? "true" : "false"},
         {"frame_pacing", s.frame_pacing ? "true" : "false"},
         {"volumetric_fog", s.volumetric_fog ? "true" : "false"},
         {"mouse_speed", std::to_string(s.mouse_speed)},
