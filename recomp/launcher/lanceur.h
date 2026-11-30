@@ -95,7 +95,7 @@ enum Zone : int {
     Z_FR, Z_EN, Z_REDUIRE, Z_FERMER, Z_PARCOURIR, Z_FERMER_PAGE,
     Z_RES_G, Z_RES_D, Z_HZ_G, Z_HZ_D, Z_NATIF_G, Z_NATIF_D, Z_AFF_G, Z_AFF_D, Z_VOL_G, Z_VOL_D, Z_FOND_G, Z_FOND_D,
     Z_FILS_G, Z_FILS_D, Z_RECONSTRUIRE, Z_ANNULER, Z_JOURNAL, Z_LANGUE_G, Z_LANGUE_D,
-    Z_AFF_PLEIN, Z_AFF_FEN, Z_MAJ, Z_MAJ_AUTO_G, Z_MAJ_AUTO_D, Z_VIB_G, Z_VIB_D, Z_MENU_RAPPORT, Z_DESINSTALLER, Z_MAJ_JEU,
+    Z_AFF_PLEIN, Z_AFF_FEN, Z_MAJ, Z_MAJ_AUTO_G, Z_MAJ_AUTO_D, Z_VIB_G, Z_VIB_D, Z_CURSEUR_G, Z_CURSEUR_D, Z_MENU_RAPPORT, Z_DESINSTALLER, Z_MAJ_JEU,
     Z_PRESET_G, Z_PRESET_D,                                   // page Contrôles : préréglage du clavier
     Z_MENU_GRAPHISMES,                                        // page Graphismes (2026-11-12)
     Z_DLSS_G, Z_DLSS_D, Z_DLSSM_G, Z_DLSSM_D,                 // page Graphismes : mode et modèle du DLSS
@@ -145,6 +145,7 @@ struct ReglagesJeu {   // recomp.ini du jeu
     bool sans_bordure = true;   // plein écran sans bordure, sinon fenêtré
     std::string langue = "auto";   // langue du jeu (code de la console), auto = celle de Windows
     int vibration = 100;        // vibrations de la manette, en % (0 : aucune)
+    bool cacher_curseur = true;   // curseur de la souris caché sur l'image du jeu quand la souris ne bouge plus (hide_cursor)
     // brouillard volumétrique du moteur (volumetric_fog, page Graphismes sous Linux) : coupé, la cinématique du prologue
     // passe de 13-22 à 55-60 img/s sur le Steam Deck
     bool brouillard = true;

@@ -240,6 +240,15 @@ show_fps = false
 menu_size = medium
 )";
 
+// Apparu après la 1.2.0 (issue 76 : curseur visible au milieu de l'image en jouant à la manette)
+const char* const kCleCurseur = R"(
+; Curseur de la souris caché sur l'image du jeu après 2 secondes sans mouvement (plein écran comme fenêtré) : true
+; ou false. Un mouvement de la souris le rend.
+; Mouse cursor hidden over the game picture after 2 seconds without movement (fullscreen and windowed): true or
+; false. Moving the mouse shows it again.
+hide_cursor = true
+)";
+
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
@@ -449,6 +458,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.show_fps = b;
         else HLOG("cfg", "%s: show_fps = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "hide_cursor") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.hide_cursor = b;
+        else HLOG("cfg", "%s: hide_cursor = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "menu_size") {
         const std::string m = lower(v);
         if (m == "small" || m == "1" || m == "petit") g_settings.menu_size = 1;
@@ -528,6 +541,7 @@ void load_file(const std::string& path, bool create) {
             fputs(kCleCadence, w);
             fputs(kCleGpu, w);
             fputs(kCleSouris, w);
+            fputs(kCleCurseur, w);
             fputs(kClePerf, w);   // (sections [performance] puis [menu] : après les réglages sans section)
             fputs(kCleMenu, w);
             fclose(w);
@@ -572,6 +586,7 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("mouse_keyboard")) ajout += kCleSouris;
         if (!vues.count("staging_arena_mb")) ajout += kClePerf;
         if (!vues.count("show_fps")) ajout += kCleMenu;
+        if (!vues.count("hide_cursor")) ajout += kCleCurseur;
         if (!ajout.empty()) {
             if (FILE* w = fopen(path.c_str(), "ab")) {
                 fputs(ajout.c_str(), w);

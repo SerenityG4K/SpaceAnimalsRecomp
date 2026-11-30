@@ -767,6 +767,9 @@ void page_reglages() {
     else swprintf(v, 64, L"%d %%", g.reglages.vibration);
     selecteur(y, v, Z_VIB_G, Z_VIB_D);
     y += pas;
+    libelle(y, "reg_curseur", "reg_curseur_aide");   // curseur caché quand la souris ne bouge plus (issue 76)
+    selecteur(y, T(g.reglages.cacher_curseur ? "curseur_cache" : "curseur_visible"), Z_CURSEUR_G, Z_CURSEUR_D);
+    y += pas;
     libelle(y, "reg_fond", "reg_fond_aide");
     selecteur(y, g.fond_video ? T("fond_extraits") : T("fond_sobre"), Z_FOND_G, Z_FOND_D);
     y += pas;

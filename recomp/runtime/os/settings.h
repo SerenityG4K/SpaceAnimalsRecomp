@@ -130,6 +130,8 @@ struct Settings {
     // 2 moyen, 3 grand : sur un téléviseur, de loin).
     bool show_fps = false;
     int menu_size = 2;
+    // curseur de la souris caché sur l'image du jeu quand la souris ne bouge plus (present.cpp, issue 76)
+    bool hide_cursor = true;
     std::string file;                // fichier de réglages utilisé
 };
 
