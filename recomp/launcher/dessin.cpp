@@ -479,7 +479,7 @@ void titre(float t) {
 
 double progres_total(Construction& c) {
     static const struct { const char* id; double poids; } P[] = {
-        {"verifier", 1}, {"extraire", 2}, {"images", 2}, {"recompiler", 78}, {"lier", 3}, {"shaders", 9}, {"pipelines", 3},
+        {"verifier", 1}, {"extraire", 2}, {"images", 2}, {"recompiler", 78}, {"lier", 3}, {"shaders", 9}, {"fsr3", 2}, {"pipelines", 3},
         {"dep_verifier", 1}, {"dep_copier", 30}};   // déplacement de l'installation (deplacer.py)
     auto poids = [&](const std::string& id) {
         for (auto& p : P)
@@ -888,10 +888,12 @@ void page_graphismes() {
                                   GetFileAttributesW((dossier + L"\\amd_fidelityfx_upscaler_vk.dll").c_str()) != INVALID_FILE_ATTRIBUTES);
 #else
         // Linux : amd_fidelityfx_upscaler_vk.so fourni par le joueur (AMD ne le publie pas), sans chargeur (fsr.cpp) :
-        // le fichier choisi plus bas (fsr4_library), sinon dans les dossiers habituels
+        // le fichier choisi plus bas (fsr4_library), sinon dans les dossiers habituels ; ou le FSR 3.1 construit avec le
+        // jeu (amd_fidelityfx_vk.so, étape fsr3 de preparer.py)
         fsr_dll = !g.reglages.fsr4_lib.empty() && GetFileAttributesW(g.reglages.fsr4_lib.c_str()) != INVALID_FILE_ATTRIBUTES;
         for (const std::wstring& dossier : {g.jeu, g.jeu + L"/fsr", g.dossier_exe + L"/outils/fsr", g.recomp + L"/outils/fsr"})
-            fsr_dll = fsr_dll || GetFileAttributesW((dossier + L"/amd_fidelityfx_upscaler_vk.so").c_str()) != INVALID_FILE_ATTRIBUTES;
+            for (const wchar_t* nom : {L"/amd_fidelityfx_upscaler_vk.so", L"/amd_fidelityfx_vk.so"})
+                fsr_dll = fsr_dll || GetFileAttributesW((dossier + nom).c_str()) != INVALID_FILE_ATTRIBUTES;
 #endif
     }
     const bool fsr_sert = mode_fsr && mode == 0 && fsr_dll;   // comme le jeu : sans les fichiers d'AMD, render_scale

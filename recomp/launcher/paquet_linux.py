@@ -288,6 +288,8 @@ def sources(app):
     for f in os.listdir(os.path.join(RECOMP, "shaders")):
         if f.endswith(".py"):
             paquet.copier(os.path.join(RECOMP, "shaders", f), os.path.join(r, "shaders", f))
+    # FSR 3.1 d'AMD, construit sur le PC du joueur depuis les sources du SDK FidelityFX (étape fsr3 de preparer.py)
+    paquet.copier_arbre(os.path.join(RECOMP, "fsr3"), os.path.join(r, "fsr3"), (".py", ".h", ".cpp"))
     # (pas de maj.py ni deplacer.py : l'AppImage se remplace et se déplace d'un bloc ; désinstallation :
     # desinstaller_linux.py, bouton DÉSINSTALLER du launcher)
     for f in ("preparer.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller_linux.py"):

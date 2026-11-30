@@ -164,6 +164,16 @@ license: MIT, Copyright (C) Advanced Micro Devices, Inc. (AMD-FidelityFX-SDK-LIC
 these two libraries are in the MIT-licensed list)
 The game loads them when FSR is enabled in recomp.ini (recomp/runtime/os/fsr.cpp).
 
+On Linux, where AMD publishes no FSR library, FSR 3.1 is built on the player's PC while the game is prepared
+(recomp/fsr3/fsr3_linux.py, "fsr3" step), from the source code of the FidelityFX SDK 1.1.4, downloaded from AMD's
+repository and checked, then compiled with the bundled zig and glslang. Nothing from it is distributed with
+SpaceAnimalsRecomp.
+  https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/archive/refs/tags/v1.1.4.tar.gz
+  SHA-256 25c46398a656150397597f78d44bf7cb445e9e177dd116b309bbfdf50d50cc9f
+license: MIT, Copyright (C) 2024 Advanced Micro Devices, Inc. (the SDK's LICENSE.txt, copied next to the built library
+as build/full/fsr/AMD-FidelityFX-SDK-1.1.4-LICENSE.txt). The files in recomp/fsr3/ that replace or patch parts of it
+for Linux are part of SpaceAnimalsRecomp (GPL-3.0).
+
 
 6. NVIDIA DLSS, DLSS SDK 310.9.16 (outils/dlss/nvngx_dlss.dll)
 --------------------------------------------------------------

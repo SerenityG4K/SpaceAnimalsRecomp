@@ -64,6 +64,8 @@ EXEFS = {
     "subsdk3": "164f09d5abfc3a31df47e2665087aabbf704943286806d1a5b685de675a22cd8",
 }
 ETAPES = ["verifier", "extraire", "images", "recompiler", "lier", "shaders", "pipelines"]
+if plateforme.LINUX:   # FSR 3.1 d'AMD construit depuis ses sources (fsr3/fsr3_linux.py), avant la précompilation
+    ETAPES.insert(ETAPES.index("pipelines"), "fsr3")
 # Code dont dépend chaque étape (chemins relatifs à la racine, motifs glob) et étape dont elle reprend le résultat :
 # une étape est refaite quand ce code change, ou quand l'étape dont elle dépend a été refaite.
 DEPENDANCES = {
@@ -78,6 +80,7 @@ DEPENDANCES = {
                               "recomp/runtime/third_party/imgui/*.cpp", "recomp/runtime/third_party/imgui/*.h",
                               "recomp/runtime/third_party/imgui/backends/*"]),
     "shaders": ([], ["recomp/shaders/*.py"]),
+    "fsr3": ([], ["recomp/fsr3/*.py", "recomp/fsr3/*.h", "recomp/fsr3/*.cpp"]),
 }
 # étape refaite à chaque construction : recomp_main --precompile ne recompile que si le GPU, le pilote ou les shaders
 # ont changé (sa propre marque, pipelines.ok)
@@ -966,8 +969,26 @@ def releve_shaders(a):
     return fini
 
 
+def e_fsr3(copie, a):
+    """Linux : FSR 3.1 d'AMD, construit depuis les sources officielles du SDK FidelityFX 1.1.4 (téléchargées une fois,
+    SHA-256 vérifié) : build/full/fsr/amd_fidelityfx_vk.so, que le jeu prend sans bibliothèque FSR 4 choisie. Facultatif :
+    un échec (pas de réseau…) n'arrête pas la construction ; le FSR reste alors coupé, et l'étape est notée faite pour que
+    le launcher ne redemande pas une reconstruction à chaque démarrage (elle est refaite quand son code change)."""
+    def analyse(l):
+        if l.startswith("@progres ") or l.startswith("@info "):
+            dire(l)
+
+    try:
+        lancer([sys.executable, "-X", "utf8", os.path.join(RECOMP, "fsr3", "fsr3_linux.py"), "--sortie",
+                os.path.join(FULL, "fsr"), "--cache", os.path.join(FULL, "fsr3"), "-j", str(a.fils)], RECOMP, analyse)
+    except Echec as e:
+        dire(f"FSR 3.1 not built ({e}): the build goes on; FSR stays off unless an FSR 4 library is chosen. "
+             "Rebuilding with network access retries it.")
+        dire("@info FSR 3.1: not built (see the log)")
+
+
 FONCTIONS = {"extraire": e_extraire, "images": e_images, "recompiler": e_recompiler, "lier": e_lier,
-             "shaders": e_shaders, "pipelines": e_pipelines}
+             "shaders": e_shaders, "fsr3": e_fsr3, "pipelines": e_pipelines}
 
 
 def main():

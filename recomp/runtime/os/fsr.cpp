@@ -93,8 +93,10 @@ Etat g;
 // bibliothèque, amd_fidelityfx_upscaler_vk.so (même API à cinq fonctions que la DLL, FSR 4 compris), comme pour
 // Longshot. Pas de chargeur sous Linux : la bibliothèque est ouverte directement. D'abord le fichier choisi dans la page
 // Graphismes du launcher (recomp.ini fsr4_library), puis cherchée dans RECOMP_FSR_DIR, à côté de l'exécutable, dans
-// son sous-dossier fsr, puis dans <racine>/outils/fsr et <racine>/recomp/outils/fsr. Absente : le FSR reste coupé et
-// le jeu garde son anticrénelage.
+// son sous-dossier fsr, puis dans <racine>/outils/fsr et <racine>/recomp/outils/fsr.
+// Sans elle (2026-12-01) : le FSR 3.1 construit à la préparation du jeu depuis les sources du SDK FidelityFX 1.1.4
+// (recomp/fsr3/fsr3_linux.py), amd_fidelityfx_vk.so dans les mêmes dossiers (build/full/fsr). fsr_version = fsr3 le
+// fait passer avant la bibliothèque FSR 4. Ni l'une ni l'autre : le FSR reste coupé et le jeu garde son anticrénelage.
 std::string chemin_so;   // chemin réel (octets), pour dlopen ; g.chemin n'en garde qu'une copie pour le journal
 std::string utf8(const std::wstring& w) {
     std::string s;
@@ -108,38 +110,39 @@ const std::wstring& chercher() {
     const std::string dir = exe.empty() ? std::string(".") : exe.substr(0, exe.find_last_of('/'));
     std::string racine = dir;   // <racine>/recomp/build/full
     for (int i = 0; i < 3 && racine.find_last_of('/') != std::string::npos; i++) racine = racine.substr(0, racine.find_last_of('/'));
-    // fichier choisi dans le launcher (recomp.ini fsr4_library) : avant tout le reste
-    if (const std::string& choisi = settings().fsr4_library; !choisi.empty()) {
-        if (access(choisi.c_str(), R_OK) == 0) {
-            chemin_so = choisi;
-            g.chemin.assign(choisi.begin(), choisi.end());
-            return g.chemin;
-        }
-        HLOG("fsr", "fsr4_library = %s: file not found or not readable: looking in the usual folders", choisi.c_str());
-    }
     std::vector<std::string> dossiers;
     if (const char* e = getenv("RECOMP_FSR_DIR"); e && *e) dossiers.push_back(e);
     dossiers.push_back(dir);
     dossiers.push_back(dir + "/fsr");
     dossiers.push_back(racine + "/outils/fsr");
     dossiers.push_back(racine + "/recomp/outils/fsr");
-    for (const std::string& d : dossiers) {
-        const std::string f = d + "/amd_fidelityfx_upscaler_vk.so";
-        if (access(f.c_str(), R_OK) == 0) {
-            chemin_so = f;
-            g.chemin.assign(f.begin(), f.end());   // octets UTF-8 → caractères larges : utf8() les rend en « ? »
-            break;
-        }
+    auto trouver = [&](const char* nom) {
+        for (const std::string& d : dossiers)
+            if (const std::string f = d + "/" + nom; access(f.c_str(), R_OK) == 0) return f;
+        return std::string();
+    };
+    // FSR 4 : le fichier choisi dans le launcher (recomp.ini fsr4_library), sinon dans les dossiers habituels
+    std::string fsr4;
+    if (const std::string& choisi = settings().fsr4_library; !choisi.empty()) {
+        if (access(choisi.c_str(), R_OK) == 0) fsr4 = choisi;
+        else HLOG("fsr", "fsr4_library = %s: file not found or not readable: looking in the usual folders", choisi.c_str());
     }
+    if (fsr4.empty()) fsr4 = trouver("amd_fidelityfx_upscaler_vk.so");
+    const std::string fsr3 = trouver("amd_fidelityfx_vk.so");   // FSR 3.1 construit avec le jeu
+    if (settings().fsr_version == 3 && !fsr3.empty()) chemin_so = fsr3;
+    else chemin_so = !fsr4.empty() ? fsr4 : fsr3;
+    if (settings().fsr_version == 3 && fsr3.empty() && !fsr4.empty())
+        HLOG("fsr", "FSR 3.1 asked (fsr_version) but not built with the game: the FSR 4 library is used");
+    g.chemin.assign(chemin_so.begin(), chemin_so.end());   // octets UTF-8 → caractères larges : utf8() les rend en « ? »
     return g.chemin;
 }
 bool charger() {
     if (g.tente) return g.dll != nullptr;
     g.tente = true;
     if (chercher().empty()) {
-        HLOG("fsr", "amd_fidelityfx_upscaler_vk.so not found (AMD publishes FSR for Windows only: put a Linux build of "
-                    "it next to the game, in its fsr folder, in outils/fsr, or RECOMP_FSR_DIR): FSR off, the game keeps "
-                    "its anti-aliasing");
+        HLOG("fsr", "no FSR library: the FSR 3.1 built with the game (build/full/fsr/amd_fidelityfx_vk.so) is missing, "
+                    "and no FSR 4 library was chosen (AMD publishes FSR for Windows only): FSR off, the game keeps its "
+                    "anti-aliasing. Rebuilding the game builds FSR 3.1");
         return false;
     }
     void* m = dlopen(chemin_so.c_str(), RTLD_NOW | RTLD_LOCAL);
