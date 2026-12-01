@@ -42,6 +42,22 @@ complet, en plus
   sans_gpl    le même sans VK_EXT_graphics_pipeline_library (RECOMP_NO_GPL : GPU qui ne l'ont pas), 60 s
   lanceur     launcher de l'installation neuve : il démarre, se capture et se ferme (JOUER n'est jamais déclenché)
 
+Linux (recomp_main, lanceur et l'AppImage au lieu des .exe et du paquet Windows ; --sysroot, build/sysroot par défaut)
+  versions    lanceur.h, lanceur.rc, CHANGELOG, README (zip Windows et AppImage) : même version ; lanceur (racine) : la
+              version de lanceur.h, plus récent que ses sources
+  sauvegardes reprise vers $XDG_DATA_HOME (~/.local/share) au lieu de %APPDATA%
+  launcher    compilé contre la racine système, SDL3 à côté de lui comme dans l'AppImage ; écran simulé de 360 Hz :
+              image présentée, aucun échec d'affichage (questions de mise à jour : sans objet, pas de mise à jour)
+  desinstaller  desinstaller_linux.py (bouton DÉSINSTALLER de l'AppImage) sur de fausses installations, dossiers XDG,
+              TMPDIR et bureau d'essai (verif/essai_desinstaller_linux.py)
+  rapport     chemins, profil (/home/…), nom d'utilisateur et de machine à la façon de Linux ; lanceur.ini en UTF-8
+  paquet      AppImage (paquet_linux.py) : launcher, sources à jour, outils, SDL3, polices, licences, rien du jeu ni des
+              scripts Windows ; .deb (paquet_deb.py) si dpkg-deb est là
+  outils      bibliothèques demandées par chaque ELF de l'AppImage : fournies, ou prises au système par choix
+  precompile, deplace : comme sous Windows (Vulkan du système, /proc au lieu de tasklist)
+  sautées     deplacement et maj (le launcher Linux ne déplace pas le jeu et ne se met pas à jour : l'AppImage se
+              remplace), depot (arbre du mainteneur : recomp/depot)
+
 Les essais du jeu ont leur propre sauvegarde et leur propre journal. Ils ne commencent pas si le jeu ou le launcher est
 ouvert, et s'arrêtent si le joueur lance le jeu. Tout ce qui dérive du jeu reste dans le dossier de travail et en est
 supprimé à la fin (sauf --garder). Le rapport va dans verif/rapports/ (privé : jamais exporté). Code de sortie 1 si une
@@ -71,6 +87,11 @@ RECOMP = os.path.dirname(ICI)
 PROJET = os.path.dirname(RECOMP)
 LANCEUR = os.path.join(RECOMP, "launcher")
 FULL = os.path.join(RECOMP, "build", "full")
+sys.path.insert(0, RECOMP)
+import plateforme  # noqa: E402  (différences entre Windows et Linux)
+
+LINUX = plateforme.LINUX
+EXE = plateforme.EXE   # suffixe des exécutables : « .exe » sous Windows, rien sous Linux
 DEPOT_GITHUB = "SerenityG4K/SpaceAnimalsRecomp"
 NOM = "SpaceAnimalsRecomp"
 RAPIDES = ["versions", "python", "runtime", "sauvegardes", "launcher", "desinstaller", "rapport", "deplacement", "depot",
@@ -115,6 +136,20 @@ def fin(texte, n=15):
 
 
 def processus(nom):
+    """pids des processus de ce nom d'image (« recomp_main.exe ») ; Linux : nom de l'exécutable sans « .exe »
+    (/proc/<pid>/exe : le nom du processus, lui, peut être celui d'un fil renommé)."""
+    if LINUX:
+        nom = nom[:-4] if nom.lower().endswith(".exe") else nom
+        pids = set()
+        for p in os.listdir("/proc"):
+            if p.isdigit():
+                try:
+                    exe = os.readlink(f"/proc/{p}/exe")
+                except OSError:   # processus fini, ou d'un autre utilisateur
+                    continue
+                if os.path.basename(exe.removesuffix(" (deleted)")) == nom:
+                    pids.add(int(p))
+        return pids
     try:
         r = subprocess.run(["tasklist", "/FI", f"IMAGENAME eq {nom}", "/FO", "CSV", "/NH"], capture_output=True,
                            text=True, errors="replace")
@@ -124,7 +159,10 @@ def processus(nom):
 
 
 def memoire_validable_libre():
-    """Go validables libres (RAM + fichier d'échange) : ce que Windows peut encore réserver."""
+    """Go validables libres (RAM + fichier d'échange) : ce que Windows peut encore réserver. Linux : MemAvailable +
+    SwapFree (plateforme.memoire_libre)."""
+    if LINUX:
+        return plateforme.memoire_libre()[1]
     class Etat(ctypes.Structure):
         _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong), ("ullTotalPhys", ctypes.c_ulonglong),
                     ("ullAvailPhys", ctypes.c_ulonglong), ("ullTotalPageFile", ctypes.c_ulonglong),
@@ -138,6 +176,17 @@ def memoire_validable_libre():
 
 def gros_processus(n=3):
     """Les n processus qui occupent le plus de mémoire (nom et Mo), pour expliquer un manque de mémoire."""
+    if LINUX:
+        procs = []
+        for p in os.listdir("/proc"):
+            if p.isdigit():
+                try:
+                    with open(f"/proc/{p}/status") as f:
+                        v = dict(l.split(":", 1) for l in f if ":" in l)
+                    procs.append((int(v.get("VmRSS", "0 kB").split()[0]) // 1024, v.get("Name", "?").strip()))
+                except (OSError, ValueError):
+                    pass
+        return ", ".join(f"{nom} {mo} Mo" for mo, nom in sorted(procs, reverse=True)[:n])
     try:
         r = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace")
     except OSError:
@@ -154,7 +203,30 @@ def gros_processus(n=3):
 
 
 def vulkan():
+    if LINUX:   # chargeur Vulkan du système (le jeu le charge pareil)
+        try:
+            ctypes.CDLL("libvulkan.so.1")
+            return True
+        except OSError:
+            return False
     return os.path.exists(os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "vulkan-1.dll"))
+
+
+def python_paquet(racine):
+    """Python fourni avec le paquet installé (outils/python) : celui que lance le bouton du launcher."""
+    return os.path.join(racine, "outils", "python", *(("bin", "python3") if LINUX else ("python.exe",)))
+
+
+def ecran():
+    """Linux : un bureau où ouvrir une fenêtre (Wayland ou X11) ? Windows : toujours."""
+    return not LINUX or bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY"))
+
+
+def texte_public(nom):
+    """README.md, CHANGELOG.md… : dans recomp/depot (arbre du mainteneur, exporté par depot.py), sinon à la racine
+    (dépôt public cloné)."""
+    p = os.path.join(RECOMP, "depot", nom)
+    return p if os.path.exists(p) else os.path.join(PROJET, nom)
 
 
 def charger(chemin, nom):
@@ -257,7 +329,7 @@ def essai_jeu(full, dossier, duree, env_plus=None):
     env.update({"RECOMP_SAVE_DIR": os.path.join(dossier, "save"), "RECOMP_VOLUME": "0", "RECOMP_WINDOW": "windowed",
                 "RECOMP_AUTOPRESS": "1"})
     env.update(env_plus or {})
-    p = subprocess.Popen([os.path.join(full, "recomp_main.exe"), "--log", journal], cwd=full, env=env,
+    p = subprocess.Popen([os.path.join(full, "recomp_main" + EXE), "--log", journal], cwd=full, env=env,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     t0, raison = time.time(), "durée atteinte"
     try:
@@ -317,24 +389,32 @@ class Verif:
         a, b, c = numeros(v)
         if f"FILEVERSION {a},{b},{c},0" not in rc or f'"FileVersion", "{v}"' not in rc:
             erreurs.append("lanceur.rc : version différente")
-        ch = open(os.path.join(RECOMP, "depot", "CHANGELOG.md"), encoding="utf-8").read()
+        ch = open(texte_public("CHANGELOG.md"), encoding="utf-8").read()
         m = re.search(r"^## (\S+)", ch, re.M)
         if not m or m.group(1) != v:
             erreurs.append(f"CHANGELOG : dernière entrée {m.group(1) if m else '?'}")
-        rd = open(os.path.join(RECOMP, "depot", "README.md"), encoding="utf-8").read()
+        rd = open(texte_public("README.md"), encoding="utf-8").read()
         if f"{NOM}-{v}-windows.zip" not in rd:
             erreurs.append("README : le paquet à télécharger n'est pas celui de cette version")
-        exe = os.path.join(PROJET, "lanceur.exe")
+        if f"{NOM}-{v}-x86_64.AppImage" not in rd:
+            erreurs.append("README : l'AppImage à télécharger n'est pas celle de cette version")
+        nom_exe = "lanceur" + EXE
+        exe = os.path.join(PROJET, nom_exe)
         if not os.path.exists(exe):
-            erreurs.append("lanceur.exe absent de la racine (construire.py)")
+            erreurs.append(f"{nom_exe} absent de la racine (construire.py)")
         else:
-            fv = version_fichier(exe)
+            # Linux : pas de ressource de version ; la version de secours de lanceur.h (L"…", wchar_t de 4 octets)
+            # est dans l'exécutable
+            if LINUX:
+                fv = v if f"{v}\0".encode("utf-32-le") in open(exe, "rb").read() else "autre"
+            else:
+                fv = version_fichier(exe)
             if fv != v:
-                erreurs.append(f"lanceur.exe : version {fv} (à recompiler : construire.py)")
+                erreurs.append(f"{nom_exe} : version {fv} (à recompiler : construire.py)")
             sources = [os.path.join(LANCEUR, f) for f in os.listdir(LANCEUR) if f.endswith((".cpp", ".h", ".rc"))]
             recente = max(sources, key=os.path.getmtime)
             if os.path.getmtime(recente) > os.path.getmtime(exe):
-                erreurs.append(f"lanceur.exe plus ancien que {os.path.basename(recente)} (à recompiler : construire.py)")
+                erreurs.append(f"{nom_exe} plus ancien que {os.path.basename(recente)} (à recompiler : construire.py)")
         if erreurs:
             raise Echec("; ".join(erreurs))
         return f"version {v} partout"
@@ -360,13 +440,13 @@ class Verif:
     def runtime(self):
         full = os.path.join(self.t, "installation_deplacee", "recomp", "build", "full")
         os.makedirs(full, exist_ok=True)
-        exe = os.path.join(full, "recomp_main.exe")
+        exe = os.path.join(full, "recomp_main" + EXE)
         code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(RECOMP, "link.py"), "--out", exe], cwd=RECOMP)
         if code or not os.path.exists(exe):
             raise Echec("link.py :\n" + fin(sortie, 30))
         avert = len(re.findall(r"warning:", sortie))
         self.etat["exe"] = exe
-        return f"recomp_main.exe d'essai lié ({os.path.getsize(exe) / 1e6:.0f} Mo), {avert} avertissement(s)"
+        return f"recomp_main{EXE} d'essai lié ({os.path.getsize(exe) / 1e6:.0f} Mo), {avert} avertissement(s)"
 
     def sauvegardes(self):
         exe = self.etat.get("exe")
@@ -382,7 +462,9 @@ class Verif:
         contenu = {"save_game_data.save": os.urandom(40000), os.path.join("sous", "b.bin"): os.urandom(123)}
         for n, c in contenu.items():
             open(os.path.join(ancien, n), "wb").write(c)
-        env = dict(os.environ, APPDATA=appdata)
+        # dossier du profil : %APPDATA% sous Windows, $XDG_DATA_HOME sous Linux (svc_fs.cpp, save_root)
+        var = "XDG_DATA_HOME" if LINUX else "APPDATA"
+        env = dict(os.environ, **{var: appdata})
         env.pop("RECOMP_SAVE_DIR", None)
         erreurs = []
 
@@ -414,8 +496,8 @@ class Verif:
         # copies de secours (sauvegardes.py), avec ces dossiers d'essai
         sv = charger(os.path.join(LANCEUR, "sauvegardes.py"), "verif_sauvegardes")
         sv.ANCIEN = ancien
-        vrai = os.environ.get("APPDATA")
-        os.environ["APPDATA"] = appdata
+        vrai = os.environ.get(var)
+        os.environ[var] = appdata
         try:
             notes = []
             avant = (sv.empreinte(nouveau), sv.empreinte(ancien))
@@ -437,20 +519,25 @@ class Verif:
                 erreurs.append("ancien dossier modifié par les copies de secours")
         finally:
             if vrai is None:
-                os.environ.pop("APPDATA", None)
+                os.environ.pop(var, None)
             else:
-                os.environ["APPDATA"] = vrai
+                os.environ[var] = vrai
         shutil.rmtree(ancien, ignore_errors=True)
         shutil.rmtree(base, ignore_errors=True)
         if erreurs:
             raise Echec("\n".join(erreurs))
-        return ("reprise de l'ancien dossier vers %APPDATA% identique, ancien intact ; copies de secours identiques, sans "
+        return (f"reprise de l'ancien dossier vers {'$XDG_DATA_HOME' if LINUX else '%APPDATA%'} identique, ancien "
+                "intact ; copies de secours identiques, sans "
                 f"doublon, {sv.A_GARDER} gardées")
 
     def launcher(self):
-        out = os.path.join(self.t, "lanceur_essai.exe")
-        code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(LANCEUR, "construire.py"), "--out", out],
-                              cwd=LANCEUR)
+        out = os.path.join(self.t, "lanceur_essai" + EXE)
+        cmd = [sys.executable, "-X", "utf8", os.path.join(LANCEUR, "construire.py"), "--out", out]
+        if LINUX:   # compilé contre la racine système (glibc 2.31, SDL3, cairo, pango : sysroot_linux.py)
+            if not self.a.sysroot:
+                raise Saute("pas de racine système (--sysroot ; build/sysroot par défaut : sysroot_linux.py)")
+            cmd += ["--sysroot", self.a.sysroot]
+        code, sortie = lancer(cmd, cwd=LANCEUR)
         if code or not os.path.exists(out):
             raise Echec("construire.py :\n" + fin(sortie, 30))
         avert = len(re.findall(r"warning:", sortie))
@@ -463,6 +550,18 @@ class Verif:
         if processus("lanceur.exe"):
             os.remove(out)
             return "compilé sans avertissement ; affichage non essayé (un launcher est ouvert)"
+        if not ecran():
+            os.remove(out)
+            return "compilé sans avertissement ; affichage non essayé (pas de bureau : ni WAYLAND_DISPLAY ni DISPLAY)"
+        lib = os.path.join(self.t, "lib")
+        if LINUX:   # SDL3 à côté du launcher (RUNPATH $ORIGIN/lib), comme dans l'AppImage : jamais celle du système
+            shutil.rmtree(lib, ignore_errors=True)
+            os.makedirs(lib)
+            for d in ("usr/local/lib", "usr/lib/x86_64-linux-gnu"):
+                sdl = os.path.join(self.a.sysroot, d, "libSDL3.so.0")
+                if os.path.exists(sdl):
+                    shutil.copy2(os.path.realpath(sdl), os.path.join(lib, "libSDL3.so.0"))
+                    break
         journal, image = os.path.join(self.t, "lanceur.log"), os.path.join(self.t, "lanceur_360hz.png")
         for f in (journal, image):
             if os.path.exists(f):
@@ -473,13 +572,17 @@ class Verif:
         try:
             code, sortie = lancer([out], cwd=self.t, env=env, timeout=60)
         except subprocess.TimeoutExpired:
-            subprocess.run(["taskkill", "/F", "/IM", os.path.basename(out)], capture_output=True)
+            if not LINUX:   # (sous Linux, subprocess.run l'a déjà tué)
+                subprocess.run(["taskkill", "/F", "/IM", os.path.basename(out)], capture_output=True)
             raise Echec("launcher d'essai : pas fermé seul en 60 s")
         texte = open(journal, encoding="utf-8", errors="replace").read() if os.path.exists(journal) else ""
         erreurs = []
         if code:
             erreurs.append(f"launcher d'essai : code {code}")
-        if "screen 360 Hz, one frame every 4 refresh" not in texte:
+        if LINUX:   # cairo et SDL : 60 images par seconde quel que soit l'écran (l'issue n° 12 est propre à DXGI)
+            if "screen 360 Hz, 60 frames per second" not in texte:
+                erreurs.append("launcher d'essai : pas de ligne « display: … screen 360 Hz, 60 frames per second »")
+        elif "screen 360 Hz, one frame every 4 refresh" not in texte:
             erreurs.append("launcher d'essai : pas de ligne « display: … screen 360 Hz, one frame every 4 refresh(es) »")
         if " failed" in texte or "not recreated" in texte:
             erreurs.append("launcher d'essai : échec d'affichage dans son journal")
@@ -490,7 +593,9 @@ class Verif:
         # Mises à jour au choix du joueur : dans un faux paquet jetable, le launcher ouvre ses vraies questions (nouvelle
         # version disponible, jeu à refaire) et l'essai y répond oui ou non (verif/essai_choix_maj.py).
         choix = "choix des mises à jour non essayé (pas de copie du jeu : --copie)"
-        if self.a.copie and os.path.exists(self.a.copie):
+        if LINUX:   # l'AppImage se remplace : le launcher ne propose pas de mise à jour (lanceur.cpp, g.paquet)
+            choix = "choix des mises à jour : sans objet sous Linux (l'AppImage se remplace, pas de mise à jour)"
+        elif self.a.copie and os.path.exists(self.a.copie):
             code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(ICI, "essai_choix_maj.py"), out, self.a.copie],
                                   timeout=600)
             if code:
@@ -499,19 +604,24 @@ class Verif:
         for f in (out, journal, image, os.path.join(self.t, "lanceur.ini")):
             if os.path.exists(f):
                 os.remove(f)
+        if LINUX:
+            shutil.rmtree(lib, ignore_errors=True)
         return "compilé sans avertissement ; écran simulé de 360 Hz : image présentée, aucun échec d'affichage ; " + choix
 
     def desinstaller(self):
+        # Linux : desinstaller_linux.py (AppImage, bouton DÉSINSTALLER), avec ses propres faux dossiers XDG
+        essai = "essai_desinstaller_linux.py" if LINUX else "essai_desinstaller.py"
         travail = os.path.join(self.t, "sar_verif_desinstaller")
-        code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(ICI, "essai_desinstaller.py"), LANCEUR, travail],
-                              timeout=300)
+        code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(ICI, essai), LANCEUR, travail], timeout=300)
         shutil.rmtree(travail, ignore_errors=True)
         if code or "tout passe" not in sortie:
-            raise Echec("essai_desinstaller.py :\n" + fin(sortie, 30))
+            raise Echec(f"{essai} :\n" + fin(sortie, 30))
         return f"{len(re.findall(r'conditions', sortie))} scénarios : nettoyage, désinstallation, copie du jeu gardée, refus"
 
     def deplacement(self):
         """Emplacement du jeu (issue n° 14) : deplacer.py sur de fausses installations."""
+        if LINUX:
+            raise Saute("Windows seulement : sous Linux, le launcher ne déplace pas le jeu (l'AppImage se déplace d'un bloc)")
         travail = os.path.join(self.t, "sar_verif_deplacement")
         code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(ICI, "essai_deplacement.py"), LANCEUR, travail],
                               timeout=300)
@@ -529,9 +639,12 @@ class Verif:
         if code or "tout passe" not in sortie:
             raise Echec("essai_rapport.py :\n" + fin(sortie, 30))
         m = re.search(r"(\d+) noms privés cherchés", sortie)
-        return f"fausse installation : {m.group(1) if m else '?'} noms privés absents du zip, lanceur.ini UTF-16 lisible"
+        return (f"fausse installation : {m.group(1) if m else '?'} noms privés absents du zip, lanceur.ini "
+                f"{'' if LINUX else 'UTF-16 '}lisible")
 
     def depot(self):
+        if not os.path.isdir(os.path.join(RECOMP, "depot")):
+            raise Saute("arbre du mainteneur seulement (recomp/depot absent : dépôt public cloné)")
         out = os.path.join(self.t, "depot")
         shutil.rmtree(out, ignore_errors=True)
         code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(LANCEUR, "depot.py"), out], cwd=LANCEUR)
@@ -546,6 +659,8 @@ class Verif:
         return f"{n} fichiers exportés, aucun interdit"
 
     def paquet(self):
+        if LINUX:
+            return self._paquet_linux()
         out = os.path.join(self.t, "paquet")
         shutil.rmtree(out, ignore_errors=True)
         code, sortie = lancer([sys.executable, "-X", "utf8", os.path.join(LANCEUR, "paquet.py"), out, "--garder"],
@@ -601,7 +716,130 @@ class Verif:
         return (f"complet {os.path.getsize(complet) / 1e6:.0f} Mo, mise à jour {os.path.getsize(maj) / 1e6:.0f} Mo, "
                 f"{len(noms_c)} fichiers")
 
+    def _paquet_linux(self):
+        """AppImage (paquet_linux.py) : launcher, sources, outils, polices, SDL3 ; rien du jeu. Le contenu (AppDir) est
+        gardé pour la vérification « outils » ; le cache des téléchargements reste d'une vérification à l'autre."""
+        if not self.a.sysroot:
+            raise Saute("pas de racine système (--sysroot ; build/sysroot par défaut : sysroot_linux.py)")
+        out = os.path.join(self.t, "paquet_linux")
+        cmd = [sys.executable, "-X", "utf8", os.path.join(LANCEUR, "paquet_linux.py"), out, "--sysroot", self.a.sysroot,
+               "--garder"]
+        mp4 = os.path.join(LANCEUR, "extraits")
+        avec_extraits = bool(glob.glob(os.path.join(glob.escape(mp4), "extrait_*.mp4")))
+        if avec_extraits:
+            cmd += ["--extraits", mp4]
+        code, sortie = lancer(cmd, cwd=LANCEUR, timeout=3600)
+        if code:
+            raise Echec("paquet_linux.py :\n" + fin(sortie))
+        v = self.v
+        image = os.path.join(out, f"{NOM}-{v}-x86_64.AppImage")
+        appdir = os.path.join(out, "AppDir")
+        app = os.path.join(appdir, "app")
+        erreurs = []
+
+        def doit(base, rel, present=True):
+            if os.path.lexists(os.path.join(base, rel)) != present:
+                erreurs.append(("absent : " if present else "présent : ") + os.path.relpath(os.path.join(base, rel), appdir))
+        if not os.path.exists(image):
+            erreurs.append(f"absente : {os.path.basename(image)}")
+        for rel in ("AppRun", "spaceanimalsrecomp.desktop", ".DirIcon", "outils/python/bin/python3", "outils/zig/zig",
+                    "outils/zig/c++", "outils/glslang/bin/glslang", "outils/sdl3/lib/libSDL3.so.0",
+                    "outils/sdl3/include/SDL3/SDL.h", "outils/LISEZMOI.txt"):
+            doit(appdir, rel)
+        doit(appdir, "outils/_archives", False)
+        for rel in ("lanceur", "lanceur.png", ".paquet", "THIRD_PARTY_NOTICES.txt", "recomp/VERSION", "recomp/fullbuild.py",
+                    "recomp/plateforme.py", "recomp/link.py", "recomp/lots.txt", "recomp/hooks.txt",
+                    "recomp/launcher/preparer.py", "recomp/launcher/outils.py", "recomp/launcher/rapport.py",
+                    "recomp/launcher/sauvegardes.py", "recomp/launcher/desinstaller_linux.py", "tools/nup.py",
+                    "tools/nso.py", "polices/Barlow-Regular.ttf", "polices/OFL.txt", "lib/libSDL3.so.0",
+                    "lib/libdecor/libdecor-cairo.so", "lib/libdecor/LICENSE.txt"):
+            doit(app, rel)
+        # scripts du paquet Windows : l'AppImage ne se met pas à jour et ne se déplace pas (lanceur.cpp, g.paquet)
+        for rel in ("lanceur.exe", "uninstall.bat", "recomp/launcher/maj.py", "recomp/launcher/deplacer.py",
+                    "recomp/launcher/desinstaller.py"):
+            doit(app, rel, False)
+        if not glob.glob(os.path.join(glob.escape(appdir), "outils", "dlss", "libnvidia-ngx-dlss.so*")):
+            erreurs.append("absent : outils/dlss/libnvidia-ngx-dlss.so*")
+        licences = {f for f in os.listdir(os.path.join(RECOMP, "licences"))
+                    if f.endswith(".txt") and f != "THIRD_PARTY_NOTICES.txt"}
+        if os.path.isdir(os.path.join(app, "LICENCES")) and set(os.listdir(os.path.join(app, "LICENCES"))) != licences:
+            erreurs.append("LICENCES : pas exactement les textes de recomp/licences")
+        if avec_extraits and not glob.glob(os.path.join(glob.escape(app), "recomp", "launcher", "extraits", "extrait_*.mpg")):
+            erreurs.append("aucun extrait du fond du launcher (MPEG-1)")
+        if os.path.exists(os.path.join(app, ".paquet")) and \
+                not open(os.path.join(app, ".paquet"), encoding="utf-8").read().startswith(v + " "):
+            erreurs.append(".paquet : version absente (AppRun ne recopierait pas app/)")
+        if os.path.exists(os.path.join(app, "lanceur")) and \
+                f"{v}\0".encode("utf-32-le") not in open(os.path.join(app, "lanceur"), "rb").read():
+            erreurs.append("lanceur : pas la version de lanceur.h")
+        # sources de l'AppImage = sources du projet (écrits par paquet_linux.py, sans fichier source : launcher compilé,
+        # icône, empreinte, polices, bibliothèques, licences, extraits convertis)
+        faits = ("lanceur", "lanceur.png", ".paquet", "polices/", "lib/", "LICENCES/", "THIRD_PARTY_NOTICES.txt",
+                 "recomp/launcher/extraits/")
+        for rel, h in arbre(app).items():
+            if rel.startswith(faits):
+                continue
+            src = os.path.join(PROJET, rel)
+            if not os.path.exists(src) or empreinte(src) != h:
+                erreurs.append(f"différent des sources : {rel}")
+        if erreurs:
+            raise Echec("\n".join(erreurs[:30]))
+        self.etat.update(appdir=appdir, appimage=image)
+        deb = ""
+        if shutil.which("dpkg-deb"):   # paquet .deb : le contenu de l'AppDir (Debian, Ubuntu, Mint…)
+            code, sortie_deb = lancer([sys.executable, "-X", "utf8", os.path.join(LANCEUR, "paquet_deb.py"), out],
+                                      cwd=LANCEUR, timeout=1800)
+            debs = glob.glob(os.path.join(glob.escape(out), f"spaceanimalsrecomp_{v}_*.deb"))
+            if code or not debs:
+                raise Echec("paquet_deb.py :\n" + fin(sortie_deb))
+            deb = f", .deb {os.path.getsize(debs[0]) / 1e6:.0f} Mo"
+        else:
+            deb = ", .deb non fait (pas de dpkg-deb)"
+        return (f"AppImage {os.path.getsize(image) / 1e6:.0f} Mo{deb}, {len(arbre(app))} fichiers dans app/, "
+                f"{'avec' if avec_extraits else 'sans'} extraits")
+
+    def _outils_linux(self):
+        """Toute bibliothèque demandée par un ELF de l'AppImage (launcher, SDL3, Python, zig, glslang, DLSS) est fournie
+        à côté de lui, ou prise au système par choix (paquet_linux.SYSTEME, glibc)."""
+        appdir = self.etat.get("appdir")
+        if not appdir:
+            raise Saute("pas d'AppImage (vérification « paquet » non faite)")
+        if not shutil.which("readelf"):
+            raise Saute("readelf absent (binutils)")
+        pl = charger(os.path.join(LANCEUR, "paquet_linux.py"), "verif_paquet_linux")
+        # module cairo de libdecor : chargé par la libdecor du bureau (que SDL charge), ses dépendances sont celles de
+        # tout bureau Wayland (paquet_linux.py, fournir_libs)
+        BUREAU_LIBDECOR = {"libdecor-0.so.0", "libwayland-client.so.0", "libwayland-cursor.so.0", "libdbus-1.so.3"}
+        glibc = {"libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.so.0", "librt.so.1", "libutil.so.1",
+                 "libresolv.so.2", "libcrypt.so.1", "ld-linux-x86-64.so.2"}
+        elfs, noms = [], set()
+        for r, _, fs in os.walk(appdir):
+            for f in fs:
+                p = os.path.join(r, f)
+                noms.add(f)
+                if not os.path.islink(p):
+                    with open(p, "rb") as e:
+                        if e.read(4) == b"\x7fELF":
+                            elfs.append(p)
+        orphelins = {}
+        for p in elfs:
+            for n in pl.besoins(p):
+                if "/" in n:   # chemin (Python : « $ORIGIN/../lib/libpython3.13.so.1.0 ») : ce fichier-là
+                    if os.path.exists(os.path.normpath(n.replace("$ORIGIN", os.path.dirname(p)))):
+                        continue
+                elif n in noms or n in pl.SYSTEME or n in glibc:
+                    continue
+                elif p.endswith("libdecor-cairo.so") and n in BUREAU_LIBDECOR:
+                    continue
+                orphelins.setdefault(n, []).append(os.path.relpath(p, appdir))
+        if orphelins:
+            raise Echec("\n".join(f"bibliothèque introuvable : {n} (demandée par {', '.join(sorted(q)[:3])}"
+                                  f"{'…' if len(q) > 3 else ''})" for n, q in sorted(orphelins.items())))
+        return f"{len(elfs)} ELF : bibliothèques demandées toutes fournies ou prises au système par choix (SYSTEME, glibc)"
+
     def outils(self):
+        if LINUX:
+            return self._outils_linux()
         p = self.etat.get("paquet")
         if not p:
             raise Saute("pas de paquet (vérification « paquet » non faite)")
@@ -649,6 +887,8 @@ class Verif:
         return rel["tag_name"], asset
 
     def maj(self):
+        if LINUX:
+            raise Saute("Windows seulement : sous Linux, l'AppImage se remplace (pas de mise à jour par le launcher)")
         if not self.etat.get("maj"):
             raise Saute("pas d'archive de mise à jour (vérification « paquet » non faite)")
         tag, asset = self._derniere_release()
@@ -869,14 +1109,15 @@ class Verif:
         racine = os.path.dirname(os.path.dirname(os.path.dirname(full)))
         os.makedirs(os.path.join(racine, "work"), exist_ok=True)
         lignes = []
+        ancien = "/AncienDossierSFR/" if LINUX else "C:\\AncienDossierSFR\\"   # installation d'avant le déplacement
         for l in open(os.path.join(FULL, "manifest.txt"), encoding="utf-8"):
             p = l.split()
             if len(p) >= 6 and p[0] not in ("nup", "romfs") and not p[0].startswith("#"):
                 image = " ".join(p[5:])
                 shutil.copy2(image, os.path.join(racine, "work", os.path.basename(image)))
-                l = " ".join(p[:5]) + " " + "C:\\AncienDossierSFR\\work\\" + os.path.basename(image) + "\n"
+                l = " ".join(p[:5]) + " " + ancien + "work" + ancien[-1] + os.path.basename(image) + "\n"
             elif p and p[0] == "nup":
-                l = "nup C:\\AncienDossierSFR\\" + os.path.basename(" ".join(p[1:])) + "\n"
+                l = "nup " + ancien + os.path.basename(" ".join(p[1:])) + "\n"
             lignes.append(l)
         open(os.path.join(full, "manifest.txt"), "w", encoding="utf-8").writelines(lignes)
         texte, raison = essai_jeu(full, os.path.join(self.t, "essai_deplace"), 60, {"RECOMP_NUP": self.a.copie})
@@ -893,7 +1134,71 @@ class Verif:
         return f"images et copie retrouvées ; {b['images']} images en 60 s, 0 shader absent"
 
     # -- complet
+    def _neuve_linux(self):
+        """AppImage installée comme chez un joueur : image extraite (à la place de l'image montée, qui disparaîtrait
+        avec AppRun), son AppRun lancé avec un XDG_DATA_HOME d'essai à espaces et crochets (il y copie app/, relie
+        outils/ et démarre le launcher, qui se capture et se ferme), puis la construction complète par le Python fourni,
+        comme le bouton du launcher. Les caches de zig vont dans un XDG_CACHE_HOME d'essai."""
+        image = self.etat.get("appimage")
+        if not image:
+            raise Saute("pas d'AppImage (vérification « paquet » non faite)")
+        if not self.a.copie:
+            raise Saute("copie du jeu (.nup) introuvable : --copie")
+        base = os.path.join(self.t, "installation [neuve]")
+        shutil.rmtree(base, ignore_errors=True)
+        os.makedirs(base)
+        code, sortie = lancer([image, "--appimage-extract"], cwd=base, timeout=600)
+        montee = os.path.join(base, "squashfs-root")
+        if code or not os.path.exists(os.path.join(montee, "AppRun")):
+            raise Echec("AppImage non extraite :\n" + fin(sortie))
+        env = {k: v for k, v in os.environ.items()
+               if not k.startswith(("XDG_DATA_HOME", "XDG_CACHE_HOME", "LANCEUR_", "APPIMAGE", "RECOMP_", "LIBDECOR_"))}
+        env.update({"XDG_DATA_HOME": os.path.join(base, "données [x] y"), "XDG_CACHE_HOME": os.path.join(base, "cache")})
+        racine = os.path.join(env["XDG_DATA_HOME"], "SpaceAnimalsRecomp", "app")
+        erreurs = []
+        if ecran():   # premier lancement : AppRun installe, le launcher démarre et se ferme
+            png = os.path.join(self.t, "neuve_lanceur.png")
+            try:   # APPIMAGE : AppRun pose aussi l'entrée de menu et l'icône (dans le XDG_DATA_HOME d'essai)
+                lancer([os.path.join(montee, "AppRun")], cwd=base, timeout=60,
+                       env=dict(env, APPIMAGE=image, LANCEUR_CAPTURE=png, LANCEUR_CAPTURE_T="3",
+                                LANCEUR_CAPTURE_QUITTER="1"))
+            except subprocess.TimeoutExpired:
+                erreurs.append("premier lancement : le launcher ne s'est pas fermé après sa capture")
+            entree = os.path.join(env["XDG_DATA_HOME"], "applications", "spaceanimalsrecomp.desktop")
+            if not os.path.exists(entree) or f'Exec="{image}"' not in open(entree, encoding="utf-8").read():
+                erreurs.append("AppRun : entrée de menu absente ou qui ne mène pas à l'AppImage")
+            if not os.path.exists(png) or os.path.getsize(png) < 50000:
+                erreurs.append("premier lancement : pas de capture du launcher")
+        else:   # sans bureau : ce que fait AppRun avant de lancer le launcher
+            shutil.copytree(os.path.join(montee, "app"), racine, symlinks=True)
+            os.symlink(os.path.join(montee, "outils"), os.path.join(racine, "outils"))
+        if not os.path.exists(os.path.join(racine, "lanceur")):
+            raise Echec("AppRun n'a pas installé app/ dans XDG_DATA_HOME\n" + "\n".join(erreurs))
+        if os.path.realpath(os.path.join(racine, "outils")) != os.path.realpath(os.path.join(montee, "outils")):
+            erreurs.append("outils/ n'est pas relié à l'image")
+        journal = os.path.join(self.t, "neuve_preparation.log")
+        t0 = time.time()
+        with open(journal, "w", encoding="utf-8") as j:
+            r = subprocess.run([python_paquet(racine), "-u", os.path.join(racine, "recomp", "launcher", "preparer.py"),
+                                "--copie", self.a.copie], cwd=racine, env=env, stdout=j, stderr=subprocess.STDOUT)
+        texte = open(journal, encoding="utf-8", errors="replace").read()
+        if r.returncode or "@fini" not in texte:
+            raise Echec(f"preparer.py : code {r.returncode}\n" + fin("\n".join(l for l in texte.splitlines()
+                                                                          if not l.startswith("@progres")), 25))
+        if "extraits" in "".join(l for l in texte.splitlines() if l.startswith(("@etapes", "@etape ", "@saute"))):
+            erreurs.append("la construction parle encore d'une étape « extraits »")
+        m = re.search(r"shader survey: (\d+) created", texte)
+        if not m:
+            erreurs.append("relevé des shaders absent")
+        if erreurs:
+            raise Echec("\n".join(erreurs))
+        self.etat.update(neuve=racine, neuve_env=env, neuve_apprun=os.path.join(montee, "AppRun"))
+        return (f"construite en {(time.time() - t0) / 60:.0f} min par le Python et le zig de l'AppImage, dans un "
+                f"XDG_DATA_HOME à espaces et crochets ; relevé : {m.group(1)} shaders créés par le jeu")
+
     def neuve(self):
+        if LINUX:
+            return self._neuve_linux()
         complet = self.etat.get("complet")
         if not complet:
             raise Saute("pas de paquet (vérification « paquet » non faite)")
@@ -961,7 +1266,7 @@ class Verif:
         journal = os.path.join(self.t, "regeneration.log")
         t0 = time.time()
         with open(journal, "w", encoding="utf-8") as j:
-            r = subprocess.run([os.path.join(racine, "outils", "python", "python.exe"), "-u",
+            r = subprocess.run([python_paquet(racine), "-u",
                                 os.path.join(racine, "recomp", "launcher", "preparer.py"), "--copie", self.a.copie,
                                 "--etapes", "verifier,recompiler", "--forcer"],
                                cwd=racine, env=self.etat["neuve_env"], stdout=j, stderr=subprocess.STDOUT)
@@ -1011,10 +1316,13 @@ class Verif:
         b = bilan_jeu(texte)
         if b["images"] < 7000 or b["absents"] or b["ignores"] or b["inconnus"] or b["plantage"]:
             raise Echec(f"{b} ({raison})\n" + fin(texte))
-        if not b["textures"] or not b["a_la_demande"] or not b["rendus"]:
+        # Linux : données des textures jamais rendues au système (mem_release sans effet, memory.cpp) : rien à attendre
+        if not b["textures"] or not b["a_la_demande"] or (not b["rendus"] and not LINUX):
             raise Echec(f"économies de mémoire inactives sur une installation neuve : {b} ({raison})\n" + fin(texte))
-        return (f"{b['images']} images en 150 s ; 0 shader inconnu ou absent ; 0 dessin ignoré ; {b['rendus']} Mo de "
-                "textures rendus à Windows, shaders préparés à la demande")
+        rendus = "textures jamais rendues au système (pas encore sous Linux)" if LINUX else \
+            f"{b['rendus']} Mo de textures rendus à Windows"
+        return (f"{b['images']} images en 150 s ; 0 shader inconnu ou absent ; 0 dessin ignoré ; {rendus}, shaders "
+                "préparés à la demande")
 
     def sans_gpl(self):
         racine = self.etat.get("neuve")
@@ -1033,11 +1341,18 @@ class Verif:
             raise Saute("pas d'installation neuve")
         if processus("lanceur.exe"):
             raise Saute("un launcher est ouvert")
+        if not ecran():
+            raise Saute("pas de bureau (ni WAYLAND_DISPLAY ni DISPLAY)")
         png = os.path.join(self.t, "lanceur.png")
         if os.path.exists(png):
             os.remove(png)
-        env = dict(os.environ, LANCEUR_CAPTURE=png, LANCEUR_CAPTURE_T="6", LANCEUR_CAPTURE_QUITTER="1")
-        p = subprocess.Popen([os.path.join(racine, "lanceur.exe")], cwd=racine, env=env)
+        if LINUX:   # par AppRun, comme le menu des applications : SDL3 et libdecor de l'AppImage
+            env = dict(self.etat["neuve_env"], LANCEUR_CAPTURE=png, LANCEUR_CAPTURE_T="6", LANCEUR_CAPTURE_QUITTER="1")
+            cmd = [self.etat["neuve_apprun"]]
+        else:
+            env = dict(os.environ, LANCEUR_CAPTURE=png, LANCEUR_CAPTURE_T="6", LANCEUR_CAPTURE_QUITTER="1")
+            cmd = [os.path.join(racine, "lanceur.exe")]
+        p = subprocess.Popen(cmd, cwd=racine, env=env)
         try:
             code = p.wait(40)
         except subprocess.TimeoutExpired:
@@ -1058,7 +1373,12 @@ def main():
     ap.add_argument("--copie", default=None, help="copie du jeu (.nup) ; par défaut un .nup à la racine du projet")
     ap.add_argument("--seulement", default="", help="liste de vérifications (noms ci-dessus)")
     ap.add_argument("--garder", action="store_true", help="garder le dossier de travail (dont des fichiers dérivés du jeu)")
+    ap.add_argument("--sysroot", default=None,
+                    help="Linux : racine système du launcher et de l'AppImage (sysroot_linux.py) ; par défaut build/sysroot")
     a = ap.parse_args()
+    if LINUX and not a.sysroot and os.path.isdir(os.path.join(PROJET, "build", "sysroot")):
+        a.sysroot = os.path.join(PROJET, "build", "sysroot")
+    a.sysroot = os.path.abspath(a.sysroot) if a.sysroot else None
     if not a.copie:
         nups = glob.glob(os.path.join(PROJET, "*.nup"))
         a.copie = nups[0] if nups else None
@@ -1090,6 +1410,12 @@ def main():
         for d in ("installation_deplacee", "installation [neuve]", "programdata", "essai_deplace", "essai_jeu",
                   "essai_sans_gpl", "paquet", "maj", "depot"):
             shutil.rmtree(os.path.join(v.t, d), ignore_errors=True)
+        if LINUX:   # AppImage et son contenu ; le cache des téléchargements (paquet_linux/cache) reste
+            for d in ("AppDir", "deb"):
+                shutil.rmtree(os.path.join(v.t, "paquet_linux", d), ignore_errors=True)
+            for f in glob.glob(os.path.join(glob.escape(os.path.join(v.t, "paquet_linux")), "*.AppImage")) + \
+                    glob.glob(os.path.join(glob.escape(os.path.join(v.t, "paquet_linux")), "*.deb")):
+                os.remove(f)
     rapports = os.path.join(ICI, "rapports")
     os.makedirs(rapports, exist_ok=True)
     nom = time.strftime("%Y-%m-%d_%H%M") + f"_{v.v}_{a.niveau}.md"

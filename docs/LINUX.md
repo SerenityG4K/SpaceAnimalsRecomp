@@ -62,6 +62,16 @@ shows the icon of the active application. UNINSTALL removes both.
 
 Launcher only: `python3 recomp/launcher/construire.py --sysroot <sysroot>` (writes `lanceur` at the root).
 
+Checks before a pull request: `recomp/outils/python/bin/python3 recomp/verif/verifier.py rapide` (bundled Python: the
+system's doesn't always have `zstandard`), plus `--sysroot` if the system root isn't `build/sysroot`. On Linux they
+check what the Linux version does: `recomp_main` and `lanceur` (built against the system root, SDL3 next to it as in
+the AppImage), saves in `$XDG_DATA_HOME`, `desinstaller_linux.py` on fake installs (test XDG folders), the bug report
+with Linux paths, the AppImage (contents, sources up to date, libraries asked for by each ELF), and the `.deb` if
+`dpkg-deb` is there. `complet` installs the AppImage like a player (its `AppRun`, a test `XDG_DATA_HOME` with spaces
+and brackets), builds it with its own Python and zig, then runs the installed game and launcher. Skipped on Linux:
+`deplacement` and `maj` (the Linux launcher doesn't move the game or update itself), `depot` (maintainer's tree). The
+launcher and game windows open briefly during the tests.
+
 ## Known limitations
 
 - Updating and moving from the launcher: disabled (the AppImage is replaced as a whole). Uninstalling goes through

@@ -16,5 +16,7 @@ lanceur.ini
 maj/
 *.log
 dist/
+# rapports de verifier.py (privés : chemins de la machine)
+recomp/verif/rapports/
 __pycache__/
 *.pyc

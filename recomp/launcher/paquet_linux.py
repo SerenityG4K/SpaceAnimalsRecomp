@@ -303,6 +303,13 @@ def sources(app):
 
 def outils(dest, sr, cache):
     import plateforme
+    # archives d'une AppImage précédente (cache) : outils.py les reprend après vérification de leur SHA-256, sans les
+    # retélécharger (≈ 150 Mo à chaque AppImage jusqu'ici ; verifier.py en fait une à chaque vérification)
+    gardees = os.path.join(cache, "archives")
+    if os.path.isdir(gardees):
+        os.makedirs(os.path.join(dest, "_archives"), exist_ok=True)
+        for f in os.listdir(gardees):
+            shutil.copy2(os.path.join(gardees, f), os.path.join(dest, "_archives", f))
     subprocess.run([sys.executable, os.path.join(LANCEUR, "outils.py"), "--dest", dest, "--garder-archives"], check=True)
     # archives gardées dans le cache, pas dans l'AppImage
     arch = os.path.join(dest, "_archives")

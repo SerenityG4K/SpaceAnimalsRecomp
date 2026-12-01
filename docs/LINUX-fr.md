@@ -61,6 +61,16 @@ comme sous Windows, et le dock montre celle de l'application active. DÉSINSTALL
 
 Pour le launcher seul : `python3 recomp/launcher/construire.py --sysroot <sysroot>` (écrit `lanceur` à la racine).
 
+Vérifications avant une PR : `recomp/outils/python/bin/python3 recomp/verif/verifier.py rapide` (Python fourni :
+celui du système n'a pas toujours `zstandard`), `--sysroot` si la racine système n'est pas `build/sysroot`. Sous Linux,
+elles visent ce que fait la version Linux : `recomp_main` et `lanceur` (compilé contre la racine système, SDL3 à côté de
+lui comme dans l'AppImage), sauvegardes dans `$XDG_DATA_HOME`, `desinstaller_linux.py` sur de fausses installations
+(dossiers XDG d'essai), rapport de bug avec des chemins Linux, l'AppImage (contenu, sources à jour, bibliothèques
+demandées par chaque ELF), le `.deb` si `dpkg-deb` est là. `complet` installe l'AppImage comme chez un joueur (son
+`AppRun`, un `XDG_DATA_HOME` d'essai à espaces et crochets), la construit par son Python et son zig, puis lance le jeu et
+le launcher installés. Sautées sous Linux : `deplacement` et `maj` (le launcher Linux ne déplace pas le jeu et ne se met
+pas à jour), `depot` (arbre du mainteneur). Les fenêtres du launcher et du jeu s'ouvrent brièvement pendant les essais.
+
 ## Limites connues
 
 - Mise à jour et déplacement depuis le launcher : désactivés (l'AppImage se remplace d'un bloc). La désinstallation passe

@@ -57,7 +57,9 @@ std::vector<uint8_t> g_vpx;
 ID2D1Bitmap1* g_bm_titre = nullptr;   // titre rendu une fois pour sa lueur
 float g_titre_dpi = 0;
 ID2D1BitmapBrush* g_trame = nullptr;
-UINT g_sync = 1;
+#ifdef _WIN32
+UINT g_sync = 1;   // balayages par image pour Present (DXGI) ; Linux : cairo et SDL, sans objet
+#endif
 HWND g_hwnd = nullptr;
 
 struct ZoneR { D2D1_RECT_F r; int id; };
