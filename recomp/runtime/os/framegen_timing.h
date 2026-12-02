@@ -102,6 +102,28 @@ inline bool expired(const Output& output, int64_t now, const Pair (&slots)[pair_
     return false;
 }
 
+// Réduire le travail lorsque les images calculées manquent leurs créneaux.
+class GenerationBackoff {
+public:
+    bool direct(int64_t now) const { return now < until_; }
+    void overloaded(int64_t now) { pause(now, 100000000); }
+    bool missed(int64_t now) {
+        if (direct(now) || ++misses_ < 4) return false;
+        pause(now, 200000000);
+        return true;
+    }
+    void generated() { misses_ = 0; }
+
+private:
+    void pause(int64_t now, int64_t duration) {
+        until_ = now + duration;
+        misses_ = 0;
+    }
+
+    int misses_ = 0;
+    int64_t until_ = 0;
+};
+
 inline int auto_capacity(double hz) {
     return static_cast<int>(std::clamp(std::ceil(hz / 30.0), 2.0, 4.0));
 }
@@ -119,6 +141,7 @@ public:
             return batch;
         }
         if (!(hz > 0)) hz = 60;
+        if (mode == 1) now = std::max(now, virtual_vblank);
         const int64_t delta = now - previous_;
         const bool reset = !previous_ || !continuous || delta <= 0 || delta > 100000000 || hz != hz_;
         const int64_t last = previous_;
@@ -158,6 +181,24 @@ public:
             batch.add(endpoint ? 1.0 : double(time - last) / delta, time + period_);
             slot_ += step + (endpoint ? (now - slot_) / 8 : 0);
             if (endpoint) break;
+        }
+        // Même lorsque la phase du moniteur s'écarte du vblank invité,
+        // réserver la dernière sortie à l'image réelle. Si le moniteur
+        // est plus lent que le jeu, seuls les créneaux disponibles comptent.
+        if (batch.count) {
+            if (period_ < refresh - refresh / 50) {
+                batch.outputs[0] = batch.outputs[batch.count - 1];
+                batch.count = 1;
+            }
+            batch.outputs[batch.count - 1].t = 1;
+        } else if (period_ >= refresh - refresh / 50) {
+            batch.add(1, now + period_);
+            slot_ = now + step;
+        }
+        for (int i = 0; i < batch.count; ++i) {
+            auto& out = batch.outputs[i];
+            out.due = std::max(out.due, end_ + 1);
+            end_ = out.due;
         }
         return batch;
     }

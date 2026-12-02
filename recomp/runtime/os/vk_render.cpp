@@ -8949,7 +8949,8 @@ struct FramegenDisplay {
     uint64_t frame = 0, last_copy = 0;
     double hz = 0;
     int generated_capacity = 0;
-    int64_t last_source = 0, resume_at = 0;
+    int64_t last_source = 0;
+    framegen::GenerationBackoff generation_backoff;
     framegen::Pair pairs[framegen::pair_slots];
     Command commands[6];
     Command* next_command = std::begin(commands);
@@ -8958,7 +8959,7 @@ struct FramegenDisplay {
     std::thread worker;
     std::atomic<bool> failed{false}, stopping{false};
     framegen::PresentRate present_rate;
-    uint64_t skipped_late = 0, skipped_cut = 0, skipped_queue = 0;
+    uint64_t skipped_late = 0, skipped_cut = 0, skipped_queue = 0, auto_pauses = 0;
     size_t depth = 0;
 };
 
@@ -9020,16 +9021,17 @@ void framegen_failed(FramegenDisplay& d, const char* reason, VkResult result) {
 }
 
 void note_display_present(FramegenDisplay& d, bool real, int64_t now) {
+    if (!real) d.generation_backoff.generated();
     const auto sample = d.present_rate.note(real, now);
     if (!sample.seconds) return;
     if (getenv("RECOMP_PERF"))
         HLOG("framegen", "real %llu, generated %llu in %.2f s (%.1f presents/s), intervals %.2f/%.2f ms, "
-                         "skipped late %llu, cut %llu, queue %llu, max queued %zu",
+                         "skipped late %llu, cut %llu, queue %llu, auto pauses %llu, max queued %zu",
              (unsigned long long)sample.shown[0], (unsigned long long)sample.shown[1], sample.seconds, sample.fps(),
              sample.mean_interval(0), sample.mean_interval(1),
              (unsigned long long)d.skipped_late, (unsigned long long)d.skipped_cut,
-             (unsigned long long)d.skipped_queue, d.depth);
-    d.skipped_late = d.skipped_cut = d.skipped_queue = 0;
+             (unsigned long long)d.skipped_queue, (unsigned long long)d.auto_pauses, d.depth);
+    d.skipped_late = d.skipped_cut = d.skipped_queue = d.auto_pauses = 0;
     d.depth = 0;
 }
 
@@ -9084,8 +9086,11 @@ void framegen_worker(FramegenDisplay& d) {
         };
         const uint64_t done = gpu_done_serial();
         auto& command = *d.next_command;
-        if (framegen::expired(output, display_ns(), d.pairs, d.jobs, done)) {
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        if (framegen::expired(output, now_ns, d.pairs, d.jobs, done)) {
             ++d.skipped_late;
+            if (!output.real() && settings().frame_generation == 1 && d.generation_backoff.missed(now_ns))
+                ++d.auto_pauses;
             advance();
             continue;
         }
@@ -9179,7 +9184,10 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
         reset_display_jobs(d);
         return -2;
     }
-    if (d.resume_at && display_ns() < d.resume_at) return -2;
+    if (d.generation_backoff.direct(display_ns())) {
+        if (d.frame) reset_display_jobs(d);
+        return -2;
+    }
     const auto rect = framegen::source_rect(src->w, src->h, crop, !nvn::g_origin_upper_left);
     if (!rect.w || !rect.h) {
         reset_display_jobs(d);
@@ -9247,7 +9255,7 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
         // Éviter de saturer de nouveau la file au prochain rendu. Pendant
         // qu'elle se vide, présenter directement les images réelles.
         d.skipped_queue += 1 + d.jobs.size();
-        d.resume_at = now + 100000000;
+        d.generation_backoff.overloaded(now);
         reset_display_jobs(d);
         return -2;
     }

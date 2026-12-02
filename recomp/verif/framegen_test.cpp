@@ -129,9 +129,10 @@ void timing_test() {
             }
         }
         const std::string title = "Auto " + std::to_string(c.fps) + " FPS at " + std::to_string(c.hz) + " Hz";
-        expect(deadlines && std::abs(total-c.output) <= 1 && (!c.jitter || (real == total && real == 60)),
+        const int expected_real = std::min(c.fps, c.hz ? c.hz : 60);
+        expect(deadlines && std::abs(total-c.output) <= 1 && std::abs(real-expected_real) <= (c.hz < c.fps && c.hz ? 1 : 0),
                title.c_str(), std::to_string(total) + " outputs, " + std::to_string(real) + " real",
-               (std::to_string(c.output) + " outputs within one slot").c_str());
+               (std::to_string(c.output) + " outputs within one slot, " + std::to_string(expected_real) + " real").c_str());
     }
     fg::Timing scheduler;
     int64_t last = 0, now = start;
@@ -152,6 +153,64 @@ void timing_test() {
         expect(increasing && std::abs(count-c.requested) <= 1, "Auto rate/monitor change",
                std::to_string(count), ("increasing deadlines and " + std::to_string(c.requested) + " outputs").c_str());
     }
+}
+
+void auto_overload_test() {
+    constexpr int64_t start = 1000000000, period = 16666667;
+    fg::Timing timing;
+    int reals = 0, generated = 0, expired_reals = 0;
+    int64_t previous = 0;
+    bool order = true;
+    fg::Pair queue[fg::pair_slots];
+    const std::deque<int> waiting{0};
+    for (int frame = 0; frame <= 60; ++frame) {
+        // Décalage plus grand que la tolérance du créneau par rapport au vblank.
+        const int64_t now = start + frame*period + (frame >= 6 ? 3700000 : 0);
+        const auto batch = timing.next(1, now, period, 119.88, frame != 0);
+        order &= batch.count && batch.outputs[batch.count-1].real() && batch.outputs[0].due > previous;
+        if (!batch.count) continue;
+        previous = batch.outputs[batch.count-1].due;
+        if (!frame) continue;
+        for (int i = 0; i < batch.count; ++i) {
+            const auto& out = batch.outputs[i];
+            const bool dropped = fg::expired(out, out.due + 6500000, queue, waiting, 0);
+            if (out.real()) ++reals, expired_reals += dropped;
+            else generated += dropped;
+        }
+    }
+    expect(order && reals == 60 && expired_reals == 0 && generated >= 58 && generated <= 62,
+           "Auto on 119.88 Hz after a phase shift and late GPU output",
+           std::to_string(reals) + " real outputs, " + std::to_string(generated) + " generated outputs dropped",
+           "60 real outputs preserved with bounded synthesis");
+
+    timing.reset();
+    bool paced = true;
+    previous = 0;
+    for (int frame = 0; frame <= 60; ++frame) {
+        const int64_t vblank = start + frame*period;
+        const int64_t jitter = (frame%2 ? 500000 : 6500000);
+        const auto batch = timing.next(1, vblank-jitter, period, 119.88, frame != 0, vblank);
+        paced &= batch.count == (frame ? 2 : 1) && batch.outputs[batch.count-1].real();
+        for (int i = 0; i < batch.count; ++i) {
+            const int64_t due = batch.outputs[i].due;
+            if (previous) paced &= std::abs(due-previous-8333333) < 250000;
+            previous = due;
+        }
+    }
+    expect(paced, "Auto uses virtual vblank across source jitter", paced ? "even cadence" : "unstable cadence",
+           "one generated and one real within 0.25 ms of an 8.33 ms interval");
+
+    fg::GenerationBackoff backoff;
+    bool early = false;
+    for (int i = 0; i < 3; ++i) early |= backoff.missed(start + i*period);
+    backoff.generated();
+    for (int i = 3; i < 6; ++i) early |= backoff.missed(start + i*period);
+    const auto pause = start + 6*period;
+    const bool triggered = backoff.missed(pause);
+    expect(!early && triggered && backoff.direct(pause) && backoff.direct(pause+199000000)
+               && !backoff.missed(pause+100000000) && !backoff.direct(pause+200000000),
+           "Auto overload backoff", "direct during a 200 ms pause, then resume",
+           "four consecutive misses trigger a bounded pause");
 }
 
 namespace {
@@ -284,6 +343,7 @@ int main(int argc, char** argv) {
         timing_test();
         queue_test();
         present_rate_test();
+        auto_overload_test();
         resource_test();
         return 0;
     }
