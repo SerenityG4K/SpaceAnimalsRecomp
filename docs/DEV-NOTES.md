@@ -4263,3 +4263,6 @@ Run `python recomp/verif/essai_framegen.py` for the fake-clock, resource and set
 `--vulkan` for offscreen shader readback. Set `RECOMP_PERF=1` in the game to log real and generated
 presents, skips and queue depth. Present FPS measures accepted Vulkan presents. Measure displayed FPS
 from display timing or capture when checking pacing.
+`RECOMP_FRAMEGEN_SWAPCHAIN_IMAGES=4` requests a fourth swapchain image when frame generation is enabled.
+Compare with the default three using the same scene. Check the actual image count in the swapchain log
+and compare WSI retries, full queue events and GPU retries.

@@ -667,7 +667,10 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
                                                              : VkExtent2D{(uint32_t)rc.right, (uint32_t)rc.bottom};
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = g.surf;
-    ci.minImageCount = framegen::window_image_count(caps.minImageCount, caps.maxImageCount, settings().frame_generation != 0);
+    const char* framegen_images = getenv("RECOMP_FRAMEGEN_SWAPCHAIN_IMAGES");
+    const bool spare = framegen_images && !strcmp(framegen_images, "4");
+    ci.minImageCount = framegen::window_image_count(caps.minImageCount, caps.maxImageCount,
+                                                    settings().frame_generation != 0, spare);
     ci.imageFormat = sf.format;
     ci.imageColorSpace = sf.colorSpace;
     ci.imageExtent = ext;

@@ -4118,3 +4118,6 @@ Lancer `python recomp/verif/essai_framegen.py` pour vérifier la cadence, les re
 Ajouter `--vulkan` pour relire les images calculées hors écran. En jeu, `RECOMP_PERF=1` journalise les
 présentations réelles et générées, les omissions et la taille de la file. Le compteur de présentation
 mesure les appels acceptés par Vulkan. Pour vérifier la cadence à l’écran, mesurer les images affichées.
+`RECOMP_FRAMEGEN_SWAPCHAIN_IMAGES=4` demande une quatrième image de swapchain si la génération est activée.
+Comparer à la valeur par défaut de trois dans la même scène. Vérifier le nombre d’images obtenu au journal
+et comparer les tentatives WSI, les files pleines et les attentes GPU.

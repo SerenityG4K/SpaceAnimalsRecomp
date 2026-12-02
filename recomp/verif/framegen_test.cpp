@@ -163,6 +163,12 @@ void display_capacity_test() {
            "swapchain image count", std::to_string(off) + ", " + std::to_string(ready) + ", " + std::to_string(limited),
            "Off uses 2, framegen uses 3 within surface limits");
 
+    const auto spare = fg::window_image_count(2, 0, true, true);
+    const auto capped = fg::window_image_count(2, 3, true, true);
+    expect(spare == 4 && capped == 3 && fg::window_image_count(2, 0, false, true) == 2,
+           "optional fourth swapchain image", std::to_string(spare) + ", " + std::to_string(capped),
+           "4 when supported, 3 when capped, 2 with framegen Off");
+
     constexpr int64_t period = 16666667;
     const int64_t start = 1000000000;
     bool bounded = true;

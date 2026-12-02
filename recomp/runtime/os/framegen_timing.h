@@ -11,8 +11,8 @@ inline constexpr int max_outputs = 4;
 inline constexpr int pair_slots = 3;
 // Trois images pour laisser le compositeur libérer la précédente
 // pendant que la suivante est préparée. Vulkan emploie zéro pour « sans plafond ».
-inline uint32_t window_image_count(uint32_t minimum, uint32_t maximum, bool generation) {
-    const uint32_t wanted = std::max(minimum, generation ? 3u : 2u);
+inline uint32_t window_image_count(uint32_t minimum, uint32_t maximum, bool generation, bool spare = false) {
+    const uint32_t wanted = std::max(minimum, generation ? (spare ? 4u : 3u) : 2u);
     return maximum ? std::min(wanted, maximum) : wanted;
 }
 
