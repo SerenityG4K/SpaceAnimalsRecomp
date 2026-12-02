@@ -9,6 +9,13 @@ namespace hos::framegen {
 
 inline constexpr int max_outputs = 4;
 inline constexpr int pair_slots = 3;
+// Trois images pour laisser le compositeur libérer la précédente
+// pendant que la suivante est préparée. Vulkan emploie zéro pour « sans plafond ».
+inline uint32_t window_image_count(uint32_t minimum, uint32_t maximum, bool generation) {
+    const uint32_t wanted = std::max(minimum, generation ? 3u : 2u);
+    return maximum ? std::min(wanted, maximum) : wanted;
+}
+
 struct Output {
     double t;
     int64_t due;
@@ -141,6 +148,9 @@ public:
             return batch;
         }
         if (!(hz > 0)) hz = 60;
+        // Le jeu peut rendre plusieurs images avant son écran virtuel.
+        // Ne pas cumuler cette avance avec toute la latence du pacer hôte.
+        virtual_vblank = std::min(virtual_vblank, now + initial_period);
         if (mode == 1) now = std::max(now, virtual_vblank);
         const int64_t delta = now - previous_;
         const bool reset = !previous_ || !continuous || delta <= 0 || delta > 100000000 || hz != hz_;

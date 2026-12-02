@@ -155,6 +155,35 @@ void timing_test() {
     }
 }
 
+void display_capacity_test() {
+    const auto off = fg::window_image_count(2, 0, false);
+    const auto ready = fg::window_image_count(2, 0, true);
+    const auto limited = fg::window_image_count(2, 2, true);
+    expect(off == 2 && ready == 3 && limited == 2 && fg::window_image_count(4, 8, true) == 4,
+           "swapchain image count", std::to_string(off) + ", " + std::to_string(ready) + ", " + std::to_string(limited),
+           "Off uses 2, framegen uses 3 within surface limits");
+
+    constexpr int64_t period = 16666667;
+    const int64_t start = 1000000000;
+    bool bounded = true;
+    for (int mode : {1,2,3,4}) {
+        fg::Timing timing;
+        int64_t previous = 0;
+        for (int i = 0; i < 60; ++i) {
+            const int64_t now = start + i * period;
+            // L'invité a planifié plus de deux vblanks d'avance.
+            const auto job = timing.next(mode, now, period, 120, i != 0, now + 3*period);
+            bounded &= job.count && job.outputs[job.count-1].due <= now + 2*period;
+            for (int j = 0; j < job.count; ++j) {
+                bounded &= job.outputs[j].due > previous;
+                previous = job.outputs[j].due;
+            }
+        }
+    }
+    expect(bounded, "virtual vblank queue lookahead", bounded ? "bounded" : "too much lookahead",
+           "no queued deadline beyond two base frame intervals");
+}
+
 void auto_overload_test() {
     constexpr int64_t start = 1000000000, period = 16666667;
     fg::Timing timing;
@@ -344,6 +373,7 @@ int main(int argc, char** argv) {
         queue_test();
         present_rate_test();
         auto_overload_test();
+        display_capacity_test();
         resource_test();
         return 0;
     }

@@ -667,7 +667,7 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
                                                              : VkExtent2D{(uint32_t)rc.right, (uint32_t)rc.bottom};
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = g.surf;
-    ci.minImageCount = std::max(caps.minImageCount, 2u);
+    ci.minImageCount = framegen::window_image_count(caps.minImageCount, caps.maxImageCount, settings().frame_generation != 0);
     ci.imageFormat = sf.format;
     ci.imageColorSpace = sf.colorSpace;
     ci.imageExtent = ext;
@@ -724,7 +724,8 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
         HLOG("vk", "display %ux%u at %u Hz; present modes:%s", (unsigned)dm.dmPelsWidth, (unsigned)dm.dmPelsHeight,
              (unsigned)dm.dmDisplayFrequency, m.c_str());
     }
-    HLOG("vk", "swapchain %ux%u, %u images, format %d", ext.width, ext.height, n, (int)sf.format);
+    HLOG("vk", "swapchain %ux%u, %u images (%u requested), format %d, present mode %s", ext.width, ext.height, n,
+         ci.minImageCount, (int)sf.format, ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : "FIFO");
     return true;
 }
 
@@ -8960,6 +8961,7 @@ struct FramegenDisplay {
     std::atomic<bool> failed{false}, stopping{false};
     framegen::PresentRate present_rate;
     uint64_t skipped_late = 0, skipped_cut = 0, skipped_queue = 0, auto_pauses = 0;
+    uint64_t queue_full = 0, acquire_retries = 0, gpu_retries = 0;
     size_t depth = 0;
 };
 
@@ -9026,12 +9028,15 @@ void note_display_present(FramegenDisplay& d, bool real, int64_t now) {
     if (!sample.seconds) return;
     if (getenv("RECOMP_PERF"))
         HLOG("framegen", "real %llu, generated %llu in %.2f s (%.1f presents/s), intervals %.2f/%.2f ms, "
-                         "skipped late %llu, cut %llu, queue %llu, auto pauses %llu, max queued %zu",
+                         "skipped late %llu, cut %llu, queue %llu, auto pauses %llu, max queued %zu; "
+                         "queue full %llu, WSI retries %llu, GPU retries %llu",
              (unsigned long long)sample.shown[0], (unsigned long long)sample.shown[1], sample.seconds, sample.fps(),
              sample.mean_interval(0), sample.mean_interval(1),
              (unsigned long long)d.skipped_late, (unsigned long long)d.skipped_cut,
-             (unsigned long long)d.skipped_queue, (unsigned long long)d.auto_pauses, d.depth);
+             (unsigned long long)d.skipped_queue, (unsigned long long)d.auto_pauses, d.depth,
+             (unsigned long long)d.queue_full, (unsigned long long)d.acquire_retries, (unsigned long long)d.gpu_retries);
     d.skipped_late = d.skipped_cut = d.skipped_queue = d.auto_pauses = 0;
+    d.queue_full = d.acquire_retries = d.gpu_retries = 0;
     d.depth = 0;
 }
 
@@ -9095,6 +9100,7 @@ void framegen_worker(FramegenDisplay& d) {
             continue;
         }
         if (done < job.producer || done < command.serial) {
+            ++d.gpu_retries;
             d.wake.wait_for(lock, std::chrono::microseconds(500));
             continue;
         }
@@ -9119,6 +9125,7 @@ void framegen_worker(FramegenDisplay& d) {
         uint32_t image = 0;
         r = vkAcquireNextImageKHR(g.dev, g.sc, 0, command.acquired, VK_NULL_HANDLE, &image);
         if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+            ++d.acquire_retries;
             d.wake.wait_for(lock, std::chrono::microseconds(500));
             continue;
         }
@@ -9254,6 +9261,7 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
     if (index < 0) {
         // Éviter de saturer de nouveau la file au prochain rendu. Pendant
         // qu'elle se vide, présenter directement les images réelles.
+        ++d.queue_full;
         d.skipped_queue += 1 + d.jobs.size();
         d.generation_backoff.overloaded(now);
         reset_display_jobs(d);
