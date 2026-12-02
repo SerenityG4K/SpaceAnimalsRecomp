@@ -133,6 +133,12 @@ const char* const kCleRendu = R"(
 fast_rendering = true
 )";
 
+constexpr auto kCleFramegen = R"(
+; Génération d’images : off, auto, 2x, 3x ou 4x (au prochain lancement).
+; Frame generation: off, auto, 2x, 3x or 4x (applies on restart).
+frame_generation = off
+)";
+
 // Apparu en 1.2.0 (cadence régulière, 2026-11-19, issue n° 41)
 const char* const kCleCadence = R"(
 ; Cadence régulière : true ou false. true : chaque image est montrée à heure fixe (toutes les 16,7 ms à 60 Hz), comme
@@ -354,6 +360,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         else if (m == "ultra_perf" || m == "ultraperformance") g_settings.fsr = 5;
         else HLOG("cfg", "%s: fsr = '%s' invalid (off, native, quality, balanced, performance, ultra_performance): ignored",
                   src, v.c_str());
+    } else if (k == "frame_generation") {
+        int mode = framegen::parse_mode(lower(v));
+        if (mode >= 0) g_settings.frame_generation = mode;
+        else HLOG("cfg", "%s: frame_generation = '%s' invalid (off, auto, 2x, 3x, 4x): ignored", src, v.c_str());
     } else if (k == "fsr_version") {
         const std::string m = lower(v);
         if (m == "auto" || m.empty()) g_settings.fsr_version = 0;
@@ -519,6 +529,7 @@ void load_file(const std::string& path, bool create) {
             fputs(kCleFroides, w);
             fputs(kCleDlss, w);
             fputs(kCleFsr, w);
+            fputs(kCleFramegen, w);
             fputs(kCleRendu, w);
             fputs(kCleCadence, w);
             fputs(kCleGpu, w);
@@ -561,6 +572,7 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("cold_page_release")) ajout += kCleFroides;
         if (!vues.count("dlss")) ajout += kCleDlss;
         if (!vues.count("fsr")) ajout += kCleFsr;
+        if (!vues.count("frame_generation")) ajout += kCleFramegen;
         if (!vues.count("fast_rendering")) ajout += kCleRendu;
         if (!vues.count("frame_pacing")) ajout += kCleCadence;
         if (!vues.count("gpu")) ajout += kCleGpu;
@@ -705,6 +717,7 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_DLSS")) apply("dlss", e, "RECOMP_DLSS");
     if (const char* e = getenv("RECOMP_DLSS_MODEL")) apply("dlss_model", e, "RECOMP_DLSS_MODEL");
     if (const char* e = getenv("RECOMP_FSR")) apply("fsr", e, "RECOMP_FSR");
+    if (const char* e = getenv("RECOMP_FRAME_GENERATION")) apply("frame_generation", e, "RECOMP_FRAME_GENERATION");
     if (const char* e = getenv("RECOMP_FSR_VERSION")) apply("fsr_version", e, "RECOMP_FSR_VERSION");
     if (const char* e = getenv("RECOMP_FSR_SHARPNESS")) apply("fsr_sharpness", e, "RECOMP_FSR_SHARPNESS");
     if (const char* e = getenv("RECOMP_GPU")) apply("gpu", e, "RECOMP_GPU");
@@ -762,6 +775,7 @@ void settings_init(int argc, char** argv) {
         HLOG("cfg", "AMD FSR requested: %s, version %s, sharpening %d %%", modes[s.fsr],
              s.fsr_version == 3 ? "FSR 3.1" : s.fsr_version == 4 ? "FSR 4" : "automatic", s.fsr_sharpness);
     }
+    HLOG("cfg", "frame generation requested: %s", framegen::modes[s.frame_generation]);
     if (s.gpu != "auto") HLOG("cfg", "graphics card requested: '%s'", s.gpu.c_str());
     if (s.mouse_keyboard) {
         auto nom = [](int8_t b) { return b < 0 ? "none" : kNomsActions[b]; };

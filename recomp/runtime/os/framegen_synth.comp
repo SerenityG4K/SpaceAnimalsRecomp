@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D previous_color;
+layout(binding=1) uniform sampler2D current_color;
+layout(binding=2) uniform sampler2D flow;
+layout(binding=3, rgba16f) uniform writeonly image2D output_image;
+layout(binding=4, std430) readonly buffer Scene { uint cut; };
+layout(push_constant) uniform Parameters { float t; uint reset; };
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 size = imageSize(output_image);
+    if (any(greaterThanEqual(p, size)) || cut != 0) return;
+    vec2 point = vec2(p)+0.5;
+    vec2 flow_extent = vec2(textureSize(flow,0))*16;
+    vec2 motion = textureLod(flow,point/flow_extent,0).xy;
+    vec3 a = textureLod(previous_color,(point-t*motion)/vec2(size),0).rgb;
+    vec3 b = textureLod(current_color,(point+(1-t)*motion)/vec2(size),0).rgb;
+    imageStore(output_image,p,vec4(mix(a,b,t),1));
+}

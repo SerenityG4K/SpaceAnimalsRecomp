@@ -12,6 +12,8 @@
 // du FSR, compteur d'images, taille du menu (settings_vivants) ; il écrit aussi les autres dans recomp.ini, pour le
 // lancement suivant (settings_enregistrer).
 #pragma once
+#include "framegen_modes.h"
+
 #include <cstdint>
 #include <string>
 #include <utility>
@@ -40,6 +42,7 @@ struct Settings {
     // FSR 4 sur les cartes AMD qui le proposent, sinon FSR 3.1), 3 ou 4 imposé.
     int fsr = 0;
     int fsr_version = 0;
+    int frame_generation = 0;   // 0 non, 1 auto, 2 à 4 : multiplicateur de présentation
     int fsr_sharpness = 0;   // netteté ajoutée par le FSR (passe RCAS), en % : 0 aucune (par défaut) à 100
     // Carte graphique (clé gpu, écrite par la page Graphismes du launcher ; RECOMP_GPU pour les essais) : « auto », ou
     // un texte contenu dans le nom de la carte voulue (le launcher écrit le nom complet). Choix dans vk_render.cpp

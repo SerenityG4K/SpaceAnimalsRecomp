@@ -64,6 +64,8 @@ const Texte TEXTES[] = {
      "Size of the picture the game draws. Auto: your screen's."},
     {"hz", "Images par seconde", "Frames per second"},
     {"hz_aide", "Cadence du jeu. 90 et 120 ne sont pas encore stables.", "The game's frame rate. 90 and 120 are not stable yet."},
+    {"game_fps", "FPS jeu", "Game FPS"},
+    {"present_fps", "FPS présentés", "Present FPS"},
     {"cadence", "Cadence régulière", "Frame pacing"},
     {"cadence_aide", "Chaque image est montrée à un instant fixe, pour un défilement régulier. À désactiver si l'image saccade.",
      "Each frame is shown at a fixed instant, for smooth scrolling. Turn it off if the picture stutters."},
@@ -112,6 +114,9 @@ const Texte TEXTES[] = {
      "Qualité à Ultra perf. : mise à l'échelle expérimentale.",
      "Replaces the game's anti-aliasing, on any graphics card. No effect when DLSS is used (NVIDIA RTX card). Quality to "
      "Ultra Perf.: experimental upscaling."},
+    {"frame_generation", "Génération d’images", "Frame generation"},
+    {"frame_generation_aide", "Pour écran rapide. Environ une image de retard, bavures possibles sur le HUD.",
+                              "For high refresh displays. Adds about one game frame of latency and may smear the game HUD."},
     {"fsr_version", "Version FSR", "FSR version"},
     {"auto", "Auto", "Auto"},
     {"fsr_version_aide", "Auto : FSR 4 sur les cartes AMD qui le proposent, sinon FSR 3.1.",
@@ -270,6 +275,7 @@ struct Choix {
     int dlss = 0;          // Settings::dlss
     int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5
     int fsr = 0;           // Settings::fsr
+    int frame_generation = 0;
     int fsr_version = 0;   // 0 auto, 1 FSR 3.1, 2 FSR 4
     int nettete = 0;       // 0 à 100
     int carte = 0;         // 0 automatique, puis les cartes de g_cartes
@@ -309,6 +315,7 @@ Choix choix_de(const Settings& s) {
     c.dlss = std::clamp(s.dlss, 0, 5);
     c.dlss_modele = s.dlss_modele == 2;
     c.fsr = std::clamp(s.fsr, 0, 5);
+    c.frame_generation = s.frame_generation;
     c.fsr_version = s.fsr_version == 3 ? 1 : s.fsr_version == 4 ? 2 : 0;
     c.nettete = std::clamp(s.fsr_sharpness, 0, 100);
     if (s.gpu != "auto")   // comme le jeu (vk_render.cpp, choisir_carte) : la première carte dont le nom le contient
@@ -332,6 +339,7 @@ void vers(const Choix& c, Settings& s) {
     s.dlss = c.dlss;
     s.dlss_modele = c.dlss_modele ? 2 : 1;
     s.fsr = c.fsr;
+    s.frame_generation = c.frame_generation;
     s.fsr_version = c.fsr_version == 1 ? 3 : c.fsr_version == 2 ? 4 : 0;
     s.fsr_sharpness = c.nettete;
     s.gpu = c.carte >= 1 && c.carte <= (int)g_cartes.size() ? g_cartes[c.carte - 1] : "auto";
@@ -427,6 +435,11 @@ void lignes_init() {
     choix(V_GRAPHISMES, "brouillard", &Choix::brouillard, 1, tx_oui_non, true, "volumetric_fog");
 #endif
     choix(V_GRAPHISMES, "fsr", &Choix::fsr, 5, tx_fsr, true, "fsr");
+    choix(V_GRAPHISMES, "frame_generation", &Choix::frame_generation, 4, [](int v) -> std::string {
+        if (v == 0) return T("non");
+        if (v == 1) return T("auto");
+        return std::to_string(v) + "×";
+    }, true, "frame_generation");
     choix(V_GRAPHISMES, "fsr_version", &Choix::fsr_version, 2, tx_fsr_version, true, "fsr_version");
     curseur(V_GRAPHISMES, "nettete", &Choix::nettete, 10, tx_nettete, "fsr_sharpness", ap_nettete);
     choix(V_GRAPHISMES, "carte", &Choix::carte, (int)g_cartes.size(), tx_carte, true, "gpu");
@@ -1057,8 +1070,12 @@ void dessiner_menu(ui::Ctx& c) {
 void dessiner_compteur(ui::Ctx& c) {
     using namespace ui;
     const float s = c.s, px = 17 * s;
-    char t[32];
-    snprintf(t, sizeof t, "%.0f FPS", hote::images_par_seconde());
+    char t[96];
+    if (settings().frame_generation)
+        snprintf(t, sizeof t, "%s %.0f  |  %s %.0f", T("game_fps"), hote::images_par_seconde(),
+                 T("present_fps"), hote::present_fps());
+    else
+        snprintf(t, sizeof t, "%.0f FPS", hote::images_par_seconde());
     const ImVec2 tt = taille_de(c.f.gras, px, t);
     const float m = 12 * s, pad_x = 9 * s, hh = px + 10 * s;
     const ImVec2 b(c.w - m, m + hh), a(b.x - tt.x - 2 * pad_x, m);

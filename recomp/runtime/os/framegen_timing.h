@@ -1,0 +1,126 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <deque>
+
+namespace hos::framegen {
+
+inline constexpr int max_outputs = 4;
+inline constexpr int pair_slots = 3;
+struct Output {
+    double t;
+    int64_t due;
+    bool real() const { return t == 1.0; }
+};
+struct Schedule {
+    std::array<Output, max_outputs> outputs{};
+    int count = 0;
+    void add(double t, int64_t due) { outputs[count++] = {t, due}; }
+};
+
+struct Pair {
+    Schedule schedule;
+    uint64_t producer = 0, retired = 0;
+    int next = 0;
+    bool pending = false;
+};
+
+inline void release_front(Pair (&slots)[pair_slots], std::deque<int>& waiting) {
+    slots[waiting.front()].pending = false;
+    waiting.pop_front();
+}
+
+// Autorisé uniquement après l'écriture ET la dernière lecture du GPU.
+inline int reserve_pair(Pair (&slots)[pair_slots], std::deque<int>& waiting, uint64_t done,
+                        uint64_t& discarded) {
+    for (;;) {
+        for (int i = 0; i < pair_slots; ++i)
+            if (!slots[i].pending && done >= std::max(slots[i].producer, slots[i].retired)) return i;
+        if (waiting.empty()) return -1;
+        ++discarded;
+        release_front(slots, waiting);
+    }
+}
+
+inline bool expired(const Output& output, int64_t now, const Pair (&slots)[pair_slots],
+                    const std::deque<int>& waiting, uint64_t done) {
+    if (now - output.due <= 4000000) return false;
+    if (!output.real()) return true;
+    // Un travail en attente est normal en régime stable. Une image réelle
+    // n'est obsolète que si une autre image réelle est prête ET déjà due.
+    for (size_t i = 1; i < waiting.size(); ++i) {
+        const auto& next = slots[waiting[i]];
+        const auto& end = next.schedule.outputs[next.schedule.count - 1];
+        if (end.real() && end.due <= now && next.producer <= done) return true;
+    }
+    return false;
+}
+
+inline int auto_capacity(double hz) {
+    return static_cast<int>(std::clamp(std::ceil(hz / 30.0), 2.0, 4.0));
+}
+
+// Tous les instants sont sur la même horloge monotone, en ns.
+class Timing {
+public:
+    void reset() { *this = {}; }
+
+    Schedule next(int mode, int64_t now, int64_t initial_period, double hz, bool continuous,
+                  int64_t virtual_vblank = 0) {
+        Schedule batch;
+        if (!mode) {
+            batch.add(1, now);
+            return batch;
+        }
+        if (!(hz > 0)) hz = 60;
+        const int64_t delta = now - previous_;
+        const bool reset = !previous_ || !continuous || delta <= 0 || delta > 100000000 || hz != hz_;
+        const int64_t last = previous_;
+        previous_ = now;
+        hz_ = hz;
+        if (reset) {
+            period_ = initial_period;
+            end_ = std::max(now, virtual_vblank) + period_;
+            slot_ = now;
+            batch.add(1, end_);
+            return batch;
+        }
+        period_ += (delta - period_) / 8;
+        if (mode >= 2) {
+            const int64_t step = period_ / mode;
+            const int64_t target = std::max(now, virtual_vblank) + period_;
+            const int64_t first = end_ + step;
+            // Le déphasage se corrige graduellement lorsque la cadence est stable.
+            const int64_t nominal = end_ + period_;
+            end_ = std::max({first + (mode - 1) * step / 2, nominal + (target - nominal) / 8,
+                             now + (mode - 1) * step});
+            for (int i = 1; i <= mode; ++i)
+                batch.add(double(i) / mode, end_ - (mode - i) * step);
+            return batch;
+        }
+
+        const int cap = auto_capacity(hz);
+        const auto refresh = std::llround(1e9 / hz);
+        // À la limite du multiplicateur, garder des créneaux espacés sur l'intervalle.
+        const int64_t step = std::max<int64_t>(refresh, (period_ + cap / 2) / cap);
+        if (slot_ <= last) slot_ += ((last - slot_) / step + 1) * step;
+        const int64_t snap = refresh / 4;
+        while (slot_ <= now + snap) {
+            const bool endpoint = std::abs(slot_ - now) <= snap;
+            const int64_t time = endpoint ? now : slot_;
+            if (batch.count == cap) --batch.count;
+            batch.add(endpoint ? 1.0 : double(time - last) / delta, time + period_);
+            slot_ += step + (endpoint ? (now - slot_) / 8 : 0);
+            if (endpoint) break;
+        }
+        return batch;
+    }
+
+private:
+    int64_t previous_ = 0, period_ = 0, end_ = 0, slot_ = 0;
+    double hz_ = 0;
+};
+
+}  // namespace hos::framegen

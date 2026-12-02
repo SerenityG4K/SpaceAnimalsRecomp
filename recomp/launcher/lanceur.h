@@ -99,6 +99,7 @@ enum Zone : int {
     Z_PRESET_G, Z_PRESET_D,                                   // page Contrôles : préréglage du clavier
     Z_MENU_GRAPHISMES,                                        // page Graphismes (2026-11-12)
     Z_DLSS_G, Z_DLSS_D, Z_DLSSM_G, Z_DLSSM_D,                 // page Graphismes : mode et modèle du DLSS
+    Z_FRAMEGEN_G, Z_FRAMEGEN_D,
     Z_FSR_G, Z_FSR_D, Z_FSRV_G, Z_FSRV_D,                     // page Graphismes : mode et version du FSR d'AMD
     Z_GPU_G, Z_GPU_D,                                         // page Graphismes : carte graphique
     Z_BROUIL_G, Z_BROUIL_D,                                   // page Graphismes (Linux) : brouillard volumétrique
@@ -138,6 +139,7 @@ struct ReglagesJeu {   // recomp.ini du jeu
     // carte le propose, sinon FSR 3.1), 3 ou 4 imposé.
     int fsr = 0;
     int fsr_version = 0;
+    int frame_generation = 0;
     // carte graphique (gpu) : « auto », ou le nom d'une carte (Carte::nom ; à la main, un morceau du nom suffit). Le mode
     // DLSS est gardé quand la carte n'est pas une NVIDIA RTX : grisé ici, sans effet dans le jeu (dlss.cpp, carte_dlss).
     std::string gpu = "auto";

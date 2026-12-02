@@ -5,6 +5,7 @@
 // fullbuild.py) est cherché à côté, au-dessus, ou deux niveaux au-dessus. Le jeu construit est dans
 // recomp/build/full, les extraits vidéo dans recomp/launcher/extraits, les réglages du launcher dans lanceur.ini.
 #include "lanceur.h"
+#include "../runtime/os/framegen_modes.h"
 
 #ifdef _WIN32
 #include <dwmapi.h>
@@ -675,6 +676,9 @@ void reglages_lire() {
             g.reglages.fsr = 0;
             for (int i = 1; i < 6; i++)
                 if (v == FSR_MODES[i]) g.reglages.fsr = i;
+        } else if (k == "frame_generation") {
+            const int mode = hos::framegen::parse_mode(v);
+            if (mode >= 0) g.reglages.frame_generation = mode;
         } else if (k == "fsr_version") g.reglages.fsr_version = v == "fsr4" ? 4 : v == "fsr3" ? 3 : 0;
         else if (k == "gpu") g.reglages.gpu = v.empty() || minuscules(v) == "auto" ? std::string("auto") : v;
         else if (k == "window_mode") g.reglages.sans_bordure = !(v == "windowed" || v == "window" || v == "fenetre");
@@ -726,6 +730,7 @@ void reglages_ecrire() {
         {"dlss", DLSS_MODES[std::clamp(g.reglages.dlss, 0, 5)]},
         {"dlss_model", g.reglages.dlss_modele == 2 ? "dlss45" : "dlss4"},
         {"fsr", FSR_MODES[std::clamp(g.reglages.fsr, 0, 5)]},
+        {"frame_generation", hos::framegen::modes[g.reglages.frame_generation]},
         {"fsr_version", g.reglages.fsr_version == 4 ? "fsr4" : g.reglages.fsr_version == 3 ? "fsr3" : "auto"},
         {"gpu", g.reglages.gpu},
         {"window_mode", g.reglages.sans_bordure ? "borderless" : "windowed"},
@@ -1876,6 +1881,11 @@ void action(int z) {
     case Z_DLSS_D: cycler(g.reglages.dlss, {0, 1, 2, 3, 4, 5}, z == Z_DLSS_D ? 1 : -1); reglages_ecrire(); return;
     case Z_DLSSM_G:
     case Z_DLSSM_D: g.reglages.dlss_modele = g.reglages.dlss_modele == 2 ? 1 : 2; reglages_ecrire(); return;
+    case Z_FRAMEGEN_G:
+    case Z_FRAMEGEN_D:
+        cycler(g.reglages.frame_generation, {0, 1, 2, 3, 4}, z == Z_FRAMEGEN_D ? 1 : -1);
+        reglages_ecrire();
+        return;
     case Z_FSR_G:
     case Z_FSR_D: cycler(g.reglages.fsr, {0, 1, 2, 3, 4, 5}, z == Z_FSR_D ? 1 : -1); reglages_ecrire(); return;
     case Z_FSRV_G:

@@ -1,0 +1,19 @@
+#version 450
+layout(local_size_x=64) in;
+layout(binding=0) uniform sampler2D previous_luma;
+layout(binding=1) uniform sampler2D current_luma;
+layout(binding=4, std430) buffer Scene { uint cut; };
+layout(push_constant) uniform Parameters { float t; uint reset; };
+shared float differences[64];
+void main() {
+    uint i = gl_LocalInvocationID.x;
+    ivec2 size = textureSize(current_luma, 0);
+    ivec2 p = min((ivec2(i % 8, i / 8)*2 + 1)*size/16, size-1);
+    differences[i] = abs(texelFetch(previous_luma, p, 0).r - texelFetch(current_luma, p, 0).r);
+    barrier();
+    for (uint step=32; step>0; step/=2) {
+        if (i < step) differences[i] += differences[i+step];
+        barrier();
+    }
+    if (i == 0) cut = uint(reset != 0 || differences[0] > 64*0.30);
+}

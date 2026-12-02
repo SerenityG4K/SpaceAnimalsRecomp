@@ -1,0 +1,45 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D previous_luma;
+layout(binding=1) uniform sampler2D current_luma;
+layout(binding=3, rgba16f) uniform writeonly image2D flow;
+layout(binding=4, std430) readonly buffer Scene { uint cut; };
+
+float cost(ivec2 center, ivec2 offset, ivec2 edge, float reference[25]) {
+    float sad = 0;
+    for (int y=0; y<5; ++y)
+        for (int x=0; x<5; ++x) {
+            ivec2 q = clamp(center+offset+ivec2(x-2,y-2), ivec2(0), edge);
+            sad += abs(reference[5*y+x] - texelFetch(current_luma, q, 0).r);
+        }
+    return sad + 0.012*float(abs(offset.x)+abs(offset.y));
+}
+
+void main() {
+    ivec2 block = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(block, imageSize(flow))) || cut != 0) return;
+    ivec2 center = 4*block + 2;
+    ivec2 edge = textureSize(current_luma, 0)-1;
+    float reference[25];
+    for (int y=0; y<5; ++y)
+        for (int x=0; x<5; ++x)
+            reference[5*y+x] = texelFetch(previous_luma, clamp(center+ivec2(x-2,y-2), ivec2(0), edge), 0).r;
+    ivec2 best = ivec2(0);
+    float score = cost(center, best, edge, reference);
+    if (score > 0.015) {
+        for (int y=-8; y<=8; y+=2)
+            for (int x=-8; x<=8; x+=2) {
+                ivec2 v = ivec2(x,y);
+                float c = cost(center, v, edge, reference);
+                if (c < score) { score = c; best = v; }
+            }
+        ivec2 coarse = best;
+        for (int y=-1; y<=1; ++y)
+            for (int x=-1; x<=1; ++x) {
+                ivec2 v = clamp(coarse+ivec2(x,y), ivec2(-8), ivec2(8));
+                float c = cost(center, v, edge, reference);
+                if (c < score) { score = c; best = v; }
+            }
+    }
+    imageStore(flow, block, vec4(vec2(best)*4, score/25, 0));
+}

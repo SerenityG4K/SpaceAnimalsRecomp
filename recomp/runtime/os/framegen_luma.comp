@@ -1,0 +1,16 @@
+#version 450
+layout(local_size_x=8, local_size_y=8) in;
+layout(binding=0) uniform sampler2D color;
+layout(binding=3, rgba16f) uniform writeonly image2D luma;
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, imageSize(luma)))) return;
+    ivec2 edge = textureSize(color, 0) - 1;
+    float sum = 0;
+    for (int y=0; y<4; ++y)
+        for (int x=0; x<4; ++x) {
+            vec3 rgb = max(texelFetch(color, min(4*p + ivec2(x,y), edge), 0).rgb, vec3(0));
+            sum += sqrt(dot(rgb, vec3(0.2126, 0.7152, 0.0722)));
+        }
+    imageStore(luma, p, vec4(sum/16, 0, 0, 1));
+}

@@ -4249,3 +4249,17 @@ version is described in `docs/LINUX.md`. PR #52 (HDR, ultrawide) is not part of 
   without it (the "fps" lines of the log are enough).
 - **Not tested**: the menu seen on screen with these adaptations, a controller (menu, launcher, questions), mouse
   mode with the menu open, the menu on Linux with a keyboard or a controller, the installed .deb, an AMD card, Wayland.
+
+
+## Vulkan frame generation
+
+The NVN GPU thread records cropped color history and estimates image motion on the regular Vulkan queue.
+A bounded display worker owns queued output images and times their presentation. Display submissions and
+swapchain recreation share the renderer mutex. The game sees only its original frames in VI history.
+The optical-flow and Auto designs were informed by [Longshot’s Vulkan framegen](https://github.com/Recomper/Longshot/blob/fa2cc03aa5c2369dea53856d4b11bdb9d0299b3b/gpu/vk/vk_framegen.cpp).
+
+Regenerate the embedded shaders with `python recomp/runtime/os/framegen_spirv.py` (glslang 16.6.0).
+Run `python recomp/verif/essai_framegen.py` for the fake-clock, resource and settings checks. Add
+`--vulkan` for offscreen shader readback. Set `RECOMP_PERF=1` in the game to log real and generated
+presents, skips and queue depth. Present FPS measures accepted Vulkan presents. Measure displayed FPS
+from display timing or capture when checking pacing.

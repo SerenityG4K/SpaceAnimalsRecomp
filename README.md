@@ -90,6 +90,12 @@ such as the Lenovo Legion Go or ASUS ROG Ally are not tested yet. Feedback is we
    **SETTINGS** has the game language (15 choices), resolution (up to 4K), frame rate, volume, update checks, the
    game's location (**Move…**) and a desktop shortcut. **GRAPHICS** has the graphics card, the 3D rendering scale and
    upscaling (FSR, or DLSS on NVIDIA RTX).
+   **Frame generation** is available in Graphics on Windows and Linux. Choose Off (default), Auto, 2×, 3× or 4×,
+   then restart the game. Auto targets your active monitor’s refresh rate within a four-output limit. Fixed modes
+   add one, two or three images between game frames. A fast display and GPU headroom help. Interpolation adds about
+   one game frame of display latency and can smear the in-game HUD or fast-moving objects. Enable **Show FPS** in
+   F1 to see **Game FPS** and **Present FPS**. Use `frame_generation = off | auto | 2x | 3x | 4x` in `recomp.ini`
+   to set it directly.
 
 Your copy is never modified (read-only). The game's own icon is taken from your copy at build time and shown on
 `recomp_main.exe` (named "StarFox Remake" in the Task Manager); it is never distributed. The launcher's background clips, gameplay
@@ -193,7 +199,7 @@ SpaceAnimalsRecomp so far.
 | 🔧 | Tested in game | 90% | The whole game has been finished several times, and it is rather stable: report what breaks |
 | 🔧 | NVIDIA DLSS | 70% | Experimental since 1.1.0, RTX cards only: DLAA or upscaling, DLSS 4 or 4.5 model |
 | 🔧 | AMD FSR | 70% | Experimental since 1.1.0, all cards: FSR 3.1, or FSR 4 on some Radeon cards (FSR 4 untested so far) |
-| 🗺️ | Frame generation | 0% | Planned: generated frames between the ones the game draws, for a higher frame rate on screen |
+| 🔧 | Frame generation | Experimental | Off, Auto, 2×, 3× and 4× on Windows and Linux |
 | 🗺️ | Mod support | 0% | Planned: loading mods, managed from the launcher |
 | 🗺️ | Online play | 0% | Planned: the game's online modes |
 | 🗺️ | amiibo | 0% | Planned: the game's amiibo features |

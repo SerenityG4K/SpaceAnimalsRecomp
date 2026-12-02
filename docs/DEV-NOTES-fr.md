@@ -4103,3 +4103,18 @@ partie.
   (les lignes « fps » du journal suffisent).
 - **Pas essayé** : le menu vu à l'écran avec ces adaptations, la manette (menu, launcher, questions), le mode souris
   avec le menu ouvert, le menu sous Linux au clavier ou à la manette, le .deb installé, une carte AMD, Wayland.
+
+
+## Génération d’images Vulkan
+
+Le fil GPU NVN enregistre l’historique de couleur recadré et estime le mouvement sur la file Vulkan
+habituelle. Un fil de présentation cadence les sorties et conserve un nombre borné d’images.
+Ses soumissions et la recréation de la swapchain passent par le verrou du moteur de rendu. L’historique
+VI ne contient que les images du jeu. Le flot optique et la cadence automatique s’inspirent de
+[Longshot](https://github.com/Recomper/Longshot/blob/fa2cc03aa5c2369dea53856d4b11bdb9d0299b3b/gpu/vk/vk_framegen.cpp).
+
+Régénérer les shaders intégrés avec `python recomp/runtime/os/framegen_spirv.py` (glslang 16.6.0).
+Lancer `python recomp/verif/essai_framegen.py` pour vérifier la cadence, les ressources et les réglages.
+Ajouter `--vulkan` pour relire les images calculées hors écran. En jeu, `RECOMP_PERF=1` journalise les
+présentations réelles et générées, les omissions et la taille de la file. Le compteur de présentation
+mesure les appels acceptés par Vulkan. Pour vérifier la cadence à l’écran, mesurer les images affichées.

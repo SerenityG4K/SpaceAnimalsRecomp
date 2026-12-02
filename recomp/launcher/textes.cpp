@@ -127,6 +127,8 @@ const Texte TEXTES[] = {
 #endif
     {"fsr_natif", L"Natif (100 %)", L"Native (100%)"},
     {"fsr_equilibre", L"Équilibré (59 %)", L"Balanced (59%)"},
+    {"reg_framegen", L"Génération d’images", L"Frame generation"},
+    {"reg_framegen_aide", L"Écran rapide, environ une image de retard", L"High refresh displays, adds about one frame of latency"},
     {"reg_fsr_version", L"Version FSR", L"FSR version"},
     {"reg_fsr_version_aide", L"auto : FSR 4 si la carte le propose", L"auto: FSR 4 if the card offers it"},
     {"rendu_fsr", L"%d %% (mode FSR)", L"%d%% (FSR mode)"},
