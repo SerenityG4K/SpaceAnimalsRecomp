@@ -392,7 +392,7 @@ void ap_vib(int v) { settings_vivants().vibration = v; }
 void ap_volume(int v) { audio_out::set_volume(v); }
 void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
-void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
+void ap_cadence(int v) { set_frame_pacing(v != 0); }   // lu à chaque image (nvn_gpu.cpp)
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 
 // ---------------------------------------------------------------- lignes

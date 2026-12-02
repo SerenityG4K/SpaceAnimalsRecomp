@@ -9271,7 +9271,7 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
     auto* pair = &d.pairs[index];
     int64_t alignment = 0;
     const auto tick = rt_cntvct();
-    if (settings().frame_pacing && vblank > tick)
+    if (frame_pacing_enabled() && vblank > tick)
         alignment = now + int64_t((vblank - tick) * 1e9 / rt_cntfrq());
     pair->schedule = d.timing.next(mode, now, 1000000000ll / settings().refresh_rate, hz, continuous, alignment);
     pair->next = 0;

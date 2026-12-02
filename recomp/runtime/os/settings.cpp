@@ -10,6 +10,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +21,7 @@ namespace hos {
 namespace {
 
 Settings g_settings;
+std::atomic<bool> g_frame_pacing{true};
 std::string g_file_label = "recomp.ini";
 const char* g_src[3] = {"default", "default", "default"};   // fréquence, résolution, rendu interne
 bool g_echelle_donnee = false;   // render_scale lu quelque part (sinon native_resolution = false vaut 67 %)
@@ -408,7 +410,7 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         else HLOG("cfg", "%s: zero_page_release = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "frame_pacing") {
         bool b;
-        if (parse_bool(v, &b)) g_settings.frame_pacing = b;
+        if (parse_bool(v, &b)) set_frame_pacing(b);
         else HLOG("cfg", "%s: frame_pacing = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "fast_rendering") {
         bool b;
@@ -593,6 +595,11 @@ void load_file(const std::string& path, bool create) {
 
 const Settings& settings() { return g_settings; }
 Settings& settings_vivants() { return g_settings; }
+bool frame_pacing_enabled() { return g_frame_pacing.load(std::memory_order_relaxed); }
+void set_frame_pacing(bool enabled) {
+    g_settings.frame_pacing = enabled;
+    g_frame_pacing.store(enabled, std::memory_order_relaxed);
+}
 
 bool settings_volume_enregistrer(int volume) {
     // lanceur.ini du launcher qui a lancé le jeu (lanceur.cpp, lancer_jeu) : il relit son volume à la fin de la partie

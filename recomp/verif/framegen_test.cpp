@@ -5,6 +5,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 
 namespace fg = hos::framegen;
@@ -132,12 +133,18 @@ uintptr_t next_handle = 16;
 uint32_t scene = 0;
 template<class T> VkResult make(T* out) { *out = reinterpret_cast<T>(++next_handle); return VK_SUCCESS; }
 int live = 0;
-template<class T> VkResult tracked(T* out) { ++live; return make(out); }
+std::set<uintptr_t> handles;
+template<class T> VkResult tracked(T* out) {
+    ++live;
+    const auto result = make(out);
+    handles.insert(reinterpret_cast<uintptr_t>(*out));
+    return result;
+}
 #define CREATE(name, Info, Handle) \
     VkResult VKAPI_CALL name(VkDevice, const Info*, const VkAllocationCallbacks*, Handle* out) { return tracked(out); }
 #define DROP(name, Handle) \
-    void VKAPI_CALL name(VkDevice, Handle, const VkAllocationCallbacks*) { \
-        if (--live < 0) std::abort(); \
+    void VKAPI_CALL name(VkDevice, Handle handle, const VkAllocationCallbacks*) { \
+        if (--live < 0 || handles.erase(reinterpret_cast<uintptr_t>(handle)) != 1) std::abort(); \
     }
 
 CREATE(shader, VkShaderModuleCreateInfo, VkShaderModule)
@@ -219,6 +226,11 @@ void resource_test() {
                "pipeline creation failure", std::to_string(live) + " live handles", "0 live handles");
     }
     fail_pipeline = 0;
+    fail_image = 2;
+    allocations = 0;
+    const auto initial = res.init(dev, loader, mem, {8,8}, 4);
+    expect(initial == VK_ERROR_OUT_OF_DEVICE_MEMORY && live == 0 && !res.extent().width,
+           "partial initial image allocation", std::to_string(live) + " live handles", "0 live handles");
     constexpr int images = fg::pair_slots * (fg::max_outputs + 1) + 6;
     for (int failure : {1, 2, images}) {
         fail_image = 0;
@@ -237,6 +249,9 @@ void resource_test() {
 
 int main(int argc, char** argv) {
     if (argc == 1) {
+        hos::set_frame_pacing(false);
+        expect(!hos::frame_pacing_enabled() && !hos::settings().frame_pacing,
+               "live frame pacing", "disabled", "runtime reader and settings agree");
         timing_test();
         queue_test();
         resource_test();

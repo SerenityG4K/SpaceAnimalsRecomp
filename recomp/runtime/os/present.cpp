@@ -180,6 +180,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         break;
     case WM_CLOSE:
         HLOG("gfx", "window closed: process exiting");
+        g_display_visible = false;
         vkr::stop_framegen();
         vkr::save_caches();   // pipelines créés pendant la partie
         fflush(nullptr);
@@ -741,6 +742,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 HLOG("gfx", "window closed: process exiting");
+                g_display_visible = false;
                 vkr::stop_framegen();
                 vkr::save_caches();   // pipelines créés pendant la partie
                 fflush(nullptr);

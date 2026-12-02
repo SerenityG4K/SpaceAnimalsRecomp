@@ -162,6 +162,9 @@ std::string language_code();
 // Les réglages en service, modifiables : le menu y écrit ceux qui s'appliquent tout de suite (des entiers et des
 // booléens lus à chaque usage par les autres fils ; jamais les chaînes gpu et language, lues au démarrage seulement).
 Settings& settings_vivants();
+// La cadence est lue aussi sur le fil NVN quand le menu tourne sur le fil de présentation.
+bool frame_pacing_enabled();
+void set_frame_pacing(bool enabled);
 // Lignes « clé = valeur » de recomp.ini pour ces réglages (settings_ecrire.cpp) : toutes celles que le menu et le
 // launcher changent, touches (key_…) et boutons (pad_…) compris.
 std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings& s);
