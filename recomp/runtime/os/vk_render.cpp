@@ -8964,7 +8964,7 @@ struct FramegenDisplay {
     std::atomic<bool> failed{false}, stopping{false};
     framegen::PresentRate present_rate;
     uint64_t skipped_late = 0, skipped_cut = 0, skipped_queue = 0, auto_pauses = 0;
-    uint64_t queue_full = 0, acquire_retries = 0, gpu_retries = 0;
+    uint64_t queue_full = 0, acquire_retries = 0, gpu_retries = 0, queue_recovered = 0, queue_pauses = 0;
     size_t depth = 0;
 };
 
@@ -9032,14 +9032,16 @@ void note_display_present(FramegenDisplay& d, bool real, int64_t now) {
     if (getenv("RECOMP_PERF"))
         HLOG("framegen", "real %llu, generated %llu in %.2f s (%.1f presents/s), intervals %.2f/%.2f ms, "
                          "skipped late %llu, cut %llu, queue %llu, auto pauses %llu, max queued %zu; "
-                         "queue full %llu, WSI retries %llu, GPU retries %llu",
+                         "queue full %llu, WSI retries %llu, GPU retries %llu, queue waits recovered %llu, queue pauses %llu",
              (unsigned long long)sample.shown[0], (unsigned long long)sample.shown[1], sample.seconds, sample.fps(),
              sample.mean_interval(0), sample.mean_interval(1),
              (unsigned long long)d.skipped_late, (unsigned long long)d.skipped_cut,
              (unsigned long long)d.skipped_queue, (unsigned long long)d.auto_pauses, d.depth,
-             (unsigned long long)d.queue_full, (unsigned long long)d.acquire_retries, (unsigned long long)d.gpu_retries);
+             (unsigned long long)d.queue_full, (unsigned long long)d.acquire_retries, (unsigned long long)d.gpu_retries,
+             (unsigned long long)d.queue_recovered, (unsigned long long)d.queue_pauses);
     d.skipped_late = d.skipped_cut = d.skipped_queue = d.auto_pauses = 0;
     d.queue_full = d.acquire_retries = d.gpu_retries = 0;
+    d.queue_recovered = d.queue_pauses = 0;
     d.depth = 0;
 }
 
@@ -9082,7 +9084,8 @@ void framegen_worker(FramegenDisplay& d) {
         const auto due = DisplayClock::time_point(std::chrono::nanoseconds(output.due));
         // Envoyer la copie un peu en avance, avant les dessins suivants.
         // L'appel de présentation garde son échéance.
-        const auto lead = std::chrono::nanoseconds(int64_t(std::clamp(250000000.0 / d.hz, 500000.0, 2000000.0)));
+        const auto lead = std::chrono::nanoseconds(
+            framegen::copy_lead(settings().frame_generation, settings().refresh_rate, d.hz));
         if (now < due - lead) {
             d.wake.wait_until(lock, due - lead);
             continue;
@@ -9115,18 +9118,8 @@ void framegen_worker(FramegenDisplay& d) {
             continue;
         }
 
-        // Préparer le tampon avant l'acquisition. Tant qu'aucune image n'est
-        // acquise, toute erreur permet de revenir à la présentation directe.
-        VkResult r = vkResetCommandPool(g.dev, command.pool, 0);
-        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-        if (r == VK_SUCCESS) r = vkBeginCommandBuffer(command.cb, &bi);
-        if (r != VK_SUCCESS) {
-            framegen_failed(d, "display command buffer", r);
-            continue;
-        }
         uint32_t image = 0;
-        r = vkAcquireNextImageKHR(g.dev, g.sc, 0, command.acquired, VK_NULL_HANDLE, &image);
+        VkResult r = vkAcquireNextImageKHR(g.dev, g.sc, 0, command.acquired, VK_NULL_HANDLE, &image);
         if (r == VK_NOT_READY || r == VK_TIMEOUT) {
             ++d.acquire_retries;
             d.wake.wait_for(lock, std::chrono::microseconds(500));
@@ -9142,10 +9135,18 @@ void framegen_worker(FramegenDisplay& d) {
             continue;
         }
         const bool real = cut || output.real();
-        const auto extent = d.resources.extent();
-        const framegen::Rect crop{0,0,int32_t(extent.width),int32_t(extent.height),false};
-        record_window_image(command.cb, image, d.resources.output(index, job.next, real), crop);
-        const VkResult recorded = vkEndCommandBuffer(command.cb);
+        // Une seule préparation du tampon, même si le compositeur a imposé
+        // plusieurs tentatives d'acquisition.
+        VkResult recorded = vkResetCommandPool(g.dev, command.pool, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (recorded == VK_SUCCESS) recorded = vkBeginCommandBuffer(command.cb, &bi);
+        if (recorded == VK_SUCCESS) {
+            const auto extent = d.resources.extent();
+            const framegen::Rect crop{0,0,int32_t(extent.width),int32_t(extent.height),false};
+            record_window_image(command.cb, image, d.resources.output(index, job.next, real), crop);
+            recorded = vkEndCommandBuffer(command.cb);
+        }
 
         const VkSemaphore signals[] = {g.timeline, g.sem_img[image]};
         const uint64_t serial = g.submitted + 1, signal_values[] = {serial, 0}, wait_value = 0;
@@ -9184,9 +9185,29 @@ void framegen_worker(FramegenDisplay& d) {
     }
 }
 
+// Attendre avant begin_frame(), sans référence à un tampon de commandes, à
+// l'image du jeu ou à la swapchain pendant que le verrou est rendu au fil d'affichage.
+int available_display_pair(std::unique_lock<std::mutex>& lock) {
+    auto& d = framegen_display();
+    const auto active = [&] {
+        return d.frame && !d.failed && !d.stopping && !g.sc_stale && !g.lost && gfx_display_visible();
+    };
+    if (!active()) return -1;
+    const auto reserve = [&] { return framegen::reserve_pair(d.pairs, gpu_done_serial()); };
+    int index = reserve();
+    if (index >= 0) return index;
+    const auto wait_until = [&](int64_t ns) {
+        d.wake.wait_until(lock, DisplayClock::time_point(std::chrono::nanoseconds(ns)));
+        return active();
+    };
+    index = framegen::wait_for_pair(1000000000ll / settings().refresh_rate, display_ns, wait_until, reserve);
+    if (index >= 0) ++d.queue_recovered;
+    return index;
+}
+
 // Appelé sur le fil NVN, sous g_vk_lk.  -2 : présentation directe, -1 : sans
 // sortie (intervalle Auto sans créneau), sinon index du travail.
-int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vblank, int mode) {
+int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vblank, int mode, int index) {
     if (!mode) return -2;
     auto& d = framegen_display();
     if (d.failed || d.stopping) return -2;
@@ -9260,13 +9281,11 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
                          framegen::modes[mode], hz, mode == 1 ? framegen::auto_capacity(hz) : mode);
     d.hz = hz;
 
-    const int index = framegen::reserve_pair(d.pairs, gpu_done_serial());
+    if (index < 0) index = framegen::reserve_pair(d.pairs, gpu_done_serial());
     if (index < 0) {
-        // Éviter de saturer de nouveau la file au prochain rendu. Pendant
-        // qu'elle se vide, présenter directement les images réelles.
         ++d.queue_full;
         d.skipped_queue += 1 + d.jobs.size();
-        d.generation_backoff.overloaded(now);
+        if (d.generation_backoff.overloaded(now, 1000000000ll / settings().refresh_rate)) ++d.queue_pauses;
         reset_display_jobs(d);
         return -2;
     }
@@ -9341,14 +9360,16 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, uint64_t vbla
     stall_series(frame);
     static const bool perf = getenv("RECOMP_PERF") != nullptr;
     auto t_in = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lk(g_vk_lk);
+    std::unique_lock<std::mutex> lk(g_vk_lk);
     double t_lock = ms_since(t_in);
     ensure_init();
     if (!g.ok) {
-        if (settings().frame_generation && !framegen_display().failed.exchange(true))
+        if (g.failed && settings().frame_generation && !framegen_display().failed.exchange(true))
             HLOG("framegen", "disabled for this session: Vulkan renderer unavailable");
         return false;
     }
+    const int mode = settings().frame_generation;
+    const int available_pair = mode ? available_display_pair(lk) : -1;
     begin_frame();
     end_render();
     Image* src = get_image(texkey);
@@ -9393,8 +9414,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, uint64_t vbla
             HLOG("vk", "swapchain recreated (%ux%u)", g.scext.width, g.scext.height);
         }
     }
-    const int mode = settings().frame_generation;
-    const int job = record_framegen(src, frame, crop, vblank, mode);
+    const int job = record_framegen(src, frame, crop, vblank, mode, available_pair);
     const auto area = src ? framegen::source_rect(src->w, src->h, crop, !nvn::g_origin_upper_left) : framegen::Rect{};
     bool have = false;
     Vk::Slot& sl = g.slots[g.slot];   // emplacement de l'enregistrement en cours (begin_frame ci-dessus)

@@ -50,6 +50,58 @@ void queue_test() {
     expect(index == 0, "retire the previous display copy", std::to_string(index), "pair 0");
 }
 
+void queue_pressure_test() {
+    constexpr int64_t period = 16666667, start = 1000000000;
+    fg::Timing timing;
+    fg::Pair slots[fg::pair_slots];
+    std::deque<int> waiting{0, 1, 2};
+    for (int i : waiting) slots[i].pending = true;
+    // Le worker extrait la dernière copie à 1 ms. Le GPU la termine à 2 ms.
+    int64_t now = start;
+    auto clock = [&] { return now; };
+    auto advance = [&](int64_t at) {
+        now = at;
+        if (slots[0].pending && at >= start + 1000000) {
+            slots[0].retired = 4;
+            fg::release_front(slots, waiting);
+        }
+        return true;
+    };
+    const auto reserve = [&] { return fg::reserve_pair(slots, now >= start + 2000000 ? 4 : 3); };
+    timing.next(2, start - period, period, 120, false);
+    const int recovered = fg::wait_for_pair(period, clock, advance, reserve);
+    const auto job = timing.next(2, now, period, 120, true);
+    expect(recovered == 0 && now == start + 2000000 && waiting == std::deque<int>{1, 2} &&
+               job.count == 2 && job.outputs[0].t == 0.5 && job.outputs[1].real(),
+           "2x with a temporarily full ring", "retired copy reused at 2 ms, two pending pairs preserved",
+           "one generated midpoint and one real endpoint without clearing the display queue");
+
+    for (const int hz : {30, 60, 240}) {
+        now = start;
+        const int64_t p = 1000000000 / hz;
+        auto wake = [&](int64_t at) { now = at; return true; };
+        const int result = fg::wait_for_pair(p, clock, wake, [] { return -1; });
+        expect(result < 0 && now - start == std::min<int64_t>(4000000, p / 4),
+               "persistent ring pressure", std::to_string(now - start) + " ns until direct fallback",
+               "at most one quarter of a game period, capped at 4 ms");
+    }
+    int probes = 0;
+    const auto cancelled = fg::wait_for_pair(period, clock, [](int64_t) { return false; }, [&] { return ++probes; });
+    expect(cancelled < 0 && probes == 0, "display stopped during ring wait", "wait cancelled",
+           "no further access to GPU state");
+
+    fg::GenerationBackoff backoff;
+    const bool first = backoff.overloaded(start, period);
+    const auto later = start + 10 * period;
+    const bool isolated = backoff.overloaded(later, period);
+    const auto repeated = later + 2 * period;
+    expect(!first && !isolated && !backoff.direct(later + period),
+           "isolated full rings", "next input eligible for generation", "no 100 ms pause");
+    expect(backoff.overloaded(repeated, period) && backoff.direct(repeated + 99999999) &&
+               !backoff.direct(repeated + 100000000),
+           "repeated full rings", "100 ms on direct presentation", "bounded fallback during sustained overload");
+}
+
 void present_rate_test() {
     constexpr int64_t second = 1000000000;
     fg::PresentRate rate;
@@ -156,6 +208,10 @@ void timing_test() {
 }
 
 void display_capacity_test() {
+    expect(fg::copy_lead(2, 60, 119.88) == 8333333 && fg::copy_lead(4, 60, 119.88) == 4166667 &&
+               fg::copy_lead(1, 60, 144) == 6944444 && fg::copy_lead(2, 30, 60) == 8333333,
+           "display copy preparation", "one target interval, capped at 8.33 ms",
+           "time to acquire and copy while keeping the scheduled presentation deadline");
     const auto off = fg::window_image_count(2, 0, false);
     const auto ready = fg::window_image_count(2, 0, true);
     const auto limited = fg::window_image_count(2, 2, true);
@@ -377,6 +433,7 @@ int main(int argc, char** argv) {
                "live frame pacing", "disabled", "runtime reader and settings agree");
         timing_test();
         queue_test();
+        queue_pressure_test();
         present_rate_test();
         auto_overload_test();
         display_capacity_test();

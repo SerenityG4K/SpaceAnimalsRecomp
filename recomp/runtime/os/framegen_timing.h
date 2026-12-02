@@ -46,6 +46,19 @@ inline int reserve_pair(const Pair (&slots)[pair_slots], uint64_t done) {
     return -1;
 }
 
+// Le fil d'affichage peut libérer le dernier emplacement pendant cette courte
+// marge. Toutes les attentes rendent le verrou et partagent une échéance absolue.
+template<class Clock, class Wait, class Reserve>
+int wait_for_pair(int64_t period, Clock now, Wait wait_until, Reserve reserve) {
+    const int64_t deadline = now() + std::min<int64_t>(period / 4, 4000000);
+    for (;;) {
+        const int64_t current = now();
+        if (current >= deadline || !wait_until(std::min(deadline, current + 500000))) return -1;
+        const int index = reserve();
+        if (index >= 0) return index;
+    }
+}
+
 struct PresentSample {
     double seconds = 0;
     uint64_t shown[2]{};
@@ -113,7 +126,14 @@ inline bool expired(const Output& output, int64_t now, const Pair (&slots)[pair_
 class GenerationBackoff {
 public:
     bool direct(int64_t now) const { return now < until_; }
-    void overloaded(int64_t now) { pause(now, 100000000); }
+    // Le premier débordement passe une image en direct. Deux débordements
+    // proches indiquent que le GPU ou l'écran n'absorbe plus la cadence.
+    bool overloaded(int64_t now, int64_t period) {
+        const bool repeated = last_full_ && now - last_full_ <= 3 * period;
+        last_full_ = now;
+        if (repeated) pause(now, 100000000);
+        return repeated;
+    }
     bool missed(int64_t now) {
         if (direct(now) || ++misses_ < 4) return false;
         pause(now, 200000000);
@@ -128,11 +148,18 @@ private:
     }
 
     int misses_ = 0;
-    int64_t until_ = 0;
+    int64_t until_ = 0, last_full_ = 0;
 };
 
 inline int auto_capacity(double hz) {
     return static_cast<int>(std::clamp(std::ceil(hz / 30.0), 2.0, 4.0));
+}
+
+// Préparer l'image suivante pendant le créneau précédent sans décaler la
+// présentation elle-même. Plafonner l'avance à un créneau de 120 Hz.
+inline int64_t copy_lead(int mode, int game_hz, double display_hz) {
+    const double target_hz = mode == 1 ? display_hz : mode * game_hz;
+    return std::llround(std::clamp(1e9 / target_hz, 500000.0, 8333333.0));
 }
 
 // Tous les instants sont sur la même horloge monotone, en ns.
