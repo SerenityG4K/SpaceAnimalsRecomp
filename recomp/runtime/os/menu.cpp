@@ -1071,11 +1071,15 @@ void dessiner_compteur(ui::Ctx& c) {
     using namespace ui;
     const float s = c.s, px = 17 * s;
     char t[96];
-    if (settings().frame_generation)
-        snprintf(t, sizeof t, "%s %.0f  |  %s %.0f", T("game_fps"), hote::images_par_seconde(),
-                 T("present_fps"), hote::present_fps());
-    else
+    if (settings().frame_generation) {
+        const double present = hote::present_fps();
+        char rate[24] = "—";
+        if (present > 0) snprintf(rate, sizeof rate, "%.0f", present);
+        snprintf(t, sizeof t, "%s %.0f  |  %s %s", T("game_fps"), hote::images_par_seconde(),
+                 T("present_fps"), rate);
+    } else {
         snprintf(t, sizeof t, "%.0f FPS", hote::images_par_seconde());
+    }
     const ImVec2 tt = taille_de(c.f.gras, px, t);
     const float m = 12 * s, pad_x = 9 * s, hh = px + 10 * s;
     const ImVec2 b(c.w - m, m + hh), a(b.x - tt.x - 2 * pad_x, m);

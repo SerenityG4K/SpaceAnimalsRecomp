@@ -8949,7 +8949,7 @@ struct FramegenDisplay {
     uint64_t frame = 0, last_copy = 0;
     double hz = 0;
     int generated_capacity = 0;
-    int64_t last_source = 0;
+    int64_t last_source = 0, resume_at = 0;
     framegen::Pair pairs[framegen::pair_slots];
     Command commands[6];
     Command* next_command = std::begin(commands);
@@ -8957,10 +8957,8 @@ struct FramegenDisplay {
     std::condition_variable wake;
     std::thread worker;
     std::atomic<bool> failed{false}, stopping{false};
-    std::atomic<double> fps{0};
-    int64_t last_start = 0, last_real = 0, last_generated = 0;
-    double interval_ms[2]{};
-    uint64_t shown[2]{}, skipped_late = 0, skipped_cut = 0, skipped_queue = 0;
+    framegen::PresentRate present_rate;
+    uint64_t skipped_late = 0, skipped_cut = 0, skipped_queue = 0;
     size_t depth = 0;
 };
 
@@ -8971,19 +8969,15 @@ FramegenDisplay& framegen_display() {
     return *display;
 }
 
-void present_prepared(FramegenDisplay& d, bool count);
+void present_prepared(FramegenDisplay& d);
 
 void reset_display_jobs(FramegenDisplay& d) {
     // Une image déjà acquise doit terminer son cycle avant la recréation.
-    if (d.prepared.due) present_prepared(d, false);
+    if (d.prepared.due) present_prepared(d);
     while (!d.jobs.empty()) framegen::release_front(d.pairs, d.jobs);
     d.timing.reset();
     d.frame = 0;
     d.last_source = 0;
-    d.last_start = d.last_real = d.last_generated = 0;
-    d.shown[0] = d.shown[1] = 0;
-    d.interval_ms[0] = d.interval_ms[1] = 0;
-    d.fps = 0;
     d.wake.notify_all();
 }
 
@@ -9026,36 +9020,27 @@ void framegen_failed(FramegenDisplay& d, const char* reason, VkResult result) {
 }
 
 void note_display_present(FramegenDisplay& d, bool real, int64_t now) {
-    ++d.shown[!real];
-    int64_t& last_kind = real ? d.last_real : d.last_generated;
-    if (last_kind) d.interval_ms[!real] += (now - last_kind) / 1e6;
-    last_kind = now;
-    if (!d.last_start) d.last_start = now;
-    const double seconds = (now - d.last_start) / 1e9;
-    if (seconds < 1) return;
-    d.fps = (d.shown[0] + d.shown[1]) / seconds;
+    const auto sample = d.present_rate.note(real, now);
+    if (!sample.seconds) return;
     if (getenv("RECOMP_PERF"))
         HLOG("framegen", "real %llu, generated %llu in %.2f s (%.1f presents/s), intervals %.2f/%.2f ms, "
                          "skipped late %llu, cut %llu, queue %llu, max queued %zu",
-             (unsigned long long)d.shown[0], (unsigned long long)d.shown[1], seconds, d.fps.load(),
-             d.interval_ms[0] / std::max<uint64_t>(1, d.shown[0]), d.interval_ms[1] / std::max<uint64_t>(1, d.shown[1]),
+             (unsigned long long)sample.shown[0], (unsigned long long)sample.shown[1], sample.seconds, sample.fps(),
+             sample.mean_interval(0), sample.mean_interval(1),
              (unsigned long long)d.skipped_late, (unsigned long long)d.skipped_cut,
              (unsigned long long)d.skipped_queue, d.depth);
-    d.shown[0] = d.shown[1] = 0;
-    d.interval_ms[0] = d.interval_ms[1] = 0;
     d.skipped_late = d.skipped_cut = d.skipped_queue = 0;
     d.depth = 0;
-    d.last_start = now;
 }
 
-void present_prepared(FramegenDisplay& d, bool count) {
+void present_prepared(FramegenDisplay& d) {
     const auto p = d.prepared;
     d.prepared = {};
     const VkResult result = show_window_image(p.image, g.sem_img[p.image]);
     if (p.suboptimal || result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR)
         g.sc_stale = true;
     if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
-        if (count) note_display_present(d, p.real, display_ns());
+        note_display_present(d, p.real, display_ns());
     } else if (result != VK_ERROR_OUT_OF_DATE_KHR) {
         framegen_failed(d, "display present", result);
     }
@@ -9078,7 +9063,7 @@ void framegen_worker(FramegenDisplay& d) {
         if (d.prepared.due) {
             const auto due = DisplayClock::time_point(std::chrono::nanoseconds(d.prepared.due));
             if (now < due) d.wake.wait_until(lock, due);
-            else present_prepared(d, true);
+            else present_prepared(d);
             continue;
         }
         const int index = d.jobs.front();
@@ -9185,7 +9170,7 @@ void framegen_worker(FramegenDisplay& d) {
 }
 
 // Appelé sur le fil NVN, sous g_vk_lk.  -2 : présentation directe, -1 : sans
-// sortie (file pleine ou intervalle Auto sans créneau), sinon index du travail.
+// sortie (intervalle Auto sans créneau), sinon index du travail.
 int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vblank, int mode) {
     if (!mode) return -2;
     auto& d = framegen_display();
@@ -9194,6 +9179,7 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
         reset_display_jobs(d);
         return -2;
     }
+    if (d.resume_at && display_ns() < d.resume_at) return -2;
     const auto rect = framegen::source_rect(src->w, src->h, crop, !nvn::g_origin_upper_left);
     if (!rect.w || !rect.h) {
         reset_display_jobs(d);
@@ -9249,25 +9235,22 @@ int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vb
     }
 
     const int64_t now = display_ns();
-    bool continuous = d.frame && d.frame + 1 == frame && d.rect == rect && d.hz == hz && now - d.last_source <= 100000000;
+    const bool continuous = d.frame && d.frame + 1 == frame && d.rect == rect && d.hz == hz && now - d.last_source <= 100000000;
     if (!continuous) reset_display_jobs(d);
     if (d.failed || g.sc_stale) return -2;
     if (d.hz != hz) HLOG("framegen", "%s on %.3f Hz display, up to %d outputs per interval",
                          framegen::modes[mode], hz, mode == 1 ? framegen::auto_capacity(hz) : mode);
     d.hz = hz;
 
-    const uint64_t skipped = d.skipped_queue;
-    const int index = framegen::reserve_pair(d.pairs, d.jobs, gpu_done_serial(), d.skipped_queue);
+    const int index = framegen::reserve_pair(d.pairs, gpu_done_serial());
     if (index < 0) {
-        ++d.skipped_queue;
+        // Éviter de saturer de nouveau la file au prochain rendu. Pendant
+        // qu'elle se vide, présenter directement les images réelles.
+        d.skipped_queue += 1 + d.jobs.size();
+        d.resume_at = now + 100000000;
         reset_display_jobs(d);
-        return -1;
+        return -2;
     }
-    if (d.skipped_queue != skipped) {
-        continuous = false;
-        reset_display_jobs(d);
-    }
-    if (d.failed || g.sc_stale) return -2;
     auto* pair = &d.pairs[index];
     int64_t alignment = 0;
     const auto tick = rt_cntvct();
@@ -9398,7 +9381,11 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, uint64_t vbla
     Vk::Slot& sl = g.slots[g.slot];   // emplacement de l'enregistrement en cours (begin_frame ci-dessus)
     if (job == -2 && g.sc && !g.sc_stale && (!mode || gfx_display_visible() || getenv("RECOMP_WINDOW_HIDDEN"))) {
         // Les tampons du menu sont partagés par les deux chemins.
-        if (mode) wait_serial(framegen_display().last_copy, "frame generation to direct presentation");
+        if (mode) {
+            auto& display = framegen_display();
+            wait_serial(display.last_copy, "frame generation to direct presentation");
+            display.last_copy = 0;
+        }
         Phase ph("vkAcquireNextImageKHR (waiting for a free display image)");
         VkResult ar = vkAcquireNextImageKHR(g.dev, g.sc, UINT64_MAX, sl.sem_acq, VK_NULL_HANDLE, &idx);
         have = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
@@ -9685,7 +9672,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, uint64_t vbla
 
 // Menu en jeu (menu.h) : la technique en service, dite sous les lignes de l'onglet Graphismes
 double menu::hote::present_fps() {
-    return settings().frame_generation ? vkr::framegen_display().fps.load() : 0;
+    return settings().frame_generation ? vkr::framegen_display().present_rate.fps(vkr::display_ns()) : 0;
 }
 
 std::string menu::hote::technique() {

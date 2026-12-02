@@ -21,9 +21,8 @@ void expect(bool ok, const char* name, const std::string& observed, const char* 
 void queue_test() {
     fg::Pair slots[fg::pair_slots];
     std::deque<int> waiting;
-    uint64_t discarded = 0;
     for (int i = 0; i < fg::pair_slots; ++i) {
-        const int index = fg::reserve_pair(slots, waiting, 0, discarded);
+        const int index = fg::reserve_pair(slots, 0);
         expect(index == i, "reserve output pair", std::to_string(index), "next free pair");
         waiting.push_back(index);
         slots[index].producer = i + 1;
@@ -40,13 +39,43 @@ void queue_test() {
            !fg::expired(slots[0].schedule.outputs[1], 21000000, slots, waiting, 1),
            "superseded real output", "expired only with the newer real ready", "GPU completion and deadline checked");
     slots[0].retired = 4;
-    int index = fg::reserve_pair(slots, waiting, 0, discarded);
-    expect(index < 0 && waiting.empty() && discarded == fg::pair_slots,
-           "overloaded queue", std::to_string(discarded), "3 dropped jobs, no reuse before GPU completion");
-    index = fg::reserve_pair(slots, waiting, 2, discarded);
+    int index = fg::reserve_pair(slots, 0);
+    expect(index < 0 && waiting.size() == fg::pair_slots,
+           "overloaded queue", std::to_string(waiting.size()) + " queued jobs, direct presentation requested",
+           "no queued job evicted until the display switches to its direct path");
+    while (!waiting.empty()) fg::release_front(slots, waiting);
+    index = fg::reserve_pair(slots, 2);
     expect(index == 1, "resume after overload", std::to_string(index), "pair 1, pair 0 still being read");
-    index = fg::reserve_pair(slots, waiting, 4, discarded);
+    index = fg::reserve_pair(slots, 4);
     expect(index == 0, "retire the previous display copy", std::to_string(index), "pair 0");
+}
+
+void present_rate_test() {
+    constexpr int64_t second = 1000000000;
+    fg::PresentRate rate;
+    fg::Timing timing;
+    const auto run = [&](int64_t start, int hz, bool generated, bool rebase) {
+        fg::PresentSample sample;
+        for (int i = 1; i <= hz; ++i) {
+            const int64_t now = start + i * second / hz;
+            if (rebase && i % 3 == 0) timing.reset();
+            auto s = rate.note(!generated || i % 2 == 0, now);
+            if (s.seconds) sample = s;
+        }
+        return sample;
+    };
+    rate.note(true, second);
+    expect(rate.fps(second) == 0, "first presentation sample", "pending", "no FPS until measured");
+    const auto doubled = run(second, 120, true, false);
+    expect(doubled.fps() == 120 && doubled.shown[0] == 60 && doubled.shown[1] == 60,
+           "120 present FPS", std::to_string(doubled.fps()), "120 with 60 real, 60 generated");
+    const auto fallback = run(2*second, 60, false, true);
+    expect(fallback.fps() == 60 && fallback.shown[0] == 60 && rate.fps(3*second) == 60,
+           "real fallback survives repeated scheduling resets", std::to_string(fallback.fps()), "60, without zeros");
+    const auto resumed = run(3*second, 120, true, true);
+    expect(resumed.fps() == 120 && rate.fps(4*second) == 120,
+           "rate recovers after saturation", std::to_string(resumed.fps()), "120");
+    expect(rate.fps(5*second) == 0, "no recent presentation", "unavailable", "previous rate expires after one second");
 }
 
 void timing_test() {
@@ -254,6 +283,7 @@ int main(int argc, char** argv) {
                "live frame pacing", "disabled", "runtime reader and settings agree");
         timing_test();
         queue_test();
+        present_rate_test();
         resource_test();
         return 0;
     }

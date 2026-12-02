@@ -33,16 +33,60 @@ inline void release_front(Pair (&slots)[pair_slots], std::deque<int>& waiting) {
 }
 
 // Autorisé uniquement après l'écriture ET la dernière lecture du GPU.
-inline int reserve_pair(Pair (&slots)[pair_slots], std::deque<int>& waiting, uint64_t done,
-                        uint64_t& discarded) {
-    for (;;) {
-        for (int i = 0; i < pair_slots; ++i)
-            if (!slots[i].pending && done >= std::max(slots[i].producer, slots[i].retired)) return i;
-        if (waiting.empty()) return -1;
-        ++discarded;
-        release_front(slots, waiting);
-    }
+inline int reserve_pair(const Pair (&slots)[pair_slots], uint64_t done) {
+    for (int i = 0; i < pair_slots; ++i)
+        if (!slots[i].pending && done >= std::max(slots[i].producer, slots[i].retired)) return i;
+    return -1;
 }
+
+struct PresentSample {
+    double seconds = 0;
+    uint64_t shown[2]{};
+    double intervals_ms[2]{};
+
+    double fps() const { return seconds > 0 ? (shown[0] + shown[1]) / seconds : 0; }
+    double mean_interval(int kind) const {
+        return intervals_ms[kind] / std::max<uint64_t>(1, shown[kind]);
+    }
+};
+
+// Mesure les présentations acceptées. La cadence et l'historique de génération
+// peuvent être remis à zéro sans interrompre cette mesure.
+class PresentRate {
+public:
+    PresentSample note(bool real, int64_t now) {
+        if (!last_ || now - last_ >= second) {
+            first_ = last_ = now;
+            last_kind_[0] = last_kind_[1] = 0;
+            last_kind_[!real] = now;
+            sample_ = {};
+            fps_ = 0;
+            return {};
+        }
+        last_ = now;
+        const int kind = !real;
+        ++sample_.shown[kind];
+        if (last_kind_[kind]) sample_.intervals_ms[kind] += (now - last_kind_[kind]) / 1e6;
+        last_kind_[kind] = now;
+        if (now - first_ < second) return {};
+        sample_.seconds = (now - first_) / 1e9;
+        const auto complete = sample_;
+        fps_ = complete.fps();
+        first_ = now;
+        sample_ = {};
+        return complete;
+    }
+
+    double fps(int64_t now) const {
+        return last_ && now - last_ < second ? fps_ : 0;
+    }
+
+private:
+    static constexpr int64_t second = 1000000000;
+    PresentSample sample_;
+    int64_t first_ = 0, last_ = 0, last_kind_[2]{};
+    double fps_ = 0;
+};
 
 inline bool expired(const Output& output, int64_t now, const Pair (&slots)[pair_slots],
                     const std::deque<int>& waiting, uint64_t done) {
