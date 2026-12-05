@@ -38,6 +38,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"dlss", kModesDlss[std::clamp(s.dlss, 0, 5)]},
         {"dlss_model", s.dlss_modele == 2 ? "dlss45" : "dlss4"},
         {"fsr", kModesFsr[std::clamp(s.fsr, 0, 5)]},
+        {"frame_generation", framegen::modes[s.frame_generation]},
         {"fsr_version", s.fsr_version == 4 ? "fsr4" : s.fsr_version == 3 ? "fsr3" : "auto"},
         {"fsr_sharpness", std::to_string(s.fsr_sharpness)},
         {"gpu", s.gpu.empty() ? "auto" : s.gpu},

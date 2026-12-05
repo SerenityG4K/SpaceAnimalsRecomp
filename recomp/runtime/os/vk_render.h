@@ -54,7 +54,9 @@ uint64_t flush_async();
 // fn appelée par le fil de complétion quand le GPU a atteint `serial` (tout de suite si c'est déjà fait)
 void when_done(uint64_t serial, std::function<void()> fn);
 void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz);
-bool present(uint64_t texkey, uint64_t frame, const int32_t* crop = nullptr);   // crop : x, y, l, h (l = 0 : tout)   // false : Vulkan indisponible (présentation GDI)
+bool framegen_paces_display();
+void stop_framegen();
+bool present(uint64_t texkey, uint64_t frame, const int32_t* crop = nullptr, uint64_t vblank = 0);   // crop : x, y, l, h (l = 0 : tout)   // false : Vulkan indisponible (présentation GDI)
 // Diagnostic : copie la texture (couleur) dans un PNG rt_<image>_<n>_<étiquette>.png (moitié de
 // taille, converti en RGBA8 par blit), écrit après la prochaine attente du GPU.
 void capture(uint64_t texkey, uint64_t frame, const char* label);

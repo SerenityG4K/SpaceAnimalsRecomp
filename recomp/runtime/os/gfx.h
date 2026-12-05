@@ -8,6 +8,8 @@ namespace hos {
 
 void gfx_open_window(int width, int height);           // crée la fenêtre hôte (une fois)
 void gfx_present(const float rgba[4], uint64_t frame);  // présente une image (cadencée à 60 Hz)
+double gfx_display_hz();
+bool gfx_display_visible();
 bool gfx_window_focused();                              // la fenêtre hôte a le focus clavier
 void* gfx_window_handle();                             // HWND (moteur Vulkan) ; Linux : SDL_Window*
 #ifndef _WIN32

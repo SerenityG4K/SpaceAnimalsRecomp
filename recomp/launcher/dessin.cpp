@@ -804,9 +804,9 @@ void page_graphismes() {
     panneau(T("gra_titre"));
     float y = PY0 + 58;
 #ifdef _WIN32
-    const float pas = 33;   // neuf réglages depuis le FSR (2026-11-12)
+    const float pas = 30;
 #else
-    const float pas = 31;   // dix sous Linux : le brouillard volumétrique en plus (2026-11-15)
+    const float pas = 28;   // le brouillard volumétrique en plus sous Linux
 #endif
     wchar_t v[64];
     {   // carte graphique : Automatique (la carte que le jeu prendra est nommée), puis chaque carte vue par Vulkan
@@ -898,6 +898,10 @@ void page_graphismes() {
     libelle(y, "reg_fsr_version", "reg_fsr_version_aide");
     selecteur(y, g.reglages.fsr_version == 4 ? L"FSR 4" : g.reglages.fsr_version == 3 ? L"FSR 3.1" : T("gpu_auto"), Z_FSRV_G,
               Z_FSRV_D, fsr_sert);
+    y += pas;
+    libelle(y, "reg_framegen", "reg_framegen_aide");
+    const wchar_t* const modes_framegen[] = {T("dlss_non"), T("gpu_auto"), L"2×", L"3×", L"4×"};
+    selecteur(y, modes_framegen[g.reglages.frame_generation], Z_FRAMEGEN_G, Z_FRAMEGEN_D);
     y += pas;
     // rendu 3D : fixé par le mode du DLSS ou du FSR quand il y en a un (100 % en DLAA ou en natif) ; sous 100 %, mise à
     // l'échelle expérimentale

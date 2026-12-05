@@ -23,7 +23,7 @@ SOURCES = {   # dossier (relatif à recomp/) → extensions
     "shaders": (".py",),
     "bench": (".py",),
     "licences": (".txt",),   # avis et licences des outils fournis dans le paquet (THIRD_PARTY_NOTICES.txt)
-    "verif": (".py", ".txt"),   # vérifications avant chaque version (pas les rapports, privés)
+    "verif": (".py", ".txt", ".cpp"),   # vérifications avant chaque version (pas les rapports, privés)
 }
 LANCEUR_FICHIERS = (".cpp", ".h", ".rc", ".manifest", ".py")
 INTERDITS = (".nup", ".bin", ".o", ".spv", ".mp4", ".log", ".save", ".ini", ".cache", ".png", ".jpg", ".jpeg", ".exe", ".dll",

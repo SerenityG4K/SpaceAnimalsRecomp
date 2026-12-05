@@ -24,8 +24,12 @@
 namespace hos {
 namespace vkr {
 void save_caches();   // vk_render.cpp : écrit pipelines.cache
+void stop_framegen();
 }
 namespace {
+
+std::atomic<double> g_display_hz{0};
+std::atomic<bool> g_display_visible{false};
 
 std::once_flag g_once;
 HWND g_hwnd = nullptr;
@@ -80,6 +84,8 @@ bool touche_menu(WPARAM wp, LPARAM lp) {
     const unsigned sc = (unsigned)((lp >> 16) & 0xFF) | ((lp & (1 << 24)) ? 0xE000u : 0u);
     return menu::touche((unsigned)wp, sc, (lp & (1 << 30)) != 0);
 }
+
+void framegen_monitor(HWND hwnd, bool force);
 
 LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     intptr_t res = 0;
@@ -162,14 +168,63 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         HLOG("gfx", "window moved to a screen with %u %% display scaling", (unsigned)(LOWORD(wp) * 100 / 96));
         return 0;
     }
+    case WM_MOVE:
+    case WM_DISPLAYCHANGE:
+        if (settings().frame_generation) framegen_monitor(h, msg == WM_DISPLAYCHANGE);
+        break;
+    case WM_SIZE:
+        g_display_visible = wp != SIZE_MINIMIZED && IsWindowVisible(h);
+        break;
+    case WM_SHOWWINDOW:
+        g_display_visible = wp && !IsIconic(h);
+        break;
     case WM_CLOSE:
         HLOG("gfx", "window closed: process exiting");
+        g_display_visible = false;
+        vkr::stop_framegen();
         vkr::save_caches();   // pipelines créés pendant la partie
         fflush(nullptr);
         kbm_release();
         ExitProcess(0);
     }
     return DefWindowProcW(h, msg, wp, lp);
+}
+
+void framegen_monitor(HWND hwnd, bool force) {
+    static HMONITOR previous_monitor = nullptr;
+    const auto handle = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (!force && handle == previous_monitor) return;
+    previous_monitor = handle;
+    MONITORINFOEXW monitor{};
+    monitor.cbSize = sizeof monitor;
+    if (!GetMonitorInfoW(handle, &monitor)) {
+        g_display_hz = 0;
+        return;
+    }
+    DEVMODEW mode{};
+    mode.dmSize = sizeof mode;
+    double hz = EnumDisplaySettingsW(monitor.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1
+                    ? mode.dmDisplayFrequency : 0;
+    // Le mode GDI arrondit la cadence. DisplayConfig fournit le rapport exact.
+    UINT32 paths = 0, modes = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &paths, &modes) == ERROR_SUCCESS) {
+        std::vector<DISPLAYCONFIG_PATH_INFO> route(paths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> details(modes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &paths, route.data(), &modes, details.data(), nullptr) == ERROR_SUCCESS) {
+            for (UINT32 i = 0; i < paths; ++i) {
+                const auto& path = route[i];
+                DISPLAYCONFIG_SOURCE_DEVICE_NAME name{};
+                name.header = {DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, sizeof name, path.sourceInfo.adapterId, path.sourceInfo.id};
+                const auto& rate = path.targetInfo.refreshRate;
+                if (rate.Numerator && rate.Denominator && DisplayConfigGetDeviceInfo(&name.header) == ERROR_SUCCESS &&
+                    !wcscmp(monitor.szDevice, name.viewGdiDeviceName)) {
+                    hz = double(rate.Numerator) / rate.Denominator;
+                    break;
+                }
+            }
+        }
+    }
+    g_display_hz = hz;
 }
 
 void window_thread() {
@@ -215,6 +270,7 @@ void window_thread() {
     // barre des tâches. Sert au relevé des shaders de la construction (launcher/preparer.py) : voir le jeu s'ouvrir
     // tout seul pendant la première construction déroutait (demande de l'utilisateur, 2026-11-11).
     static const bool cachee = getenv("RECOMP_WINDOW_HIDDEN") != nullptr;
+    if (settings().frame_generation) framegen_monitor(g_hwnd, true);
     if (cachee) {
         HLOG("gfx", "window hidden (RECOMP_WINDOW_HIDDEN)");
     } else {
@@ -261,7 +317,7 @@ void gfx_count_frame(uint64_t frame) {
     using namespace std::chrono;
     g_vulkan = true;
     auto now = steady_clock::now();
-    std::lock_guard<std::mutex> lk(g_lk);
+    std::unique_lock<std::mutex> lk(g_lk);
     g_frame = frame;
     double dt = duration<double>(now - g_fps_t0).count();
     if (dt >= 1.0) {
@@ -272,9 +328,13 @@ void gfx_count_frame(uint64_t frame) {
         if (++n % 10 == 0) HLOG("gfx", "%.1f fps (frame %llu, Vulkan)", g_fps, (unsigned long long)frame);
         char title[96];
         snprintf(title, sizeof title, "StarFox Remake [recompiled]  -  %.0f fps", g_fps);
+        lk.unlock();
         if (g_hwnd) SetWindowTextA(g_hwnd, title);
     }
 }
+
+double gfx_display_hz() { return g_display_hz.load(); }
+bool gfx_display_visible() { return g_display_visible.load(); }
 
 bool gfx_window_focused() {
     HWND f = GetForegroundWindow();
@@ -398,8 +458,18 @@ void gfx_present(const float rgba[4], uint64_t frame) {
 namespace hos {
 namespace vkr {
 void save_caches();   // vk_render.cpp : écrit pipelines.cache
+void stop_framegen();
 }
 namespace {
+
+std::atomic<double> g_display_hz{0};
+std::atomic<bool> g_display_visible{false};
+
+void framegen_monitor(SDL_Window* window) {
+    const SDL_DisplayID id = window ? SDL_GetDisplayForWindow(window) : 0;
+    const SDL_DisplayMode* mode = id ? SDL_GetCurrentDisplayMode(id) : nullptr;
+    g_display_hz = mode ? mode->refresh_rate : 0;
+}
 
 SDL_Surface* g_icone_jeu = nullptr;   // icône du jeu (fenêtre), nullptr sans elle
 
@@ -617,6 +687,8 @@ void creer_fenetre() {   // fil principal
     }
     g_focus = (SDL_GetWindowFlags(w) & SDL_WINDOW_INPUT_FOCUS) != 0;
     noms_touches();
+    if (settings().frame_generation) framegen_monitor(w);
+    g_display_visible = !cachee;
     g_win = w;
 }
 
@@ -670,9 +742,23 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 HLOG("gfx", "window closed: process exiting");
+                g_display_visible = false;
+                vkr::stop_framegen();
                 vkr::save_caches();   // pipelines créés pendant la partie
                 fflush(nullptr);
                 _exit(0);
+            case SDL_EVENT_WINDOW_DISPLAY_CHANGED:
+            case SDL_EVENT_DISPLAY_CURRENT_MODE_CHANGED:
+                if (settings().frame_generation) framegen_monitor(w);
+                break;
+            case SDL_EVENT_WINDOW_MINIMIZED:
+            case SDL_EVENT_WINDOW_HIDDEN:
+                g_display_visible = false;
+                break;
+            case SDL_EVENT_WINDOW_RESTORED:
+            case SDL_EVENT_WINDOW_SHOWN:
+                g_display_visible = w && !(SDL_GetWindowFlags(w) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED));
+                break;
             case SDL_EVENT_WINDOW_FOCUS_GAINED: g_focus = true; break;
             case SDL_EVENT_WINDOW_FOCUS_LOST: g_focus = false; break;
             case SDL_EVENT_KEY_DOWN:   // Alt+Entrée, F11 : plein écran sans bordure ↔ fenêtré
@@ -710,6 +796,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
             }
         } while (SDL_PollEvent(&e));
     }
+    vkr::stop_framegen();
 }
 
 void gfx_open_window(int width, int height) {
@@ -800,6 +887,9 @@ void gfx_count_frame(uint64_t frame) {
     }
     if (titre) reveiller();
 }
+
+double gfx_display_hz() { return g_display_hz.load(); }
+bool gfx_display_visible() { return g_display_visible.load(); }
 
 bool gfx_window_focused() { return g_win.load() && g_focus.load(); }
 

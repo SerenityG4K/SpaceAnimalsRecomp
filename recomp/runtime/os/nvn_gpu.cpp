@@ -158,17 +158,17 @@ void run_item(Item& it) {
             // le vblank suivant : un calage sans condition coûtait 8 % d'images sur la carte AMD intégrée (35 img/s
             // pour 60 demandées). Essayé aussi : ne caler que si l'image est prête un quart de période avant son
             // vblank ; cela annulait le gain à 120 Hz sans rien rendre à cette carte.
-            const bool cale = settings().frame_pacing;   // (lu à chaque image : le menu en jeu le change en direct)
+            const bool cale = frame_pacing_enabled();   // (lu à chaque image : le menu en jeu le change en direct)
             static int suite = 0;   // images à l'heure de suite (fil du GPU seulement)
             suite = a_l_heure ? std::min(suite + 1, 100000) : 0;
-            if (cale && suite > (int)(rt_cntfrq() / per) / 2) {
+            if (cale && !vkr::framegen_paces_display() && suite > (int)(rt_cntfrq() / per) / 2) {
                 const uint64_t marge = rt_cntfrq() * 3 / 10000;   // 0,3 ms : préparation de la présentation
                 const char* avant = g_gpu_phase.exchange("waiting for the virtual vblank before showing the frame");
                 if (vb > marge) wait_until_tick(vb - marge);
                 g_gpu_phase.store(avant);
             }
         }
-        if (!vkr::present(it.a, it.b, it.crop)) gfx_present(it.clear, it.b);
+        if (!vkr::present(it.a, it.b, it.crop, vb)) gfx_present(it.clear, it.b);
         else gfx_count_frame(it.b);
         vi_frame_displayed(it.b, it.q, vb);
         break;

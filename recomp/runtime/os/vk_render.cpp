@@ -46,6 +46,7 @@ inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); 
 #include "dlss.h"
 #include "fsr.h"
 #include "dlss_spirv.h"
+#include "framegen_vk.h"
 #include "menu.h"
 #include "menu_vk.h"
 
@@ -225,6 +226,7 @@ struct Vk {
     VkSurfaceKHR surf = VK_NULL_HANDLE;
     VkSwapchainKHR sc = VK_NULL_HANDLE;
     VkFormat scfmt = VK_FORMAT_B8G8R8A8_UNORM;
+    VkColorSpaceKHR sc_colorspace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
     VkExtent2D scext{};
     std::vector<VkImage> scimgs;
     HWND hwnd = nullptr;
@@ -665,7 +667,10 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
                                                              : VkExtent2D{(uint32_t)rc.right, (uint32_t)rc.bottom};
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = g.surf;
-    ci.minImageCount = std::max(caps.minImageCount, 2u);
+    const char* framegen_images = getenv("RECOMP_FRAMEGEN_SWAPCHAIN_IMAGES");
+    const bool spare = framegen_images && !strcmp(framegen_images, "4");
+    ci.minImageCount = framegen::window_image_count(caps.minImageCount, caps.maxImageCount,
+                                                    settings().frame_generation != 0, spare);
     ci.imageFormat = sf.format;
     ci.imageColorSpace = sf.colorSpace;
     ci.imageExtent = ext;
@@ -688,7 +693,20 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
     vkGetSwapchainImagesKHR(g.dev, g.sc, &n, nullptr);
     g.scimgs.resize(n);
     vkGetSwapchainImagesKHR(g.dev, g.sc, &n, g.scimgs.data());
+    g.sem_img.resize(n);
+    VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+    for (auto& semaphore : g.sem_img) {
+        if (vkCreateSemaphore(g.dev, &sci, nullptr, &semaphore) != VK_SUCCESS) {
+            for (auto made : g.sem_img) if (made) vkDestroySemaphore(g.dev, made, nullptr);
+            g.sem_img.clear();
+            vkDestroySwapchainKHR(g.dev, g.sc, nullptr);
+            g.sc = VK_NULL_HANDLE;
+            g.sc_stale = true;
+            return false;
+        }
+    }
     g.scfmt = sf.format;
+    g.sc_colorspace = sf.colorSpace;
     g.scext = ext;
     menu::vk::images_fenetre(g.scfmt, g.scimgs);   // menu en jeu (menu_vk.cpp) : vues des nouvelles images
     {
@@ -709,7 +727,8 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
         HLOG("vk", "display %ux%u at %u Hz; present modes:%s", (unsigned)dm.dmPelsWidth, (unsigned)dm.dmPelsHeight,
              (unsigned)dm.dmDisplayFrequency, m.c_str());
     }
-    HLOG("vk", "swapchain %ux%u, %u images, format %d", ext.width, ext.height, n, (int)sf.format);
+    HLOG("vk", "swapchain %ux%u, %u images (%u requested), format %d, present mode %s", ext.width, ext.height, n,
+         ci.minImageCount, (int)sf.format, ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "MAILBOX" : "FIFO");
     return true;
 }
 
@@ -6100,6 +6119,8 @@ void dlss_camera(const nvn::GfxState& s, VkImage mv) {
 // précédent (images fantômes). Mesures journalisées en plus avec RECOMP_DLSS_PROBE=2 (matrices par colonnes : élément
 // [colonne × 4 + ligne]) : rotation de la visée (ligne w) et saut du centre de la caméra (point que les lignes x, y et
 // w envoient sur 0), comparé à son pas moyen récent.
+uint64_t g_camera_cut_frame = 0;
+
 bool dlss_coupe_camera(uint64_t image, const float* c, VkImage mv) {
     auto it = g_dl.cameras.find(mv);
     if (it == g_dl.cameras.end() || it->second.image != image) return false;   // caméra pas relevée à cette image
@@ -6482,6 +6503,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     const bool coupe = dlss_coupe_camera(image, c, mv->img);
     e.reset = creation || !g_dl.derniere || image > g_dl.derniere + 4 || (coupe && !sans_coupe);
     if (coupe) {
+        g_camera_cut_frame = image;
         if (g_dl.coupes < 12) HLOG("dlss", "camera cut: history reset (frame %llu)", (unsigned long long)image);
         if ((long)g_dl.coupes < snap_coupes)
             for (uint64_t k : {0, 1, 2, 4}) g_snap_coupes.insert(image + k);
@@ -8833,7 +8855,493 @@ void surveillance_blocages() {
     }
 }
 
-bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
+static void record_window_image(VkCommandBuffer cb, uint32_t idx, VkImage source, const framegen::Rect& crop) {
+    VkImage dst = g.scimgs[idx];
+    VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = dst;
+    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &ib;
+    vkCmdPipelineBarrier2(cb, &di);
+    if (source) {
+        VkImageBlit bl{};
+        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        const auto [cx, cy, cw, ch, flip] = crop;
+        bl.srcOffsets[0] = {cx, flip ? cy + ch : cy, 0};
+        bl.srcOffsets[1] = {cx + cw, flip ? cy : cy + ch, 1};
+        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        // Format conservé (bandes noires si la fenêtre n'a pas les proportions de l'image) ; copie au plus
+        // proche quand les tailles coïncident (pixel pour pixel), linéaire sinon.
+        const int W = (int)g.scext.width, H = (int)g.scext.height;
+        const auto dst_area = framegen::letterbox(cw, ch, W, H);
+        const int dx = dst_area.x, dy = dst_area.y, dw = dst_area.w, dh = dst_area.h;
+        if (dw != W || dh != H) {
+            VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
+            vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &ib.subresourceRange);
+            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+            mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+            mb.srcAccessMask = mb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            VkDependencyInfo mdi{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+            mdi.memoryBarrierCount = 1;
+            mdi.pMemoryBarriers = &mb;
+            vkCmdPipelineBarrier2(cb, &mdi);
+        }
+        bl.dstOffsets[0] = {dx, dy, 0};
+        bl.dstOffsets[1] = {dx + dw, dy + dh, 1};
+        const bool exact = dw == cw && dh == ch;
+        vkCmdBlitImage(cb, source, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
+                       exact ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
+        static int nlog = 0;
+        if (nlog < 4 && (W != g.last_present_w || H != g.last_present_h)) {
+            nlog++;
+            g.last_present_w = W, g.last_present_h = H;
+            HLOG("vk", "presentation: frame %dx%d → window %dx%d (area %dx%d at %d,%d, %s)", cw, ch, W, H, dw, dh, dx, dy,
+                 exact ? "pixel for pixel" : "linear scaling");
+        }
+    } else {
+        VkClearColorValue c{{0.1f, 0.0f, 0.1f, 1.0f}};
+        vkCmdClearColorImage(cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &ib.subresourceRange);
+    }
+    // Menu en jeu (menu.h, F1), compteur d'images : par-dessus l'image du jeu, à la taille de la fenêtre. L'image
+    // d'écran est en TRANSFER_DST_OPTIMAL avant et après ; rien n'est enregistré quand rien ne se montre.
+    menu::vk::presenter(cb, idx, g.scext.width, g.scext.height);
+    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+    ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    ib.dstAccessMask = 0;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+static VkResult show_window_image(uint32_t idx, VkSemaphore done) {
+    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
+    pi.waitSemaphoreCount = pi.swapchainCount = 1;
+    pi.pWaitSemaphores = &done;
+    pi.pSwapchains = &g.sc;
+    pi.pImageIndices = &idx;
+    return vkQueuePresentKHR(g.q, &pi);
+}
+
+namespace {
+
+using DisplayClock = std::chrono::steady_clock;
+int64_t display_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(DisplayClock::now().time_since_epoch()).count();
+}
+
+struct FramegenDisplay {
+    struct Command {
+        VkCommandPool pool = VK_NULL_HANDLE;
+        VkCommandBuffer cb = VK_NULL_HANDLE;
+        VkSemaphore acquired = VK_NULL_HANDLE;
+        uint64_t serial = 0;
+    };
+    struct Prepared {
+        uint32_t image = 0;
+        int64_t due = 0;
+        bool real = false, suboptimal = false;
+    } prepared;
+    framegen::Resources resources;
+    framegen::Timing timing;
+    framegen::Rect rect{};
+    VkFormat format = VK_FORMAT_UNDEFINED, target = VK_FORMAT_UNDEFINED;
+    uint64_t frame = 0, last_copy = 0;
+    double hz = 0;
+    int generated_capacity = 0;
+    int64_t last_source = 0;
+    framegen::GenerationBackoff generation_backoff;
+    framegen::Pair pairs[framegen::pair_slots];
+    Command commands[6];
+    Command* next_command = std::begin(commands);
+    std::deque<int> jobs;
+    std::condition_variable wake;
+    std::thread worker;
+    std::atomic<bool> failed{false}, stopping{false};
+    framegen::PresentRate present_rate;
+    uint64_t skipped_late = 0, skipped_cut = 0, skipped_queue = 0, auto_pauses = 0;
+    uint64_t queue_full = 0, acquire_retries = 0, gpu_retries = 0, queue_recovered = 0, queue_pauses = 0;
+    size_t depth = 0;
+};
+
+FramegenDisplay& framegen_display() {
+    // Le processus possède les objets Vulkan. La fermeture normale arrête le fil
+    // et libère ses ressources avant de fermer la fenêtre.
+    static auto* display = new FramegenDisplay;
+    return *display;
+}
+
+void present_prepared(FramegenDisplay& d);
+
+void reset_display_jobs(FramegenDisplay& d) {
+    // Une image déjà acquise doit terminer son cycle avant la recréation.
+    if (d.prepared.due) present_prepared(d);
+    while (!d.jobs.empty()) framegen::release_front(d.pairs, d.jobs);
+    d.timing.reset();
+    d.frame = 0;
+    d.last_source = 0;
+    d.wake.notify_all();
+}
+
+void destroy_display_commands(FramegenDisplay& d) {
+    const auto destroy_pool = reinterpret_cast<PFN_vkDestroyCommandPool>(vkGetDeviceProcAddr(g.dev, "vkDestroyCommandPool"));
+    for (auto& command : d.commands) {
+        if (command.acquired) vkDestroySemaphore(g.dev, command.acquired, nullptr);
+        if (command.pool) destroy_pool(g.dev, command.pool, nullptr);
+        command = {};
+    }
+    d.next_command = std::begin(d.commands);
+}
+
+VkResult create_display_commands(FramegenDisplay& d) {
+    for (auto& command : d.commands) {
+        VkCommandPoolCreateInfo pci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pci.queueFamilyIndex = g.qf;
+        auto result = vkCreateCommandPool(g.dev, &pci, nullptr, &command.pool);
+        if (result != VK_SUCCESS) return result;
+        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        ci.commandPool = command.pool;
+        ci.commandBufferCount = 1;
+        result = vkAllocateCommandBuffers(g.dev, &ci, &command.cb);
+        if (result != VK_SUCCESS) return result;
+        VkSemaphoreCreateInfo si{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+        result = vkCreateSemaphore(g.dev, &si, nullptr, &command.acquired);
+        if (result != VK_SUCCESS) return result;
+    }
+    return VK_SUCCESS;
+}
+
+void framegen_failed(FramegenDisplay& d, const char* reason, VkResult result) {
+    if (d.failed.exchange(true)) return;
+    check_vk(result, "frame generation");
+    HLOG("framegen", "disabled for this session: %s (%d)", reason, int(result));
+    reset_display_jobs(d);
+    if (!g.lost) check_vk(vkDeviceWaitIdle(g.dev), "frame generation cleanup");
+    d.resources.reset();
+    destroy_display_commands(d);
+}
+
+void note_display_present(FramegenDisplay& d, bool real, int64_t now) {
+    if (!real) d.generation_backoff.generated();
+    const auto sample = d.present_rate.note(real, now);
+    if (!sample.seconds) return;
+    if (getenv("RECOMP_PERF"))
+        HLOG("framegen", "real %llu, generated %llu in %.2f s (%.1f presents/s), intervals %.2f/%.2f ms, "
+                         "skipped late %llu, cut %llu, queue %llu, auto pauses %llu, max queued %zu; "
+                         "queue full %llu, WSI retries %llu, GPU retries %llu, queue waits recovered %llu, queue pauses %llu",
+             (unsigned long long)sample.shown[0], (unsigned long long)sample.shown[1], sample.seconds, sample.fps(),
+             sample.mean_interval(0), sample.mean_interval(1),
+             (unsigned long long)d.skipped_late, (unsigned long long)d.skipped_cut,
+             (unsigned long long)d.skipped_queue, (unsigned long long)d.auto_pauses, d.depth,
+             (unsigned long long)d.queue_full, (unsigned long long)d.acquire_retries, (unsigned long long)d.gpu_retries,
+             (unsigned long long)d.queue_recovered, (unsigned long long)d.queue_pauses);
+    d.skipped_late = d.skipped_cut = d.skipped_queue = d.auto_pauses = 0;
+    d.queue_full = d.acquire_retries = d.gpu_retries = 0;
+    d.queue_recovered = d.queue_pauses = 0;
+    d.depth = 0;
+}
+
+void present_prepared(FramegenDisplay& d) {
+    const auto p = d.prepared;
+    d.prepared = {};
+    const VkResult result = show_window_image(p.image, g.sem_img[p.image]);
+    if (p.suboptimal || result == VK_SUBOPTIMAL_KHR || result == VK_ERROR_OUT_OF_DATE_KHR)
+        g.sc_stale = true;
+    if (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR) {
+        note_display_present(d, p.real, display_ns());
+    } else if (result != VK_ERROR_OUT_OF_DATE_KHR) {
+        framegen_failed(d, "display present", result);
+    }
+}
+
+// g_vk_lk sérialise la swapchain, la file Vulkan et le menu avec le
+// producteur. Les attentes du pacer se font sans ce verrou.
+void framegen_worker(FramegenDisplay& d) {
+    std::unique_lock<std::mutex> lock(g_vk_lk);
+    while (!d.stopping) {
+        if (d.failed || (d.jobs.empty() && !d.prepared.due)) {
+            d.wake.wait(lock, [&] { return d.stopping || (!d.failed && !d.jobs.empty()); });
+            continue;
+        }
+        if (g.sc_stale || g.lost || !gfx_display_visible()) {
+            reset_display_jobs(d);
+            continue;
+        }
+        const auto now = DisplayClock::now();
+        if (d.prepared.due) {
+            const auto due = DisplayClock::time_point(std::chrono::nanoseconds(d.prepared.due));
+            if (now < due) d.wake.wait_until(lock, due);
+            else present_prepared(d);
+            continue;
+        }
+        const int index = d.jobs.front();
+        auto& job = d.pairs[index];
+        const auto& output = job.schedule.outputs[job.next];
+        const auto due = DisplayClock::time_point(std::chrono::nanoseconds(output.due));
+        // Envoyer la copie un peu en avance, avant les dessins suivants.
+        // L'appel de présentation garde son échéance.
+        const auto lead = std::chrono::nanoseconds(
+            framegen::copy_lead(settings().frame_generation, settings().refresh_rate, d.hz));
+        if (now < due - lead) {
+            d.wake.wait_until(lock, due - lead);
+            continue;
+        }
+        const bool last = job.next + 1 == job.schedule.count;
+        auto advance = [&] {
+            ++job.next;
+            if (last) framegen::release_front(d.pairs, d.jobs);
+        };
+        const uint64_t done = gpu_done_serial();
+        auto& command = *d.next_command;
+        const int64_t now_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now.time_since_epoch()).count();
+        if (framegen::expired(output, now_ns, d.pairs, d.jobs, done)) {
+            ++d.skipped_late;
+            if (!output.real() && settings().frame_generation == 1 && d.generation_backoff.missed(now_ns))
+                ++d.auto_pauses;
+            advance();
+            continue;
+        }
+        if (done < job.producer || done < command.serial) {
+            ++d.gpu_retries;
+            d.wake.wait_for(lock, std::chrono::microseconds(500));
+            continue;
+        }
+        const bool has_generated = !job.schedule.outputs[0].real();
+        const bool cut = has_generated && d.resources.cut(index);
+        if (cut && !last) {
+            ++d.skipped_cut;
+            advance();
+            continue;
+        }
+
+        uint32_t image = 0;
+        VkResult r = vkAcquireNextImageKHR(g.dev, g.sc, 0, command.acquired, VK_NULL_HANDLE, &image);
+        if (r == VK_NOT_READY || r == VK_TIMEOUT) {
+            ++d.acquire_retries;
+            d.wake.wait_for(lock, std::chrono::microseconds(500));
+            continue;
+        }
+        if (r == VK_ERROR_OUT_OF_DATE_KHR) {
+            g.sc_stale = true;
+            continue;
+        }
+        const bool suboptimal = r == VK_SUBOPTIMAL_KHR;
+        if (!suboptimal && r != VK_SUCCESS) {
+            framegen_failed(d, "swapchain acquisition", r);
+            continue;
+        }
+        const bool real = cut || output.real();
+        // Une seule préparation du tampon, même si le compositeur a imposé
+        // plusieurs tentatives d'acquisition.
+        VkResult recorded = vkResetCommandPool(g.dev, command.pool, 0);
+        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        if (recorded == VK_SUCCESS) recorded = vkBeginCommandBuffer(command.cb, &bi);
+        if (recorded == VK_SUCCESS) {
+            const auto extent = d.resources.extent();
+            const framegen::Rect crop{0,0,int32_t(extent.width),int32_t(extent.height),false};
+            record_window_image(command.cb, image, d.resources.output(index, job.next, real), crop);
+            recorded = vkEndCommandBuffer(command.cb);
+        }
+
+        const VkSemaphore signals[] = {g.timeline, g.sem_img[image]};
+        const uint64_t serial = g.submitted + 1, signal_values[] = {serial, 0}, wait_value = 0;
+        VkTimelineSemaphoreSubmitInfo ti{VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO};
+        ti.waitSemaphoreValueCount = 1;
+        ti.pWaitSemaphoreValues = &wait_value;
+        ti.signalSemaphoreValueCount = 2;
+        ti.pSignalSemaphoreValues = signal_values;
+        const VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.pNext = &ti;
+        submit.waitSemaphoreCount = submit.commandBufferCount = 1;
+        submit.pWaitSemaphores = &command.acquired;
+        submit.pWaitDstStageMask = &wait_stage;
+        submit.pCommandBuffers = &command.cb;
+        submit.signalSemaphoreCount = 2;
+        submit.pSignalSemaphores = signals;
+        if (recorded != VK_SUCCESS) {
+            // Consommer l'acquisition même si la copie n'a pas pu être enregistrée.
+            // La recréation rend l'image acquise à l'ancienne swapchain.
+            submit.commandBufferCount = 0;
+            submit.pCommandBuffers = nullptr;
+            submit.signalSemaphoreCount = ti.signalSemaphoreValueCount = 1;
+        }
+        r = vkQueueSubmit(g.q, 1, &submit, VK_NULL_HANDLE);
+        if (r == VK_SUCCESS) g.submitted = serial;
+        if (r != VK_SUCCESS || recorded != VK_SUCCESS) {
+            g.sc_stale = true;
+            framegen_failed(d, "display submission", r == VK_SUCCESS ? recorded : r);
+            continue;
+        }
+        command.serial = job.retired = d.last_copy = serial;
+        if (++d.next_command == std::end(d.commands)) d.next_command = std::begin(d.commands);
+        d.prepared = {image, output.due, real, suboptimal};
+        advance();
+    }
+}
+
+// Attendre avant begin_frame(), sans référence à un tampon de commandes, à
+// l'image du jeu ou à la swapchain pendant que le verrou est rendu au fil d'affichage.
+int available_display_pair(std::unique_lock<std::mutex>& lock) {
+    auto& d = framegen_display();
+    const auto active = [&] {
+        return d.frame && !d.failed && !d.stopping && !g.sc_stale && !g.lost && gfx_display_visible();
+    };
+    if (!active()) return -1;
+    const auto reserve = [&] { return framegen::reserve_pair(d.pairs, gpu_done_serial()); };
+    int index = reserve();
+    if (index >= 0) return index;
+    const auto wait_until = [&](int64_t ns) {
+        d.wake.wait_until(lock, DisplayClock::time_point(std::chrono::nanoseconds(ns)));
+        return active();
+    };
+    index = framegen::wait_for_pair(1000000000ll / settings().refresh_rate, display_ns, wait_until, reserve);
+    if (index >= 0) ++d.queue_recovered;
+    return index;
+}
+
+// Appelé sur le fil NVN, sous g_vk_lk.  -2 : présentation directe, -1 : sans
+// sortie (intervalle Auto sans créneau), sinon index du travail.
+int record_framegen(Image* src, uint64_t frame, const int32_t* crop, uint64_t vblank, int mode, int index) {
+    if (!mode) return -2;
+    auto& d = framegen_display();
+    if (d.failed || d.stopping) return -2;
+    if (!g.sc || g.sc_stale || !src || !gfx_display_visible()) {
+        reset_display_jobs(d);
+        return -2;
+    }
+    if (d.generation_backoff.direct(display_ns())) {
+        if (d.frame) reset_display_jobs(d);
+        return -2;
+    }
+    const auto rect = framegen::source_rect(src->w, src->h, crop, !nvn::g_origin_upper_left);
+    if (!rect.w || !rect.h) {
+        reset_display_jobs(d);
+        return -2;
+    }
+    if (g.sc_colorspace != VK_COLOR_SPACE_SRGB_NONLINEAR_KHR) {
+        framegen_failed(d, "unsupported display color space", VK_ERROR_FORMAT_NOT_SUPPORTED);
+        return -2;
+    }
+    const double measured_hz = gfx_display_hz();
+    const double hz = measured_hz > 0 ? measured_hz : 60;
+    const int generated_capacity = mode == 1 ? framegen::auto_capacity(hz) : mode - 1;
+    const auto current = d.resources.extent();
+    if (!current.width || current.width != uint32_t(rect.w) || current.height != uint32_t(rect.h) ||
+        src->fmt != d.format || g.scfmt != d.target || generated_capacity != d.generated_capacity) {
+        reset_display_jobs(d);
+        if (d.failed || g.sc_stale) return -2;
+        if (current.width) check_vk(vkDeviceWaitIdle(g.dev), "frame generation resize");
+        VkFormatProperties from{}, internal{}, to{};
+        vkGetPhysicalDeviceFormatProperties(g.pd, src->fmt, &from);
+        vkGetPhysicalDeviceFormatProperties(g.pd, framegen::color_format, &internal);
+        vkGetPhysicalDeviceFormatProperties(g.pd, g.scfmt, &to);
+        constexpr VkFormatFeatureFlags require = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+            VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if (!(from.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+            !(to.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT) ||
+            (internal.optimalTilingFeatures & require) != require) {
+            framegen_failed(d, "unsupported window image format", VK_ERROR_FORMAT_NOT_SUPPORTED);
+            return -2;
+        }
+        VkPhysicalDeviceMemoryProperties memory{};
+        vkGetPhysicalDeviceMemoryProperties(g.pd, &memory);
+        auto r = d.resources.init(g.dev, vkGetDeviceProcAddr, memory, {uint32_t(rect.w), uint32_t(rect.h)},
+                                  generated_capacity);
+        if (r == VK_SUCCESS && !d.worker.joinable()) r = create_display_commands(d);
+        if (r != VK_SUCCESS) {
+            framegen_failed(d, "Vulkan resource creation", r);
+            return -2;
+        }
+        for (auto& pair : d.pairs) pair = {};
+        if (!d.worker.joinable()) {
+            try {
+                d.worker = std::thread(framegen_worker, std::ref(d));
+            } catch (const std::system_error&) {
+                framegen_failed(d, "display thread creation", VK_ERROR_INITIALIZATION_FAILED);
+                return -2;
+            }
+        }
+        d.format = src->fmt;
+        d.target = g.scfmt;
+        d.generated_capacity = generated_capacity;
+    }
+
+    const int64_t now = display_ns();
+    const bool continuous = d.frame && d.frame + 1 == frame && d.rect == rect && d.hz == hz && now - d.last_source <= 100000000;
+    if (!continuous) reset_display_jobs(d);
+    if (d.failed || g.sc_stale) return -2;
+    if (d.hz != hz) HLOG("framegen", "%s on %.3f Hz display, up to %d outputs per interval",
+                         framegen::modes[mode], hz, mode == 1 ? framegen::auto_capacity(hz) : mode);
+    d.hz = hz;
+
+    if (index < 0) index = framegen::reserve_pair(d.pairs, gpu_done_serial());
+    if (index < 0) {
+        ++d.queue_full;
+        d.skipped_queue += 1 + d.jobs.size();
+        if (d.generation_backoff.overloaded(now, 1000000000ll / settings().refresh_rate)) ++d.queue_pauses;
+        reset_display_jobs(d);
+        return -2;
+    }
+    auto* pair = &d.pairs[index];
+    int64_t alignment = 0;
+    const auto tick = rt_cntvct();
+    if (frame_pacing_enabled() && vblank > tick)
+        alignment = now + int64_t((vblank - tick) * 1e9 / rt_cntfrq());
+    pair->schedule = d.timing.next(mode, now, 1000000000ll / settings().refresh_rate, hz, continuous, alignment);
+    pair->next = 0;
+    d.resources.record(g.cb, src->img, rect, index, pair->schedule, continuous, g_camera_cut_frame == frame);
+    d.rect = rect;
+    d.frame = frame;
+    d.last_source = now;
+    return index;
+}
+
+void enqueue_framegen(int index, uint64_t serial) {
+    if (index < 0) return;
+    auto& d = framegen_display();
+    auto& pair = d.pairs[index];
+    pair.producer = serial;
+    if (!pair.schedule.count) return;
+    pair.pending = true;
+    d.jobs.push_back(index);
+    d.depth = std::max(d.depth, d.jobs.size());
+    d.wake.notify_one();
+}
+
+}  // namespace
+
+bool framegen_paces_display() {
+    if (!settings().frame_generation || !gfx_display_visible()) return false;
+    auto& d = framegen_display();
+    return !d.failed && !d.stopping;
+}
+
+void stop_framegen() {
+    if (!settings().frame_generation) return;
+    auto& d = framegen_display();
+    {
+        std::lock_guard<std::mutex> lock(g_vk_lk);
+        d.stopping = true;
+        d.wake.notify_all();
+    }
+    if (d.worker.joinable()) d.worker.join();
+    std::lock_guard<std::mutex> lock(g_vk_lk);
+    if (g.dev && d.resources.extent().width) {
+        reset_display_jobs(d);
+        if (!g.lost) check_vk(vkDeviceWaitIdle(g.dev), "frame generation shutdown");
+        d.resources.reset();
+        destroy_display_commands(d);
+    }
+}
+
+bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, uint64_t vblank) {
     {
         g_gpu_images++;
         static std::once_flag une;
@@ -8852,10 +9360,16 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     stall_series(frame);
     static const bool perf = getenv("RECOMP_PERF") != nullptr;
     auto t_in = std::chrono::steady_clock::now();
-    std::lock_guard<std::mutex> lk(g_vk_lk);
+    std::unique_lock<std::mutex> lk(g_vk_lk);
     double t_lock = ms_since(t_in);
     ensure_init();
-    if (!g.ok) return false;
+    if (!g.ok) {
+        if (g.failed && settings().frame_generation && !framegen_display().failed.exchange(true))
+            HLOG("framegen", "disabled for this session: Vulkan renderer unavailable");
+        return false;
+    }
+    const int mode = settings().frame_generation;
+    const int available_pair = mode ? available_display_pair(lk) : -1;
     begin_frame();
     end_render();
     Image* src = get_image(texkey);
@@ -8887,6 +9401,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         VkSurfaceCapabilitiesKHR caps;
         if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g.pd, g.surf, &caps) == VK_SUCCESS && caps.currentExtent.width &&
             caps.currentExtent.height) {
+            if (settings().frame_generation) reset_display_jobs(framegen_display());
             vkDeviceWaitIdle(g.dev);
             menu::vk::images_fenetre(VK_FORMAT_UNDEFINED, {});   // vues des images de l'ancienne swapchain (menu en jeu)
             for (VkSemaphore sm : g.sem_img) vkDestroySemaphore(g.dev, sm, nullptr);   // recréés avec les images
@@ -8899,9 +9414,17 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
             HLOG("vk", "swapchain recreated (%ux%u)", g.scext.width, g.scext.height);
         }
     }
+    const int job = record_framegen(src, frame, crop, vblank, mode, available_pair);
+    const auto area = src ? framegen::source_rect(src->w, src->h, crop, !nvn::g_origin_upper_left) : framegen::Rect{};
     bool have = false;
     Vk::Slot& sl = g.slots[g.slot];   // emplacement de l'enregistrement en cours (begin_frame ci-dessus)
-    if (g.sc && !g.sc_stale) {
+    if (job == -2 && g.sc && !g.sc_stale && (!mode || gfx_display_visible() || getenv("RECOMP_WINDOW_HIDDEN"))) {
+        // Les tampons du menu sont partagés par les deux chemins.
+        if (mode) {
+            auto& display = framegen_display();
+            wait_serial(display.last_copy, "frame generation to direct presentation");
+            display.last_copy = 0;
+        }
         Phase ph("vkAcquireNextImageKHR (waiting for a free display image)");
         VkResult ar = vkAcquireNextImageKHR(g.dev, g.sc, UINT64_MAX, sl.sem_acq, VK_NULL_HANDLE, &idx);
         have = ar == VK_SUCCESS || ar == VK_SUBOPTIMAL_KHR;
@@ -8910,101 +9433,20 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         if (!have && nwarn++ < 5) HLOG("vk", "display image acquisition failed (%d): frame not shown", (int)ar);
     }
     double d_acq = ms_since(t_acq);
-    VkImage dst = have ? g.scimgs[idx] : VK_NULL_HANDLE;
-    VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    ib.image = dst;
-    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di.imageMemoryBarrierCount = 1;
-    di.pImageMemoryBarriers = &ib;
-    if (have) vkCmdPipelineBarrier2(g.cb, &di);
-    if (!have) {
-    } else if (src) {
-        VkImageBlit bl{};
-        bl.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        // origine bas-gauche : l'image est rangée retournée en mémoire
-        int cx = 0, cy = 0, cw = (int)src->w, ch = (int)src->h;
-        if (crop && crop[2] > 0 && crop[3] > 0)   // zone présentée (nvnWindowSetCrop)
-            cx = crop[0], cy = crop[1], cw = std::min(crop[2], (int)src->w - cx), ch = std::min(crop[3], (int)src->h - cy);
-        if (nvn::g_origin_upper_left) bl.srcOffsets[0] = {cx, cy, 0}, bl.srcOffsets[1] = {cx + cw, cy + ch, 1};
-        else bl.srcOffsets[0] = {cx, cy + ch, 0}, bl.srcOffsets[1] = {cx + cw, cy, 1};
-        bl.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-        // Format conservé (bandes noires si la fenêtre n'a pas les proportions de l'image) ; copie au plus
-        // proche quand les tailles coïncident (pixel pour pixel), linéaire sinon.
-        const int W = (int)g.scext.width, H = (int)g.scext.height;
-        int dw = W, dh = H;
-        if (cw > 0 && ch > 0) {
-            if ((int64_t)W * ch > (int64_t)H * cw) dw = (int)((int64_t)H * cw / ch);
-            else dh = (int)((int64_t)W * ch / cw);
-        }
-        const int dx = (W - dw) / 2, dy = (H - dh) / 2;
-        if (dw != W || dh != H) {
-            VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};
-            vkCmdClearColorImage(g.cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &black, 1, &ib.subresourceRange);
-            VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
-            mb.srcStageMask = mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
-            mb.srcAccessMask = mb.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            VkDependencyInfo mdi{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-            mdi.memoryBarrierCount = 1;
-            mdi.pMemoryBarriers = &mb;
-            vkCmdPipelineBarrier2(g.cb, &mdi);
-        }
-        bl.dstOffsets[0] = {dx, dy, 0};
-        bl.dstOffsets[1] = {dx + dw, dy + dh, 1};
-        const bool exact = dw == cw && dh == ch;
-        vkCmdBlitImage(g.cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
-                       exact ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
-        static int nlog = 0;
-        if (nlog < 4 && (W != g.last_present_w || H != g.last_present_h)) {
-            nlog++;
-            g.last_present_w = W, g.last_present_h = H;
-            HLOG("vk", "presentation: frame %dx%d → window %dx%d (area %dx%d at %d,%d, %s)", cw, ch, W, H, dw, dh, dx, dy,
-                 exact ? "pixel for pixel" : "linear scaling");
-        }
-    } else {
-        VkClearColorValue c{{0.1f, 0.0f, 0.1f, 1.0f}};
-        vkCmdClearColorImage(g.cb, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &c, 1, &ib.subresourceRange);
-    }
-    // Menu en jeu (menu.h, F1), compteur d'images : par-dessus l'image du jeu, à la taille de la fenêtre. L'image
-    // d'écran est en TRANSFER_DST_OPTIMAL avant et après ; rien n'est enregistré quand rien ne se montre.
-    if (have) menu::vk::presenter(g.cb, idx, g.scext.width, g.scext.height);
-    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
-    ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-    ib.dstAccessMask = 0;
-    if (have) vkCmdPipelineBarrier2(g.cb, &di);
+    if (have) record_window_image(g.cb, idx, src && area.w && area.h ? src->img : VK_NULL_HANDLE, area);
     static const long audit_every = getenv("RECOMP_POOL_AUDIT") ? atol(getenv("RECOMP_POOL_AUDIT")) : 0;
     if (audit_every > 0 && frame % (uint64_t)audit_every == 0) pool_audit(frame);
     ft_end(true, frame);
     vkEndCommandBuffer(g.cb);
     g.recording = false;
-    // fin de copie vers l'image d'écran : un sémaphore par image (réutilisé quand l'image revient)
-    VkSemaphore done_sem = VK_NULL_HANDLE;
-    if (have) {
-        while (g.sem_img.size() <= idx) {
-            VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-            VkSemaphore sm = VK_NULL_HANDLE;
-            vkCreateSemaphore(g.dev, &sci, nullptr, &sm);
-            g.sem_img.push_back(sm);
-        }
-        done_sem = g.sem_img[idx];
-    }
+    const VkSemaphore done_sem = have ? g.sem_img[idx] : VK_NULL_HANDLE;
     auto t_sub = std::chrono::steady_clock::now();
     g.cur_frame = frame;
     const uint64_t serial = submit_cb("presentation", have ? sl.sem_acq : VK_NULL_HANDLE, done_sem);
     double d_sub = ms_since(t_sub);
-    VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
-    pi.waitSemaphoreCount = 1;
-    pi.pWaitSemaphores = &done_sem;
-    pi.swapchainCount = 1;
-    pi.pSwapchains = &g.sc;
-    pi.pImageIndices = &idx;
+    enqueue_framegen(job, serial);
     auto t_pr = std::chrono::steady_clock::now();
-    if (perf) {
+    if (perf && job == -2) {
         // Régularité des présentations à l'écran réel (issue n° 41) : écart de chaque intervalle entre deux appels à
         // la période de l'écran virtuel. Les temps d'image du jeu peuvent être plats et ces instants irréguliers : sur
         // un écran à fréquence fixe, une image dure alors un balayage de plus ou de moins que sa voisine.
@@ -9028,7 +9470,10 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     }
     if (have) {
         Phase ph("vkQueuePresentKHR (handing the frame to the display)");
-        VkResult pr = vkQueuePresentKHR(g.q, &pi);
+        VkResult pr = show_window_image(idx, done_sem);
+        check_vk(pr, "direct present");
+        if (mode && (pr == VK_SUCCESS || pr == VK_SUBOPTIMAL_KHR))
+            note_display_present(framegen_display(), true, display_ns());
         if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) g.sc_stale = true;
     }
     double d_pr = ms_since(t_pr);
@@ -9265,6 +9710,10 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
 }  // namespace vkr
 
 // Menu en jeu (menu.h) : la technique en service, dite sous les lignes de l'onglet Graphismes
+double menu::hote::present_fps() {
+    return settings().frame_generation ? vkr::framegen_display().present_rate.fps(vkr::display_ns()) : 0;
+}
+
 std::string menu::hote::technique() {
     if (!dlss::pret()) return "";
     const char* d = dlss::description();
