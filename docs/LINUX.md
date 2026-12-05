@@ -25,7 +25,7 @@ the line numbers quoted by Vulkan error messages (`VKCHK`, `__LINE__`) differ.
 | Win32 keyboard, XInput | SDL3 keyboard and controllers (`recomp.ini` scancodes unchanged: `scancodes.h`) — `input.cpp` |
 | WASAPI | SDL3 audio stream — `audio_out.cpp` |
 | DLSS: driver's `_nvngx.dll`, `nvngx_dlss.dll` | NVIDIA driver's `libnvidia-ngx.so.1`, `libnvidia-ngx-dlss.so` from the same SDK (outils/dlss) |
-| FSR: AMD's signed DLLs (FidelityFX SDK 2.4, outils/fsr) | Linux library supplied by the player (Graphics page), FSR 4 included — `fsr.cpp` |
+| FSR: AMD's signed DLLs (FidelityFX SDK 2.4, outils/fsr) | FSR 3.1 built with the game from the FidelityFX SDK 1.1.4 sources (`recomp/fsr3`); FSR 4: Linux library supplied by the player (Graphics page) — `fsr.cpp` |
 | Media Foundation recording | not available |
 | WinLibs GCC + Clang | zig 0.17 (clang, libc++, glibc 2.31 headers) — `plateforme.py` |
 | launcher: Win32, Direct2D, DirectWrite, Media Foundation | **same code**: Win32 implemented on POSIX/SDL3 (`win32_linux.cpp`), Direct2D/DirectWrite on cairo/pango (`d2d_cairo.h`), MPEG-1 background videos played by pl_mpeg |
@@ -109,14 +109,21 @@ recomp/outils/python/bin/python3 -u recomp/launcher/preparer.py --copie "<your c
   3060 Laptop (driver 595.99, X11). On RTX 20 and 30 cards the DLSS 4.5 model costs more (no native FP8: about 42 fps
   in DLAA there, 60 in Quality), so DLSS 4, the default, is the better choice on them. Balanced to Ultra performance,
   Wayland and older drivers are untried.
-- FSR (2026-12-01): AMD publishes FSR for Windows only. On Linux:
+- FSR (2026-12-01): AMD publishes FSR for Windows only. Two options on Linux:
+  * FSR 3.1, on any card, built while the game is prepared ("fsr3" step, `recomp/fsr3/fsr3_linux.py`) from the
+    FidelityFX SDK 1.1.4 sources (MIT license; 198 MB archive downloaded once from AMD's repository, SHA-256 checked,
+    kept in `build/full/fsr3`): `build/full/fsr/amd_fidelityfx_vk.so`. AMD's shader tool (Windows only) is replaced by
+    `fsr3_shaders.py` (glslang and SPIR-V reflection); a few fixes to AMD's code are made on a copy (context size,
+    4-byte wchar_t; a Vulkan function requested under its extension name; alignment of the scratch memory, without which
+    clang crashes at creation). A failure does not stop the build: FSR then stays off;
   * FSR 4, with a Linux library (`amd_fidelityfx_upscaler_vk.so`) the player chooses themselves in the Graphics page
     (`fsr4_library` key), as in Longshot; the launcher does not say where to get it. It needs the older Vulkan device
     description (without it, creation returns code 6) and an exposure image every frame (1×1, 1.0). On cards with
     cooperative matrices and 8-bit floats (RDNA 4), the game enables these extensions and imposes the FP8 model, which
     the library would not pick by itself (INT8): on an RX 9070 XT (RADV, Mesa 26.3, native 2560×1440), 1.21 ms per
     frame instead of 2.06, with no visible difference in game. `RECOMP_FSR_NO_FP8=1`: INT8 model.
-  Without it, FSR stays off and the game keeps its anti-aliasing. Tried in Native on an RX 9070 XT, Wayland (CachyOS).
+  With an FSR 4 library chosen, it is used, unless `fsr_version = fsr3`. Tried in Native and Quality on an RX 9070 XT,
+  Wayland (CachyOS).
 - Automatic GPU choice: Mesa's software renderer (llvmpipe) is set aside by the game and not listed by the launcher. It
   reports system RAM as video memory and was picked over an integrated GPU on PCs without a discrete card (no picture).
   The `gpu` setting can still name it.

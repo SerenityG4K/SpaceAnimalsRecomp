@@ -123,12 +123,12 @@ const Texte TEXTES[] = {
 #ifdef _WIN32
     {"reg_fsr_manque", L"fichiers d'AMD absents (outils\\fsr)", L"AMD's files missing (outils\\fsr)"},
 #else
-    {"reg_fsr_manque", L"choisissez la bibliothèque FSR 4 plus bas", L"choose the FSR 4 library below"},
+    {"reg_fsr_manque", L"FSR 3.1 absent : reconstruire le jeu", L"FSR 3.1 missing: rebuild the game"},
 #endif
     {"fsr_natif", L"Natif (100 %)", L"Native (100%)"},
     // Linux : bibliothèque FSR 4 du joueur (2026-12-01)
     {"reg_fsr4_lib", L"Bibliothèque FSR 4", L"FSR 4 library"},
-    {"reg_fsr4_lib_aide", L"facultatif : votre propre fichier", L"optional: your own file"},
+    {"reg_fsr4_lib_aide", L"facultatif ; sans elle : FSR 3.1", L"optional; without it: FSR 3.1"},
     {"reg_fsr4_lib_absente", L"fichier introuvable", L"file not found"},
     {"dialogue_fsr4", L"Choisir la bibliothèque FSR 4 (amd_fidelityfx_upscaler_vk.so)",
      L"Choose the FSR 4 library (amd_fidelityfx_upscaler_vk.so)"},
@@ -150,14 +150,15 @@ const Texte TEXTES[] = {
      L"then enlarged. Changing the graphics card redoes the shader preparation. Applies at the next game launch."},
 #else
     {"gra_note", L"Le DLSS et le FSR remplacent l'anticrénelage du jeu. Le DLSS n'est proposé qu'avec une carte NVIDIA "
-                 L"RTX (et libnvidia-ngx-dlss.so dans outils/dlss). AMD ne publie pas le FSR pour Linux : choisissez "
-                 L"votre propre bibliothèque FSR 4. Les mises à l'échelle sont expérimentales (Qualité à Ultra perf., "
-                 L"Rendu 3D sous 100 %). Changer de carte graphique refait la préparation des shaders. Valable au "
-                 L"prochain lancement du jeu.",
+                 L"RTX (et libnvidia-ngx-dlss.so dans outils/dlss). AMD ne publie pas le FSR pour Linux : le FSR 3.1 "
+                 L"est construit avec le jeu depuis les sources d'AMD ; pour le FSR 4, choisissez votre propre "
+                 L"bibliothèque. Mises à l'échelle expérimentales (Qualité à Ultra perf., Rendu 3D sous 100 %). Changer "
+                 L"de carte graphique refait la préparation des shaders. Valable au prochain lancement du jeu.",
      L"DLSS and FSR replace the game's anti-aliasing. DLSS is only offered with an NVIDIA RTX card (and "
-     L"libnvidia-ngx-dlss.so in outils/dlss). AMD does not publish FSR for Linux: choose your own FSR 4 library. "
-     L"Upscaling options are experimental (Quality to Ultra Perf., 3D rendering below 100%). Changing the graphics "
-     L"card redoes the shader preparation. Applies at the next game launch."},
+     L"libnvidia-ngx-dlss.so in outils/dlss). AMD does not publish FSR for Linux: FSR 3.1 is built with the game from "
+     L"AMD's sources; for FSR 4, choose your own library. Upscaling options are experimental (Quality to Ultra Perf., "
+     L"3D rendering below 100%). Changing the graphics card redoes the shader preparation. Applies at the next game "
+     L"launch."},
 #endif
     {"reg_aff", L"Affichage", L"Display"},
     {"sans_bordure", L"Plein écran", L"Full screen"},
@@ -292,6 +293,7 @@ const Texte TEXTES[] = {
     {"e_recompiler", L"Recompilation ARM64 → C++ → x86-64", L"Recompiling ARM64 → C++ → x86-64"},
     {"e_lier", L"Édition de liens", L"Linking"},
     {"e_shaders", L"Traduction des shaders", L"Translating the shaders"},
+    {"e_fsr3", L"FSR 3.1 d'AMD (sources officielles)", L"AMD FSR 3.1 (official sources)"},
     {"e_pipelines", L"Compilation des shaders pour votre GPU", L"Compiling the shaders for your GPU"},
     {"cons_ecoule", L"écoulé", L"elapsed"},
     {"cons_fini", L"Terminé : le jeu est prêt.", L"Done: the game is ready."},
