@@ -78,18 +78,22 @@ void set_borderless(HWND h, bool on) {
 // Curseur caché quand la souris ne bouge plus (issue #76, réglage hide_cursor), comme sous Linux : à la manette, il
 // restait au milieu de l'image. Une minuterie de la fenêtre regarde toutes les 250 ms : après kCurseurDelai sans
 // mouvement, la fenêtre au premier plan et le curseur sur son image, il est caché (plein écran comme fenêtré).
-// WM_SETCURSOR le garde caché tant qu'il ne bouge pas ; le premier mouvement le rend au message suivant (Windows envoie
-// WM_SETCURSOR avant WM_MOUSEMOVE). Le mode souris (hle_kbm.cpp) passe avant : capturé, il cache lui-même le curseur.
-// Un WM_MOUSEMOVE à la même position (Windows en envoie au changement de focus ou de fenêtre) ne compte pas. Fil de la
-// fenêtre seulement. Écrit sous Linux, ni compilé ni essayé sous Windows (2026-11-30).
+// WM_SETCURSOR le garde caché tant qu'il ne bouge pas. Windows envoie WM_SETCURSOR avant WM_MOUSEMOVE et avant un clic :
+// un clic le rend dès son WM_SETCURSOR, un mouvement dans curseur_bouge, qui renvoie WM_SETCURSOR à la fenêtre. Ce
+// message repasse ainsi par le mode souris (hle_kbm.cpp), qui passe avant : capturé, il garde le curseur caché ;
+// sinon DefWindowProc remet la flèche de la classe. Un WM_MOUSEMOVE à la même position (Windows en envoie au
+// changement de focus ou de fenêtre) ne compte pas. Fil de la fenêtre seulement. Écrit et essayé sous Linux ; la
+// partie Windows est seulement compilée avec zig (en-têtes MinGW), ni construite avec MSVC ni essayée sous Windows.
 constexpr UINT_PTR kMinuterieCurseur = 1;
 constexpr auto kCurseurDelai = std::chrono::seconds(2);
 std::chrono::steady_clock::time_point g_souris_bougee = std::chrono::steady_clock::now();
 bool g_curseur_cache = false;
 LPARAM g_souris_pos = -1;   // dernière position (WM_MOUSEMOVE), en coordonnées de la zone utile
-void curseur_bouge() {
+void curseur_bouge(HWND h) {
     g_souris_bougee = std::chrono::steady_clock::now();
+    if (!g_curseur_cache) return;
     g_curseur_cache = false;
+    SendMessageW(h, WM_SETCURSOR, (WPARAM)h, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));   // la flèche revient tout de suite
 }
 void curseur_inactif(HWND h) {
     if (g_curseur_cache || !settings().hide_cursor || GetForegroundWindow() != h ||
@@ -169,21 +173,26 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN:
-        curseur_bouge();
+        curseur_bouge(h);
         menu::clic(0);
         break;
     case WM_RBUTTONDOWN:
-        curseur_bouge();
+        curseur_bouge(h);
         menu::clic(1);
         break;
     case WM_MOUSEMOVE:   // curseur caché quand la souris ne bouge plus (curseur_inactif)
         if (lp != g_souris_pos) {
             g_souris_pos = lp;
-            curseur_bouge();
+            curseur_bouge(h);
         }
         break;
     case WM_SETCURSOR:
         if (g_curseur_cache && LOWORD(lp) == HTCLIENT) {
+            const UINT m = HIWORD(lp);   // message de souris qui l'amène : un clic rend le curseur, même sans mouvement
+            if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN) {
+                curseur_bouge(h);
+                return TRUE;
+            }
             SetCursor(nullptr);
             return TRUE;
         }
