@@ -681,6 +681,7 @@ void reglages_lire() {
         else if (k == "language") g.reglages.langue = v.empty() ? "auto" : v;
         else if (k == "vibration") g.reglages.vibration = std::clamp(atoi(v.c_str()), 0, 100);
         else if (k == "fsr4_library") g.reglages.fsr4_lib = wide(v);
+        else if (k == "hide_cursor") lire_bool(v, &g.reglages.cacher_curseur);
         else if (k == "volumetric_fog") g.reglages.brouillard = !(v == "false" || v == "0" || v == "off" || v == "non");
         else if (k == "mouse_keyboard") lire_bool(v, &g.reglages.souris);
         else if (k == "mouse_speed") {
@@ -732,6 +733,7 @@ void reglages_ecrire() {
         {"window_mode", g.reglages.sans_bordure ? "borderless" : "windowed"},
         {"language", g.reglages.langue},
         {"vibration", std::to_string(g.reglages.vibration)},
+        {"hide_cursor", g.reglages.cacher_curseur ? "true" : "false"},
         {"mouse_keyboard", g.reglages.souris ? "true" : "false"},
     };
 #ifndef _WIN32
@@ -810,6 +812,22 @@ void reglages_ecrire() {
         if (!fait && k == "fsr_version") {   // juste après fsr, qui vient d'être écrit
             auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return trim(l).rfind("fsr =", 0) == 0; });
             v.insert(pos != v.end() ? pos + 1 : v.end(), k + " = " + val);
+            continue;
+        }
+        if (!fait && k == "hide_cursor") {   // apparu après la 1.2.0 (issue 76) : expliqué (comme le jeu, settings.cpp
+            // kCleCurseur), avant la section des touches
+            const std::vector<std::string> bloc = {
+                "",
+                "; Curseur de la souris caché sur l'image du jeu après 2 secondes sans mouvement : true ou false.",
+                "; Mouse cursor hidden over the game picture after 2 seconds without movement: true or false.",
+                k + " = " + val};
+            auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return trim(l) == "[keyboard]"; });
+            if (pos != v.end()) {
+                while (pos != v.begin() && trim(*(pos - 1)).empty()) --pos;
+                v.insert(pos, bloc.begin(), bloc.end());
+            } else {
+                v.insert(v.end(), bloc.begin(), bloc.end());
+            }
             continue;
         }
         if (!fait && k == "volumetric_fog") {   // Linux (2026-11-15) : expliqué, avant la section des touches
@@ -1939,6 +1957,8 @@ void action(int z) {
     case Z_JOURNAL: ShellExecuteW(g.hwnd, L"open", (g.jeu + ch(L"/preparation.log")).c_str(), nullptr, nullptr, SW_SHOWNORMAL); return;
     case Z_VIB_G:
     case Z_VIB_D: cycler(g.reglages.vibration, {0, 25, 50, 75, 100}, z == Z_VIB_D ? 1 : -1); reglages_ecrire(); return;
+    case Z_CURSEUR_G:
+    case Z_CURSEUR_D: g.reglages.cacher_curseur = !g.reglages.cacher_curseur; reglages_ecrire(); return;
     case Z_MENU_RAPPORT: rapport_de_bug(); return;
     case Z_DESINSTALLER: desinstaller(); return;
     case Z_DEPLACER: deplacer(); return;

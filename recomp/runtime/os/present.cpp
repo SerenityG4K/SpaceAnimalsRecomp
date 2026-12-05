@@ -75,6 +75,38 @@ void set_borderless(HWND h, bool on) {
     HLOG("gfx", "window: %s", on ? "borderless fullscreen" : "windowed");
 }
 
+// Curseur caché quand la souris ne bouge plus (issue #76, réglage hide_cursor), comme sous Linux : à la manette, il
+// restait au milieu de l'image. Une minuterie de la fenêtre regarde toutes les 250 ms : après kCurseurDelai sans
+// mouvement, la fenêtre au premier plan et le curseur sur son image, il est caché (plein écran comme fenêtré).
+// WM_SETCURSOR le garde caché tant qu'il ne bouge pas. Windows envoie WM_SETCURSOR avant WM_MOUSEMOVE et avant un clic :
+// un clic le rend dès son WM_SETCURSOR, un mouvement dans curseur_bouge, qui renvoie WM_SETCURSOR à la fenêtre. Ce
+// message repasse ainsi par le mode souris (hle_kbm.cpp), qui passe avant : capturé, il garde le curseur caché ;
+// sinon DefWindowProc remet la flèche de la classe. Un WM_MOUSEMOVE à la même position (Windows en envoie au
+// changement de focus ou de fenêtre) ne compte pas. Fil de la fenêtre seulement. Écrit et essayé sous Linux ; la
+// partie Windows est seulement compilée avec zig (en-têtes MinGW), ni construite avec MSVC ni essayée sous Windows.
+constexpr UINT_PTR kMinuterieCurseur = 1;
+constexpr auto kCurseurDelai = std::chrono::seconds(2);
+std::chrono::steady_clock::time_point g_souris_bougee = std::chrono::steady_clock::now();
+bool g_curseur_cache = false;
+LPARAM g_souris_pos = -1;   // dernière position (WM_MOUSEMOVE), en coordonnées de la zone utile
+void curseur_bouge(HWND h) {
+    g_souris_bougee = std::chrono::steady_clock::now();
+    if (!g_curseur_cache) return;
+    g_curseur_cache = false;
+    SendMessageW(h, WM_SETCURSOR, (WPARAM)h, MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));   // la flèche revient tout de suite
+}
+void curseur_inactif(HWND h) {
+    if (g_curseur_cache || !settings().hide_cursor || GetForegroundWindow() != h ||
+        std::chrono::steady_clock::now() - g_souris_bougee < kCurseurDelai)
+        return;
+    POINT p;
+    RECT rc;
+    if (!GetCursorPos(&p) || WindowFromPoint(p) != h || !ScreenToClient(h, &p) || !GetClientRect(h, &rc)) return;
+    if (p.x < 0 || p.y < 0 || p.x >= rc.right || p.y >= rc.bottom) return;   // sur le cadre : pas caché
+    g_curseur_cache = true;
+    SetCursor(nullptr);
+}
+
 // Touche enfoncée, donnée au menu en jeu (menu.h) : touche virtuelle, scancode (0xE0xx : touche étendue), répétition
 bool touche_menu(WPARAM wp, LPARAM lp) {
     const unsigned sc = (unsigned)((lp >> 16) & 0xFF) | ((lp & (1 << 24)) ? 0xE000u : 0u);
@@ -141,10 +173,35 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_LBUTTONDOWN:
+        curseur_bouge(h);
         menu::clic(0);
         break;
     case WM_RBUTTONDOWN:
+        curseur_bouge(h);
         menu::clic(1);
+        break;
+    case WM_MOUSEMOVE:   // curseur caché quand la souris ne bouge plus (curseur_inactif)
+        if (lp != g_souris_pos) {
+            g_souris_pos = lp;
+            curseur_bouge(h);
+        }
+        break;
+    case WM_SETCURSOR:
+        if (g_curseur_cache && LOWORD(lp) == HTCLIENT) {
+            const UINT m = HIWORD(lp);   // message de souris qui l'amène : un clic rend le curseur, même sans mouvement
+            if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN || m == WM_XBUTTONDOWN) {
+                curseur_bouge(h);
+                return TRUE;
+            }
+            SetCursor(nullptr);
+            return TRUE;
+        }
+        break;
+    case WM_TIMER:
+        if (wp == kMinuterieCurseur) {
+            curseur_inactif(h);
+            return 0;
+        }
         break;
     case WM_PLEIN_ECRAN:
         set_borderless(h, wp != 0);
@@ -221,6 +278,7 @@ void window_thread() {
         ShowWindow(g_hwnd, SW_SHOWNOACTIVATE);
         if (settings().borderless) set_borderless(g_hwnd, true);
         kbm_window_created(g_hwnd);
+        SetTimer(g_hwnd, kMinuterieCurseur, 250, nullptr);   // curseur caché quand la souris ne bouge plus
     }
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
@@ -568,6 +626,22 @@ bool touche_menu(const SDL_KeyboardEvent& k) {
     return menu::touche(tv, scancodes::depuis_sdl((int)k.scancode), k.repeat);
 }
 
+// Curseur caché quand la souris ne bouge plus (issue #76, réglage hide_cursor) : à la manette, il restait au milieu de
+// l'image. Après kCurseurDelai sans mouvement, la fenêtre ayant le focus et le curseur dessus, il est caché (plein
+// écran comme fenêtré) ; le premier mouvement le rend. Un événement sans déplacement (entrée du pointeur après un
+// changement de mode de la fenêtre) ne le rend pas. Fil principal seulement.
+constexpr auto kCurseurDelai = std::chrono::seconds(2);
+std::chrono::steady_clock::time_point g_souris_bougee = std::chrono::steady_clock::now();
+bool g_curseur_cache = false;
+void curseur_bouge() {
+    g_souris_bougee = std::chrono::steady_clock::now();
+    if (g_curseur_cache && SDL_ShowCursor()) g_curseur_cache = false;
+}
+void curseur_inactif() {
+    if (g_curseur_cache || !settings().hide_cursor || !g_win.load() || !g_focus || !g_souris_dedans) return;
+    if (std::chrono::steady_clock::now() - g_souris_bougee >= kCurseurDelai && SDL_HideCursor()) g_curseur_cache = true;
+}
+
 void set_borderless(SDL_Window* w, bool on) {
     if (on == g_borderless) return;
     SDL_SetWindowFullscreenMode(w, nullptr);   // plein écran « bureau » : sans changement de mode de l'écran
@@ -662,6 +736,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
         }
         if (const int pe = g_plein_ecran_demande.exchange(-1); pe >= 0 && g_win.load())   // menu en jeu
             set_borderless(g_win.load(), pe == 1);
+        curseur_inactif();   // (la boucle repasse ici au moins toutes les 50 ms)
         SDL_Event e;
         if (!SDL_WaitEventTimeout(&e, 50)) continue;
         do {
@@ -694,6 +769,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
                 break;
             }
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
+                curseur_bouge();
                 if (e.button.button == SDL_BUTTON_LEFT) menu::clic(0);
                 else if (e.button.button == SDL_BUTTON_RIGHT) menu::clic(1);
                 break;
@@ -702,6 +778,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
                 g_souris_x = e.motion.x * (d > 0 ? d : 1.0f);
                 g_souris_y = e.motion.y * (d > 0 ? d : 1.0f);
                 g_souris_dedans = true;
+                if (e.motion.xrel != 0 || e.motion.yrel != 0) curseur_bouge();
                 break;
             }
             case SDL_EVENT_WINDOW_MOUSE_ENTER: g_souris_dedans = true; break;
