@@ -939,12 +939,13 @@ bool init(HWND hwnd) {
 #endif
     // DLSS (dlss.cpp) : pas pour la précompilation des pipelines (sans fenêtre)
     const bool avec_dlss = hwnd && dlss::modele_demande();
+    std::vector<VkExtensionProperties> dispo_instance;
     if (avec_dlss) {   // extensions d'instance demandées par NGX, s'il y en a
         uint32_t ni = 0;
         vkEnumerateInstanceExtensionProperties(nullptr, &ni, nullptr);
-        std::vector<VkExtensionProperties> dispo(ni);
-        vkEnumerateInstanceExtensionProperties(nullptr, &ni, dispo.data());
-        dlss::extensions_instance(iext, dispo);
+        dispo_instance.resize(ni);
+        vkEnumerateInstanceExtensionProperties(nullptr, &ni, dispo_instance.data());
+        dlss::extensions_instance(iext, dispo_instance);
     }
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
@@ -6092,12 +6093,16 @@ struct DlssImage {
 };
 struct DlssPasses {
     bool tente = false, ok = false;
-    VkDescriptorSetLayout dsl[3] = {};   // passes : 0 avant, 1 après, 2 recomposition (dlss_composer.comp)
-    VkPipelineLayout pl[3] = {};
-    VkPipeline pipe[3] = {};
+    bool nr_tente = false, nr_ok = false;
+    // Passes : 0 avant, 1 après, 2 recomposition, 3 entrées NR, 4 composition NR.
+    VkDescriptorSetLayout dsl[5] = {};
+    VkPipelineLayout pl[5] = {};
+    VkPipeline pipe[5] = {};
     VkSampler lineaire = VK_NULL_HANDLE;   // échantillonneur bilinéaire de la recomposition (comme upsample.frag)
     VkDescriptorPool pools[Vk::NSLOT] = {};   // jeux de descripteurs des deux passes, par emplacement de soumission
     DlssImage rvb, mv, sortie, lin;
+    DlssImage nr_proxy, nr_prof, nr_mv, nr_sortie, nr_lin;
+    uint64_t nr_tentative = 0, nr_image = 0;
     DlssImage hist;              // historique écrit par la passe après quand la cible 1 ne convient pas (voir dlss_taa)
     DlssImage base;              // super résolution : copie de la cible 0 de taa_resolve telle que dlss_taa l'a laissée
     bool dans_partage = false;   // RECOMP_DLSS_SPLIT : dessin d'origine en cours (pas de DLSS)
@@ -6239,7 +6244,7 @@ void dlss_detruire(DlssImage& d) {
 // DLSS a remplacé (images, fonctions NGX) une fois que le GPU a fini les soumissions qui pouvaient encore s'en servir.
 void dlss_emplacement(int slot) {
     if (g_dl.pools[slot]) vkResetDescriptorPool(g.dev, g_dl.pools[slot], 0);
-    if (g_dl.morts.empty() && !dlss::pret()) return;
+    if (g_dl.morts.empty() && !g_dl.nr_tentative && !dlss::pret()) return;
     const uint64_t fini = gpu_done_serial();
     if (fini == ~0ull) return;   // périphérique perdu : ne plus rien libérer
     for (size_t i = 0; i < g_dl.morts.size();) {
@@ -6253,6 +6258,35 @@ void dlss_emplacement(int slot) {
     dlss::menage(fini);
 }
 
+bool dlss_creer_passe(int k, unsigned n, unsigned ntex, VkDescriptorType tex, const uint32_t* code, size_t octets) {
+    VkDescriptorSetLayoutBinding b[6] = {};
+    for (unsigned i = 0; i < n; i++)
+        b[i] = {i, i < ntex ? tex : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+    VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    li.bindingCount = n;
+    li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(g.dev, &li, nullptr, &g_dl.dsl[k]) != VK_SUCCESS) return false;
+    VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &g_dl.dsl[k];
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pc;
+    if (vkCreatePipelineLayout(g.dev, &pli, nullptr, &g_dl.pl[k]) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = octets;
+    mi.pCode = code;
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g.dev, &mi, nullptr, &m) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main",
+                nullptr};
+    ci.layout = g_dl.pl[k];
+    const VkResult r = vkCreateComputePipelines(g.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &g_dl.pipe[k]);
+    vkDestroyShaderModule(g.dev, m, nullptr);
+    return r == VK_SUCCESS;
+}
+
 bool dlss_passes() {
     if (g_dl.tente) return g_dl.ok;
     g_dl.tente = true;
@@ -6261,37 +6295,11 @@ bool dlss_passes() {
     si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
     si.addressModeU = si.addressModeV = si.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     if (vkCreateSampler(g.dev, &si, nullptr, &g_dl.lineaire) != VK_SUCCESS) return false;
-    for (int k = 0; k < 3; k++) {
-        // avant : 2 textures + 2 images ; après : 1 texture + 2 images ; recomposition : 2 textures échantillonnées + 1 image
-        const int n = k == 0 ? 4 : 3, ntex = k == 0 ? 2 : k == 1 ? 1 : 2;
-        const VkDescriptorType tex = k == 2 ? VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-        VkDescriptorSetLayoutBinding b[4] = {};
-        for (int i = 0; i < n; i++)
-            b[i] = {(uint32_t)i, i < ntex ? tex : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-        VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-        li.bindingCount = (uint32_t)n;
-        li.pBindings = b;
-        if (vkCreateDescriptorSetLayout(g.dev, &li, nullptr, &g_dl.dsl[k]) != VK_SUCCESS) return false;
-        VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
-        VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-        pli.setLayoutCount = 1;
-        pli.pSetLayouts = &g_dl.dsl[k];
-        pli.pushConstantRangeCount = 1;
-        pli.pPushConstantRanges = &pc;
-        if (vkCreatePipelineLayout(g.dev, &pli, nullptr, &g_dl.pl[k]) != VK_SUCCESS) return false;
-        VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-        mi.codeSize = k == 0 ? sizeof DLSS_AVANT_SPV : k == 1 ? sizeof DLSS_APRES_SPV : sizeof DLSS_COMPOSER_SPV;
-        mi.pCode = k == 0 ? DLSS_AVANT_SPV : k == 1 ? DLSS_APRES_SPV : DLSS_COMPOSER_SPV;
-        VkShaderModule m = VK_NULL_HANDLE;
-        if (vkCreateShaderModule(g.dev, &mi, nullptr, &m) != VK_SUCCESS) return false;
-        VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main",
-                    nullptr};
-        ci.layout = g_dl.pl[k];
-        const VkResult r = vkCreateComputePipelines(g.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &g_dl.pipe[k]);
-        vkDestroyShaderModule(g.dev, m, nullptr);
-        if (r != VK_SUCCESS) return false;
-    }
+    constexpr auto texture = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+    if (!dlss_creer_passe(0, 4, 2, texture, DLSS_AVANT_SPV, sizeof DLSS_AVANT_SPV) ||
+        !dlss_creer_passe(1, 3, 1, texture, DLSS_APRES_SPV, sizeof DLSS_APRES_SPV) ||
+        !dlss_creer_passe(2, 3, 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                          DLSS_COMPOSER_SPV, sizeof DLSS_COMPOSER_SPV)) return false;
     for (auto& p : g_dl.pools) {
         VkDescriptorPoolSize ps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 12}, {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 20},
                                       {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8}};
@@ -6334,13 +6342,19 @@ bool dlss_image(DlssImage& d, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFl
         d.img = VK_NULL_HANDLE;
         return false;
     }
-    vkBindImageMemory(g.dev, d.img, d.mem, 0);
+    if (vkBindImageMemory(g.dev, d.img, d.mem, 0) != VK_SUCCESS) {
+        dlss_detruire(d);
+        return false;
+    }
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = d.img;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = f;
     vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
-    if (vkCreateImageView(g.dev, &vi, nullptr, &d.vue) != VK_SUCCESS) return false;
+    if (vkCreateImageView(g.dev, &vi, nullptr, &d.vue) != VK_SUCCESS) {
+        dlss_detruire(d);
+        return false;
+    }
     d.w = w, d.h = h, d.fmt = f;
     return true;
 }
@@ -6387,6 +6401,114 @@ void barrieres_images(const VkImageMemoryBarrier2* b, uint32_t n, bool memoire =
 }
 
 void draw_verrouille(const DrawCall& d, DrawTimer& dtm);
+
+bool dlss_nr_scene(const dlss::Evaluation& scene, uint64_t image) {
+    if (!dlss::nr_pret() || g_dl.nr_tentative == image) return false;
+    g_dl.nr_tentative = image;
+    const auto abandonner = [](const char* raison) {
+        if (raison) dlss::nr_echec_rendu(raison);
+        for (DlssImage* im : {&g_dl.nr_proxy, &g_dl.nr_prof, &g_dl.nr_mv, &g_dl.nr_sortie, &g_dl.nr_lin}) {
+            if (im->img) g_dl.morts.emplace_back(dlss_serie(), *im);
+            *im = {};
+        }
+        return false;
+    };
+    if (!g_dl.nr_tente) {
+        g_dl.nr_tente = true;
+        constexpr auto texture = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        g_dl.nr_ok = dlss_creer_passe(3, 6, 3, texture, DLSS_NR_INPUTS_SPV, sizeof DLSS_NR_INPUTS_SPV) &&
+            dlss_creer_passe(4, 4, 3, texture, DLSS_NR_COMPOSITE_SPV, sizeof DLSS_NR_COMPOSITE_SPV);
+    }
+    if (!g_dl.nr_ok) return abandonner("Vulkan compute pipeline creation failed");
+    const uint32_t w = g_dl.lin.w, h = g_dl.lin.h;
+    constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    constexpr VkFormat rgba = VK_FORMAT_R16G16B16A16_SFLOAT;
+    if (!dlss_image(g_dl.nr_proxy, w, h, rgba, usage) ||
+        !dlss_image(g_dl.nr_prof, w, h, VK_FORMAT_R32_SFLOAT, usage) ||
+        !dlss_image(g_dl.nr_mv, w, h, VK_FORMAT_R16G16_SFLOAT, usage) ||
+        !dlss_image(g_dl.nr_sortie, w, h, rgba, usage) ||
+        !dlss_image(g_dl.nr_lin, w, h, rgba, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return abandonner("video memory refused for neural rendering images");
+    VkDescriptorSet sets[2]{};
+    VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocation.descriptorPool = g_dl.pools[g.slot];
+    allocation.descriptorSetCount = 2;
+    allocation.pSetLayouts = &g_dl.dsl[3];
+    if (vkAllocateDescriptorSets(g.dev, &allocation, sets) != VK_SUCCESS)
+        return abandonner("neural rendering descriptor allocation failed");
+
+    constexpr auto general = VK_IMAGE_LAYOUT_GENERAL;
+    constexpr auto lecture = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto calcul = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    constexpr auto tout = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    constexpr auto ecrit = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    constexpr auto lit = VK_ACCESS_2_SHADER_READ_BIT;
+    constexpr auto mem = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    constexpr auto couleur = VK_IMAGE_ASPECT_COLOR_BIT;
+    const VkDescriptorImageInfo infos[] = {
+        {VK_NULL_HANDLE, g_dl.lin.vue, general},
+        {VK_NULL_HANDLE, scene.profondeur.vue, general},
+        {VK_NULL_HANDLE, g_dl.mv.vue, lecture},
+        {VK_NULL_HANDLE, g_dl.nr_proxy.vue, general},
+        {VK_NULL_HANDLE, g_dl.nr_prof.vue, general},
+        {VK_NULL_HANDLE, g_dl.nr_mv.vue, general},
+        {VK_NULL_HANDLE, g_dl.lin.vue, general},
+        {VK_NULL_HANDLE, g_dl.nr_proxy.vue, general},
+        {VK_NULL_HANDLE, g_dl.nr_sortie.vue, general},
+        {VK_NULL_HANDLE, g_dl.nr_lin.vue, general},
+    };
+    VkWriteDescriptorSet writes[10]{};
+    for (unsigned i = 0; i < 10; i++) {
+        const unsigned liaison = i < 6 ? i : i - 6;
+        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[i].dstSet = sets[i < 6 ? 0 : 1];
+        writes[i].dstBinding = liaison;
+        writes[i].descriptorCount = 1;
+        writes[i].descriptorType = liaison < 3 ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[i].pImageInfo = &infos[i];
+    }
+    vkUpdateDescriptorSets(g.dev, 10, writes, 0, nullptr);
+
+    DlssImage* entrees[] = {&g_dl.nr_proxy, &g_dl.nr_prof, &g_dl.nr_mv};
+    VkImageMemoryBarrier2 b[4]{};
+    for (unsigned i = 0; i < 3; i++)
+        b[i] = barriere_image(entrees[i]->img, couleur, tout, mem, calcul, ecrit, VK_IMAGE_LAYOUT_UNDEFINED, general);
+    barrieres_images(b, 3, true);
+    const int32_t tailles[] = {(int32_t)w, (int32_t)h, (int32_t)scene.rw, (int32_t)scene.rh};
+    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[3]);
+    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[3], 0, 1, &sets[0], 0, nullptr);
+    vkCmdPushConstants(g.cb, g_dl.pl[3], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof tailles, tailles);
+    vkCmdDispatch(g.cb, (w + 7) / 8, (h + 7) / 8, 1);
+
+    for (unsigned i = 0; i < 3; i++)
+        b[i] = barriere_image(entrees[i]->img, couleur, calcul, ecrit, tout, mem, general, general);
+    b[3] = barriere_image(g_dl.nr_sortie.img, couleur, tout, mem, tout, mem, VK_IMAGE_LAYOUT_UNDEFINED, general);
+    barrieres_images(b, 4);
+    const auto vue = [](const DlssImage& im) -> dlss::Image { return {im.img, im.vue, im.fmt, couleur, im.w, im.h}; };
+    dlss::Evaluation e;
+    e.couleur = vue(g_dl.nr_proxy);
+    e.profondeur = vue(g_dl.nr_prof);
+    e.vecteurs = vue(g_dl.nr_mv);
+    e.sortie = vue(g_dl.nr_sortie);
+    e.rw = w;
+    e.rh = h;
+    e.reset = scene.reset || !g_dl.nr_image || g_dl.nr_image + 1 != image;
+    const int chrono = prof_begin();
+    const bool ok = dlss::evaluer_nr(g.cb, e, dlss_serie());
+    prof_end(chrono, "DLSS 5");
+    g.dyn = Vk::Dyn{};
+    if (!ok) return dlss::nr_pret() ? false : abandonner(nullptr);
+
+    b[0] = barriere_image(g_dl.nr_sortie.img, couleur, tout, mem, calcul, lit, general, general);
+    b[1] = barriere_image(g_dl.nr_lin.img, couleur, tout, mem, calcul, ecrit, VK_IMAGE_LAYOUT_UNDEFINED, general);
+    barrieres_images(b, 2);
+    vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[4]);
+    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[4], 0, 1, &sets[1], 0, nullptr);
+    vkCmdPushConstants(g.cb, g_dl.pl[4], VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(int32_t), tailles);
+    vkCmdDispatch(g.cb, (w + 7) / 8, (h + 7) / 8, 1);
+    g_dl.nr_image = image;
+    return true;
+}
 
 // Remplace le dessin de taa_resolve par le DLSS. Faux : le dessin d'origine suit (le jeu garde son anticrénelage).
 // RECOMP_DLSS_SPLIT=1 (essais) : écran partagé sur la même image, anticrénelage du jeu à gauche (son dessin d'origine,
@@ -6457,7 +6579,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
         !dlss_image(g_dl.mv, rw, rh, VK_FORMAT_R16G16_SFLOAT, u_es) ||
         !dlss_image(g_dl.sortie, sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT, u_es) ||
         !dlss_image(g_dl.lin, sw, sh, VK_FORMAT_R16G16B16A16_SFLOAT,
-                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
+                    u_es | VK_IMAGE_USAGE_TRANSFER_SRC_BIT) ||
         ((partage || sr) && !dlss_image(g_dl.hist, sw, sh, VK_FORMAT_R16G16B16A16_UNORM, VK_IMAGE_USAGE_STORAGE_BIT))) {
         dlss::couper("video memory refused for its images");
         return false;
@@ -6573,6 +6695,9 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     } pc1 = {{(int32_t)sw, (int32_t)sh}, mot14 & 1u, 0};
     vkCmdPushConstants(g.cb, g_dl.pl[1], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc1, &pc1);
     vkCmdDispatch(g.cb, (sw + 7) / 8, (sh + 7) / 8, 1);
+    // En super résolution, le viseur est récupéré plus tard à partir de la cible de base.
+    const bool nr_scene = !partage && dlss_nr_scene(e, image);
+    const DlssImage& lin = nr_scene && !sr ? g_dl.nr_lin : g_dl.lin;
     if (partage) {   // écran partagé : dessin d'origine (anticrénelage du jeu) dans les deux cibles, DLSS à droite
         g_dl.dans_partage = true;
         DrawTimer dtm;
@@ -6584,7 +6709,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     // super résolution, réduite à la taille du rendu (filtre linéaire) pour qui relirait la cible 0 ; c'est upsample.frag,
     // remplacé par dlss_agrandir, qui reçoit la sortie pleine taille. En écran partagé et super résolution, la cible 0
     // garde l'anticrénelage du jeu : le partage se fait à l'agrandissement.
-    b[0] = barriere_image(g_dl.lin.img, COUL, CALCUL, ECRIT, COPIE, VK_ACCESS_2_TRANSFER_READ_BIT,
+    b[0] = barriere_image(lin.img, COUL, CALCUL, ECRIT, COPIE, VK_ACCESS_2_TRANSFER_READ_BIT,
                           VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
     b[1] = barriere_image(rts[0]->img, COUL, TOUT, MEM, COPIE, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_GENERAL);
@@ -6598,7 +6723,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
         bl.dstSubresource = {COUL, 0, 0, 1};
         bl.dstOffsets[0] = {x0, 0, 0};
         bl.dstOffsets[1] = {(int32_t)ow, (int32_t)oh, 1};
-        vkCmdBlitImage(g.cb, g_dl.lin.img, VK_IMAGE_LAYOUT_GENERAL, rts[0]->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+        vkCmdBlitImage(g.cb, lin.img, VK_IMAGE_LAYOUT_GENERAL, rts[0]->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                        sr ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
     // 5. super résolution : copie de la cible 0 telle qu'elle est maintenant (sortie du DLSS réduite, ou anticrénelage
@@ -6678,10 +6803,12 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
         dai.pSetLayouts = &g_dl.dsl[2];
         if (vkAllocateDescriptorSets(g.dev, &dai, &set) != VK_SUCCESS) set = VK_NULL_HANDLE;
     }
+    const DlssImage& lin = set && !partage && g_dl.nr_image == g.cur_frame + 1 &&
+        g_dl.nr_lin.w == rts[0]->w && g_dl.nr_lin.h == rts[0]->h ? g_dl.nr_lin : g_dl.lin;
     if (set) {
         const VkDescriptorImageInfo ii[3] = {{g_dl.lineaire, src->view, VK_IMAGE_LAYOUT_GENERAL},
                                              {g_dl.lineaire, g_dl.base.vue, VK_IMAGE_LAYOUT_GENERAL},
-                                             {VK_NULL_HANDLE, g_dl.lin.vue, VK_IMAGE_LAYOUT_GENERAL}};
+                                             {VK_NULL_HANDLE, lin.vue, VK_IMAGE_LAYOUT_GENERAL}};
         VkWriteDescriptorSet wr[3];
         for (int i = 0; i < 3; i++) {
             wr[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -6692,7 +6819,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
             wr[i].pImageInfo = &ii[i];
         }
         vkUpdateDescriptorSets(g.dev, 3, wr, 0, nullptr);
-        b[0] = barriere_image(g_dl.lin.img, COUL, TOUT, MEM, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
+        b[0] = barriere_image(lin.img, COUL, TOUT, MEM, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                               VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
         barrieres_images(b, 1, true);   // + toutes les écritures (cible du jeu, copie base) → lectures du calcul
@@ -6701,13 +6828,13 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
         const struct {
             int32_t taille[2];
             float echelle_uv[2];
-        } pc = {{(int32_t)g_dl.lin.w, (int32_t)g_dl.lin.h}, {echelle[0], echelle[1]}};
+        } pc = {{(int32_t)lin.w, (int32_t)lin.h}, {echelle[0], echelle[1]}};
         vkCmdPushConstants(g.cb, g_dl.pl[2], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
-        vkCmdDispatch(g.cb, (g_dl.lin.w + 7) / 8, (g_dl.lin.h + 7) / 8, 1);
+        vkCmdDispatch(g.cb, (lin.w + 7) / 8, (lin.h + 7) / 8, 1);
         if (g_dl.recompositions++ == 0)
             HLOG("dlss", "what the game draws after taa_resolve (crosshair...) is taken back from its image");
     }
-    b[0] = barriere_image(g_dl.lin.img, COUL, TOUT, MEM, COPIE, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
+    b[0] = barriere_image(lin.img, COUL, TOUT, MEM, COPIE, VK_ACCESS_2_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_GENERAL);
     b[1] = barriere_image(rts[0]->img, COUL, TOUT, MEM, COPIE, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_GENERAL);
@@ -6718,7 +6845,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
     bl.srcSubresource = bl.dstSubresource = {COUL, 0, 0, 1};
     bl.srcOffsets[0] = bl.dstOffsets[0] = {x0, 0, 0};
     bl.srcOffsets[1] = bl.dstOffsets[1] = {(int32_t)w, (int32_t)h, 1};
-    vkCmdBlitImage(g.cb, g_dl.lin.img, VK_IMAGE_LAYOUT_GENERAL, rts[0]->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
+    vkCmdBlitImage(g.cb, lin.img, VK_IMAGE_LAYOUT_GENERAL, rts[0]->img, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                    VK_FILTER_NEAREST);
     barrier_all();
     if (g_dl.sr_copies++ == 0)
@@ -9328,7 +9455,10 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
 std::string menu::hote::technique() {
     if (!dlss::pret()) return "";
     const char* d = dlss::description();
+    if (dlss::nr_actif()) return std::string("DLSS 5 + ") + d;
     return d && *d ? d : dlss::technique();
 }
+
+const char* menu::hote::dlss_nr_raison() { return dlss::nr_raison(); }
 
 }  // namespace hos

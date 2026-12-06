@@ -869,8 +869,14 @@ void page_graphismes() {
         selecteur(y, T(modes[mode]), Z_DLSS_G, Z_DLSS_D);
     }
     y += pas;
-    libelle(y, "reg_dlss_modele", "reg_dlss_modele_aide");
-    selecteur(y, g.reglages.dlss_modele == 2 ? T("dlss_45") : T("dlss_4"), Z_DLSSM_G, Z_DLSSM_D, mode != 0);
+    const int modele = g.reglages.dlss_modele;
+#ifdef _WIN32
+    const char* aide_modele = modele == 3 ? "dlss_5_aide" : "reg_dlss_modele_aide";
+#else
+    const char* aide_modele = modele == 3 ? "dlss_5_linux" : "reg_dlss_modele_aide";
+#endif
+    libelle(y, "reg_dlss_modele", aide_modele);
+    selecteur(y, T(modele == 3 ? "dlss_5" : modele == 2 ? "dlss_45" : "dlss_4"), Z_DLSSM_G, Z_DLSSM_D, mode != 0);
     y += pas;
     // FSR d'AMD (2026-11-12) : sur toute carte ; sans effet quand le DLSS sert (le jeu fait le même choix, fsr.cpp), ou
     // quand les deux bibliothèques d'AMD manquent (à côté du jeu, dans son dossier fsr ou dans outils\fsr). Puis la

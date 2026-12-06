@@ -56,6 +56,12 @@ struct Evaluation {
 // fini cette soumission. Faux en cas d'échec (rien d'enregistré d'utile : le jeu garde alors son anticrénelage pour
 // cette image).
 bool evaluer(VkCommandBuffer cb, const Evaluation& e, uint64_t serie);
+// Rendu neuronal : quatre images en GENERAL à la taille de sortie, profondeur ordinaire, vecteurs en pixels, sans gigue.
+bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie);
+bool nr_pret();
+bool nr_actif();
+const char* nr_raison();   // clé de texte du menu
+void nr_echec_rendu(const char* raison);
 // Libère les fonctions mises de côté dont la soumission est finie (`fini` : dernière soumission terminée par le GPU).
 void menage(uint64_t fini);
 // Vrai si la fonction DLSS de ces tailles existe déjà (sinon `evaluer` la crée : quelques centaines de ms).

@@ -15,6 +15,7 @@
 #include "audio_out.h"
 #include "menu_ui.h"
 #include "settings.h"
+#include "dlss_modele.h"
 
 #include <atomic>
 #include <chrono>
@@ -103,7 +104,16 @@ const Texte TEXTES[] = {
     {"dlss_modele", "Modèle DLSS", "DLSS model"},
     {"dlss_4", "DLSS 4 (modèle K)", "DLSS 4 (model K)"},
     {"dlss_45", "DLSS 4.5 (modèle M)", "DLSS 4.5 (model M)"},
-    {"dlss_modele_aide", "Réseau du DLSS. 4.5 : plus fin, plus coûteux.", "The DLSS network. 4.5: sharper, costlier."},
+    {"dlss_5", "DLSS 5 (expérimental)", "DLSS 5 (Experimental)"},
+    {"dlss_modele_aide", "DLSS 5 ajoute le rendu neuronal au DLSS 4.5 (Windows).",
+     "DLSS 5 adds neural rendering to DLSS 4.5 (Windows)."},
+    {"nr_not_requested", "Activez le DLSS pour utiliser le rendu neuronal.", "Enable DLSS to use neural rendering."},
+    {"nr_unsupported", "Rendu neuronal indisponible sur cette configuration.", "Neural rendering is unavailable on this setup."},
+    {"nr_missing", "Bibliothèque DLSS 5 absente. DLSS 4.5 actif.", "DLSS 5 runtime is missing. DLSS 4.5 is active."},
+    {"nr_rejected", "Bibliothèque DLSS 5 refusée. DLSS 4.5 actif.", "DLSS 5 runtime rejected. DLSS 4.5 is active."},
+    {"nr_failed", "Échec du rendu neuronal. DLSS 4.5 actif.", "Neural rendering failed. DLSS 4.5 is active."},
+    {"nr_ready", "Rendu neuronal prêt pour la scène 3D.", "Neural rendering is ready for the 3D scene."},
+    {"nr_active", "Rendu neuronal actif.", "Neural rendering is active."},
     {"fsr", "FSR (AMD)", "FSR (AMD)"},
     {"fsr_natif", "Natif (100 %)", "Native (100%)"},
     {"fsr_equilibre", "Équilibré (59 %)", "Balanced (59%)"},
@@ -268,7 +278,7 @@ struct Choix {
     int hz = 0;            // kCadences
     int echelle = 0;       // kEchelles
     int dlss = 0;          // Settings::dlss
-    int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5
+    int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5, 2 DLSS 5
     int fsr = 0;           // Settings::fsr
     int fsr_version = 0;   // 0 auto, 1 FSR 3.1, 2 FSR 4
     int nettete = 0;       // 0 à 100
@@ -307,7 +317,7 @@ Choix choix_de(const Settings& s) {
     c.hz = plus_proche(kCadences, s.refresh_rate);
     c.echelle = plus_proche(kEchelles, s.render_scale);
     c.dlss = std::clamp(s.dlss, 0, 5);
-    c.dlss_modele = s.dlss_modele == 2;
+    c.dlss_modele = s.dlss_modele - 1;
     c.fsr = std::clamp(s.fsr, 0, 5);
     c.fsr_version = s.fsr_version == 3 ? 1 : s.fsr_version == 4 ? 2 : 0;
     c.nettete = std::clamp(s.fsr_sharpness, 0, 100);
@@ -330,7 +340,7 @@ void vers(const Choix& c, Settings& s) {
     s.refresh_rate = kCadences[c.hz];
     s.render_scale = kEchelles[c.echelle];
     s.dlss = c.dlss;
-    s.dlss_modele = c.dlss_modele ? 2 : 1;
+    s.dlss_modele = c.dlss_modele + 1;
     s.fsr = c.fsr;
     s.fsr_version = c.fsr_version == 1 ? 3 : c.fsr_version == 2 ? 4 : 0;
     s.fsr_sharpness = c.nettete;
@@ -356,7 +366,7 @@ std::string tx_dlss(int v) {
     static const char* const t[] = {"non", "dlss_dlaa", "q_qualite", "dlss_equilibre", "q_perf", "q_ultra"};
     return T(t[std::clamp(v, 0, 5)]);
 }
-std::string tx_dlss_modele(int v) { return T(v ? "dlss_45" : "dlss_4"); }
+std::string tx_dlss_modele(int v) { return T(v == 2 ? "dlss_5" : v == 1 ? "dlss_45" : "dlss_4"); }
 std::string tx_fsr(int v) {
     static const char* const t[] = {"non", "fsr_natif", "q_qualite", "fsr_equilibre", "q_perf", "q_ultra"};
     return T(t[std::clamp(v, 0, 5)]);
@@ -422,7 +432,7 @@ void lignes_init() {
     choix(V_GRAPHISMES, "cadence", &Choix::cadence, 1, tx_oui_non, false, "frame_pacing", ap_cadence);
     choix(V_GRAPHISMES, "echelle", &Choix::echelle, 3, tx_echelle, true, "render_scale");
     choix(V_GRAPHISMES, "dlss", &Choix::dlss, 5, tx_dlss, true, "dlss");
-    choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, 1, tx_dlss_modele, true, "dlss_model");
+    choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, dlss::dernier_modele - 1, tx_dlss_modele, true, "dlss_model");
 #ifndef _WIN32   // brouillard volumétrique : réglage de la page Graphismes du launcher sous Linux (Steam Deck)
     choix(V_GRAPHISMES, "brouillard", &Choix::brouillard, 1, tx_oui_non, true, "volumetric_fog");
 #endif
@@ -876,6 +886,7 @@ Vu voir(int vue, int i) {
         v.valeur = l.texte(val);
         v.part = l.hi > l.lo ? (float)(val - l.lo) / (float)(l.hi - l.lo) : 0;
         v.relance = l.relance && val != g_depart.*l.v;
+        if (l.v == &Choix::dlss_modele && val == 2 && !v.relance) v.aide = T(hote::dlss_nr_raison());
     }
     if (l.genre == G_PAGE) v.valeur = l.ouvre == V_MANETTE ? T(defaut_manette() ? "defaut" : "perso_m") : T(defaut_clavier() ? "defaut" : "perso_f");
     if (l.genre == G_ACTION && g_confirme && g_sel[vue] == i) v.valeur = T("confirmer"), v.alerte = true;

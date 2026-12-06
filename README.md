@@ -148,6 +148,19 @@ What's different on Linux:
 - A too-bright picture was reported on some setups ([#21](https://github.com/SerenityG4K/SpaceAnimalsRecomp/issues/21)):
   if you see it, a bug report there helps.
 
+## Experimental DLSS 5 on Windows
+
+In **Graphics** in the launcher or the in-game menu, set **DLSS** to DLAA or an upscaling mode. Set **DLSS model** to **DLSS 5 (Experimental)** and restart the game. DLSS 4.5 handles anti-aliasing and upscaling. DLSS 5 adds a separate neural rendering pass before the HUD and can increase GPU frame time.
+
+Supply the runtime next to `recomp_main.exe`, using one of these paths:
+
+- `dlss/nr/nvngx_dlssnr.dll` for NVIDIA’s signed runtime on RTX 50.
+- `dlss/nr/fp16/nvngx_dlssnr.dll` for the community FP16 model supported by Longshot on Windows RTX 20, 30, and 40. The game accepts the known FP16 build by SHA-256.
+
+`RECOMP_DLSS_NR_DIR` can point to a different directory with the same layout. Packages and updates omit both NR models. The game keeps DLSS 4.5 when the NR runtime is missing, rejected, or unsupported. Linux preserves the saved model selection and uses DLSS 4.5. Check the active technique in the in-game Graphics menu or look for `DLSS 5: first successful evaluation` in `recomp_run.log`.
+
+Windows Vulkan support is experimental. [Longshot signed integration](https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/2503) · [Longshot FP16 integration](https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/2513)
+
 ## Where are my saves?
 
 In `%APPDATA%\SpaceAnimalsRecomp\save` (since 1.0.3; saves from an older version are copied there the first time),
@@ -192,7 +205,7 @@ SpaceAnimalsRecomp so far.
 | 🔧 | In-game menu | 70% | Since 1.2.0: F1, Insert, or Guide on a controller; settings without going back to the launcher |
 | 🔧 | Linux | 60% | Experimental since 1.2.0: AppImage and `.deb`, Steam Deck included; DLSS on NVIDIA RTX, no FSR yet |
 | 🔧 | Tested in game | 90% | The whole game has been finished several times, and it is rather stable: report what breaks |
-| 🔧 | NVIDIA DLSS | 70% | Experimental since 1.1.0, RTX cards only: DLAA or upscaling, DLSS 4 or 4.5 model |
+| 🔧 | NVIDIA DLSS | 70% | RTX cards: DLAA or upscaling, DLSS 4 or 4.5. Optional experimental DLSS 5 neural rendering on Windows |
 | 🔧 | AMD FSR | 70% | Experimental since 1.1.0, all cards: FSR 3.1, or FSR 4 on some Radeon cards (FSR 4 untested so far) |
 | 🗺️ | Frame generation | 0% | Planned: generated frames between the ones the game draws, for a higher frame rate on screen |
 | 🗺️ | Mod support | 0% | Planned: loading mods, managed from the launcher |

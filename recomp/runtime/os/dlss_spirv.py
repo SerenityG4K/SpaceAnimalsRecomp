@@ -21,7 +21,9 @@ import tempfile
 OS_DIR = os.path.dirname(os.path.abspath(__file__))
 RACINE = os.path.dirname(os.path.dirname(OS_DIR))
 PASSES = [("dlss_avant.comp", "DLSS_AVANT_SPV"), ("dlss_apres.comp", "DLSS_APRES_SPV"),
-          ("dlss_composer.comp", "DLSS_COMPOSER_SPV")]
+          ("dlss_composer.comp", "DLSS_COMPOSER_SPV"),
+          ("dlss_nr_inputs.comp", "DLSS_NR_INPUTS_SPV"),
+          ("dlss_nr_composite.comp", "DLSS_NR_COMPOSITE_SPV")]
 
 
 def glslang():
@@ -34,7 +36,7 @@ def glslang():
 
 def main():
     g = glslang()
-    lignes = ["// Produit par runtime/os/dlss_spirv.py à partir de dlss_avant.comp, dlss_apres.comp et dlss_composer.comp : "
+    lignes = ["// Produit par runtime/os/dlss_spirv.py à partir des passes DLSS : "
               "ne pas modifier à la main.",
               "#pragma once", "#include <cstdint>", ""]
     with tempfile.TemporaryDirectory() as tmp:

@@ -115,6 +115,11 @@ const Texte TEXTES[] = {
     {"reg_dlss_modele_aide", L"4.5 : plus fin, plus coûteux", L"4.5: sharper, costlier"},
     {"dlss_4", L"DLSS 4 (modèle K)", L"DLSS 4 (model K)"},
     {"dlss_45", L"DLSS 4.5 (modèle M)", L"DLSS 4.5 (model M)"},
+    {"dlss_5", L"DLSS 5 (expérimental)", L"DLSS 5 (Experimental)"},
+    {"dlss_5_aide", L"Rendu neuronal avec DLSS 4.5. Bibliothèque DLSS 5 séparée.",
+     L"Neural rendering with DLSS 4.5. Requires a separate DLSS 5 runtime."},
+    {"dlss_5_linux", L"Rendu neuronal sous Windows. Ce jeu utilise le DLSS 4.5.",
+     L"Neural rendering is Windows-only. This game uses DLSS 4.5."},
     {"rendu_dlss", L"%d %% (mode DLSS)", L"%d%% (DLSS mode)"},
     // FSR d'AMD (2026-11-12)
     {"reg_fsr", L"FSR (AMD)", L"FSR (AMD)"},

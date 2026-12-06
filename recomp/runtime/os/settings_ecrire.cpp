@@ -2,6 +2,7 @@
 // remplacées dans le fichier, le reste (commentaires, sections, ordre, fins de ligne) est gardé tel quel, comme le
 // fait le launcher (lanceur.cpp, reglages_ecrire). Sans Windows ni journal : vérifié hors du jeu.
 #include "settings.h"
+#include "dlss_modele.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -36,7 +37,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"resolution", s.resolution ? std::to_string(s.resolution) : "auto"},
         {"render_scale", std::to_string(s.render_scale)},
         {"dlss", kModesDlss[std::clamp(s.dlss, 0, 5)]},
-        {"dlss_model", s.dlss_modele == 2 ? "dlss45" : "dlss4"},
+        {"dlss_model", dlss::cle_modele(s.dlss_modele)},
         {"fsr", kModesFsr[std::clamp(s.fsr, 0, 5)]},
         {"fsr_version", s.fsr_version == 4 ? "fsr4" : s.fsr_version == 3 ? "fsr3" : "auto"},
         {"fsr_sharpness", std::to_string(s.fsr_sharpness)},
