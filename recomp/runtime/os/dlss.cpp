@@ -21,6 +21,7 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#include <bcrypt.h>
 #else
 #include "plat_linux.h"
 #include <dirent.h>
@@ -33,6 +34,8 @@
 #include "dlss.h"
 #include "fsr.h"
 
+#include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -106,6 +109,12 @@ struct RessourceVk {
     int type;   // 0 : vue d'image
     bool lecture_ecriture;
 };
+RessourceVk ressource(const Image& im, bool ecriture) {
+    RessourceVk r{};
+    r.r.img = {im.vue, im.image, {im.aspect, 0, 1, 0, 1}, im.format, im.w, im.h};
+    r.lecture_ecriture = ecriture;
+    return r;
+}
 static_assert(sizeof(Identite) == 32 && sizeof(Decouverte) == 56 && sizeof(InfoCommune) == 40 &&
                   sizeof(RessourceVk) == 56,
               "disposition des structures NGX");
@@ -157,6 +166,7 @@ struct Etat {
     F_ExtAvant ext_avant = nullptr;   // facultative (extensions_peripherique)
     bool extensions_ok = false;   // extensions de périphérique demandées par NGX toutes ajoutées
     bool pret = false;
+    bool actif = true;              // activation NVIDIA pour la session, sur le fil du rendu
     VkDevice dev = VK_NULL_HANDLE;
     Parametres* params = nullptr;   // table des évaluations (allouée une fois)
     void* fonction = nullptr;       // fonction DLSS créée
@@ -168,8 +178,8 @@ struct Etat {
     int qualite = -1;
     bool echec_creation = false;    // création refusée pour ces tailles (nouvel essai si elles changent)
     std::wstring dossier_exe, donnees;
-    std::wstring chemins_s[5];
-    const wchar_t* chemins[5] = {};
+    std::wstring chemins_s[6];
+    const wchar_t* chemins[6] = {};
     unsigned nchemins = 0;
     InfoCommune info{};
     Decouverte decouverte{};
@@ -177,6 +187,38 @@ struct Etat {
 };
 Etat g;
 const char* const PROJET = "4959de5f-0d41-49b2-ac9d-49c3c65aa74f";   // identifiant de projet de SpaceAnimalsRecomp
+
+bool nr_demande_au_demarrage() { return settings().dlss != 0 && settings().dlss_modele == 3; }
+
+#ifdef _WIN32
+constexpr int FONCTION_RENDU_NEURONAL = 18;
+constexpr wchar_t NR_RELAIS[] = L"sar_nvngx.dll_nr.dll";
+enum class EtatNr { indisponible, absent, refuse, pret, actif, echec };
+struct RenduNeuronal {
+    using Init = Res (*)(FARPROC, uint64_t, const wchar_t*, VkInstance, VkPhysicalDevice, VkDevice, const void*, int);
+    using Creer = Res (*)(FARPROC, VkCommandBuffer, int, Parametres*, void**);
+    using Evaluer = Res (*)(FARPROC, VkCommandBuffer, void*, Parametres*, void*);
+    using Liberer = Res (*)(FARPROC, void*);
+    using DetruireParams = Res (*)(Parametres*);
+    std::wstring signe, fp16;
+    HMODULE module = nullptr, relais = nullptr;
+    HANDLE fichier = INVALID_HANDLE_VALUE;
+    FARPROC init_dll = nullptr, creer_dll = nullptr, evaluer_dll = nullptr, liberer_dll = nullptr;
+    Init init = nullptr;
+    Creer creer = nullptr;
+    Evaluer evaluer = nullptr;
+    Liberer liberer = nullptr;
+    DetruireParams detruire_params = nullptr;
+    PFN_vkCmdPipelineBarrier2 barriere = nullptr;
+    bool direct = false, extensions = false;
+    bool activee = false, reset = false;   // fil du rendu, comme la création et l'évaluation de la fonction
+    Parametres* params = nullptr;
+    void* fonction = nullptr;
+    uint32_t largeur = 0, hauteur = 0;
+    uint64_t serie = 0, fini = 0;
+    std::atomic<EtatNr> etat{EtatNr::indisponible};
+} nr;
+#endif
 
 void journal_ngx(const char* message, int niveau, int fonction) {
     std::string s = message ? message : "";
@@ -306,6 +348,147 @@ std::string utf8(const std::wstring& w) {
     return s;
 }
 
+void nr_fichiers() {
+    if (modele_demande() != 'M') return;
+    std::wstring chemins[2];
+    wchar_t dossier[32768];
+    const DWORD n = GetEnvironmentVariableW(L"RECOMP_DLSS_NR_DIR", dossier, 32768);
+    if (n && n < 32768) {
+        wchar_t absolu[32768];
+        const DWORD taille = GetFullPathNameW(dossier, 32768, absolu, nullptr);
+        if (taille && taille < 32768) chemins[0] = absolu;
+    }
+    chemins[1] = g.dossier_exe + L"\\dlss\\nr";
+    for (const auto& racine : chemins) {
+        if (racine.empty()) continue;
+        if (nr.signe.empty() && existe(racine + L"\\nvngx_dlssnr.dll")) nr.signe = racine;
+        const std::wstring fp16 = racine + L"\\fp16\\nvngx_dlssnr.dll";
+        if (nr.fp16.empty() && existe(fp16)) nr.fp16 = fp16;
+    }
+}
+
+bool nr_fp16_connu(HANDLE fichier) {
+    constexpr std::array<unsigned char, 32> attendu = {
+        0xcd, 0xfa, 0x6c, 0x1e, 0xc7, 0x84, 0x86, 0x71, 0x82, 0x16, 0x4c, 0x78, 0x36, 0xf3, 0x24, 0xf0,
+        0x87, 0xb5, 0xc9, 0xf3, 0x74, 0xd0, 0xc9, 0xfe, 0x46, 0xf5, 0x49, 0x99, 0xfe, 0xab, 0xf3, 0xed};
+    LARGE_INTEGER taille;
+    if (!GetFileSizeEx(fichier, &taille) || taille.QuadPart != 276162560) return false;
+    BCRYPT_ALG_HANDLE algo = nullptr;
+    if (BCryptOpenAlgorithmProvider(&algo, BCRYPT_SHA256_ALGORITHM, nullptr, 0) < 0) return false;
+    BCRYPT_HASH_HANDLE hash = nullptr;
+    bool ok = BCryptCreateHash(algo, &hash, nullptr, 0, nullptr, 0, 0) >= 0;
+    std::vector<unsigned char> bloc(1 << 20);
+    while (ok) {
+        DWORD lu = 0;
+        ok = ReadFile(fichier, bloc.data(), (DWORD)bloc.size(), &lu, nullptr) != FALSE;
+        if (!ok || !lu) break;
+        ok = BCryptHashData(hash, bloc.data(), lu, 0) >= 0;
+    }
+    std::array<unsigned char, 32> empreinte{};
+    ok = ok && BCryptFinishHash(hash, empreinte.data(), (ULONG)empreinte.size(), 0) >= 0;
+    if (hash) BCryptDestroyHash(hash);
+    BCryptCloseAlgorithmProvider(algo, 0);
+    return ok && empreinte == attendu;
+}
+
+bool nr_meme_fichier(HMODULE module, HANDLE fichier) {
+    wchar_t chemin[32768];
+    const DWORD n = GetModuleFileNameW(module, chemin, 32768);
+    if (!n || n >= 32768) return false;
+    HANDLE charge = CreateFileW(chemin, FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (charge == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION a{}, b{};
+    const bool pareil = GetFileInformationByHandle(fichier, &a) && GetFileInformationByHandle(charge, &b) &&
+        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber && a.nFileIndexHigh == b.nFileIndexHigh &&
+        a.nFileIndexLow == b.nFileIndexLow;
+    CloseHandle(charge);
+    return pareil;
+}
+
+// Compatibilité FP16 de Longshot #2513 : modèle connu, appels Vulkan via le relais local.
+bool nr_charger_fp16(VkInstance inst, VkPhysicalDevice pd, VkDevice dev) {
+    HANDLE f = CreateFileW(nr.fp16.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    HMODULE module = nullptr, relais = nullptr;
+    auto refus = [&] {
+        if (module) FreeLibrary(module);
+        if (relais) FreeLibrary(relais);
+        CloseHandle(f);
+        return false;
+    };
+    if (!nr_fp16_connu(f)) return refus();
+    wchar_t chemin[32768];
+    const DWORD n = GetFinalPathNameByHandleW(f, chemin, 32768, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (!n || n >= 32768) return refus();
+    const wchar_t* absolu = chemin;
+    if (n > 6 && !wcsncmp(chemin, L"\\\\?\\", 4) && chemin[5] == L':') absolu += 4;
+    constexpr DWORD recherche = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+    relais = LoadLibraryExW((g.dossier_exe + L"\\" + NR_RELAIS).c_str(), nullptr, recherche);
+    if (!relais) return refus();
+    nr.init = reinterpret_cast<RenduNeuronal::Init>(GetProcAddress(relais, "sar_nr_init"));
+    nr.creer = reinterpret_cast<RenduNeuronal::Creer>(GetProcAddress(relais, "sar_nr_create"));
+    nr.evaluer = reinterpret_cast<RenduNeuronal::Evaluer>(GetProcAddress(relais, "sar_nr_evaluate"));
+    nr.liberer = reinterpret_cast<RenduNeuronal::Liberer>(GetProcAddress(relais, "sar_nr_release"));
+    if (!nr.init || !nr.creer || !nr.evaluer || !nr.liberer) return refus();
+    module = LoadLibraryExW(absolu, nullptr, recherche);
+    if (!module || !nr_meme_fichier(module, f)) return refus();
+    nr.init_dll = GetProcAddress(module, "NVSDK_NGX_VULKAN_Init_Ext");
+    nr.creer_dll = GetProcAddress(module, "NVSDK_NGX_VULKAN_CreateFeature");
+    nr.evaluer_dll = GetProcAddress(module, "NVSDK_NGX_VULKAN_EvaluateFeature");
+    nr.liberer_dll = GetProcAddress(module, "NVSDK_NGX_VULKAN_ReleaseFeature");
+    if (!nr.init_dll || !nr.creer_dll || !nr.evaluer_dll || !nr.liberer_dll) return refus();
+    nr.module = module;
+    nr.relais = relais;
+    nr.fichier = f;
+    const Res r = nr.init(nr.init_dll, 0, g.donnees.c_str(), inst, pd, dev, nullptr, VERSION_API);
+    // Une initialisation même partielle peut garder du travail dans la DLL jusqu'à la fin du processus.
+    if (r == 1) return true;
+    HLOG("dlss", "DLSS 5 FP16 initialization failed (0x%08x)", r);
+    return false;
+}
+
+void nr_init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetDeviceProcAddr gdpa, Parametres* cap) {
+    const bool demarrage = nr_demande_au_demarrage();
+    if (modele_demande() != 'M' || (!demarrage && nr.signe.empty() && nr.fp16.empty())) return;
+    const auto annoncer = [](EtatNr etat, const char* raison) {
+        nr.etat = etat;
+        HLOG("dlss", "DLSS 5: %s", raison);
+    };
+    nr.detruire_params = reinterpret_cast<RenduNeuronal::DetruireParams>(
+        GetProcAddress(g.coeur, "NVSDK_NGX_VULKAN_DestroyParameters"));
+    nr.barriere = reinterpret_cast<PFN_vkCmdPipelineBarrier2>(gdpa(dev, "vkCmdPipelineBarrier2"));
+    if (!nr.detruire_params || !nr.barriere) {
+        annoncer(EtatNr::indisponible, "required NGX or Vulkan entry point missing; DLSS 4.5 remains active");
+        return;
+    }
+    int disponible = 0;
+    if (!nr.signe.empty() && nr.extensions && reussi(g_i(cap, "DLSSNR.Available", &disponible)) && disponible) {
+        annoncer(EtatNr::pret, "signed NGX runtime ready");
+    } else if (!nr.fp16.empty()) {
+        nr.direct = nr_charger_fp16(inst, pd, dev);
+        if (nr.direct) annoncer(EtatNr::pret, "community FP16 runtime ready");
+        else annoncer(EtatNr::refuse, "FP16 runtime rejected or unable to load; DLSS 4.5 remains active");
+    } else if (nr.signe.empty()) {
+        annoncer(EtatNr::absent, "nvngx_dlssnr.dll missing; DLSS 4.5 remains active");
+    } else {
+        annoncer(EtatNr::indisponible, "signed runtime unsupported by this GPU or driver; DLSS 4.5 remains active");
+    }
+    nr.activee = demarrage && nr.etat == EtatNr::pret;
+}
+
+void nr_relacher() {
+    if (nr.fonction) {
+        if (nr.direct) nr.liberer(nr.liberer_dll, nr.fonction);
+        else g.liberer(nr.fonction);
+        nr.fonction = nullptr;
+    }
+    if (nr.params) {
+        nr.detruire_params(nr.params);
+        nr.params = nullptr;
+    }
+}
+
 // Cœur NGX du pilote et dossiers de nvngx_dlss.dll. Faux (et journal) si le DLSS ne peut pas servir.
 bool charger_coeur() {
     if (g.tente) return g.coeur != nullptr;
@@ -344,6 +527,8 @@ bool charger_coeur() {
                      "RECOMP_DLSS_DIR): DLSS off, the game's anti-aliasing stays");
         return false;
     }
+    nr_fichiers();
+    if (!nr.signe.empty()) g.chemins_s[g.nchemins++] = nr.signe;
     for (unsigned i = 0; i < g.nchemins; i++) g.chemins[i] = g.chemins_s[i].c_str();
     const std::wstring dll = d + L"\\_nvngx.dll";
     g.coeur = LoadLibraryExW(dll.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -425,7 +610,7 @@ char modele_demande() {
             const char c = (char)toupper((unsigned char)e[0]);
             if (c >= 'J' && c <= 'O') return c;
         }
-        return settings().dlss_modele == 2 ? 'M' : 'K';
+        return settings().dlss_modele >= 2 ? 'M' : 'K';
     }();
     return m;
 }
@@ -455,14 +640,36 @@ void extensions_instance(std::vector<const char*>& ext, const std::vector<VkExte
     uint32_t n = 0;
     VkExtensionProperties* e = nullptr;
     const Res r = g.ext_inst(&g.decouverte, &n, &e);
-    if (!reussi(r) || !e) return;   // aucune (0xBAD00012 : rien à demander sur ce pilote)
-    for (uint32_t i = 0; i < n; i++) {
-        bool offerte = false, deja = false;
-        for (auto& x : dispo) offerte |= !strcmp(x.extensionName, e[i].extensionName);
+    for (uint32_t i = 0; reussi(r) && e && i < n; i++) {
+        const char* offerte = nullptr;
+        bool deja = false;
+        for (const auto& x : dispo)
+            if (!strcmp(x.extensionName, e[i].extensionName)) offerte = x.extensionName;
         for (const char* x : ext) deja |= !strcmp(x, e[i].extensionName);
-        if (offerte && !deja) ext.push_back(e[i].extensionName);
+        if (offerte && !deja) ext.push_back(offerte);
         if (!offerte) HLOG("dlss", "instance extension %s requested by NGX not available", e[i].extensionName);
     }
+#ifdef _WIN32
+    if (nr.signe.empty()) return;
+    auto decouverte = g.decouverte;
+    decouverte.fonction = FONCTION_RENDU_NEURONAL;
+    n = 0;
+    e = nullptr;
+    const Res resultat = g.ext_inst(&decouverte, &n, &e);
+    nr.extensions = reussi(resultat) || resultat == PAS_FAIT;
+    std::vector<const char*> ajout;
+    for (uint32_t i = 0; nr.extensions && e && i < n; i++) {
+        const char* offerte = nullptr;
+        bool deja = false;
+        for (const auto& x : dispo)
+            if (!strcmp(x.extensionName, e[i].extensionName)) offerte = x.extensionName;
+        for (const char* x : ext) deja |= !strcmp(x, e[i].extensionName);
+        for (const char* x : ajout) deja |= !strcmp(x, e[i].extensionName);
+        if (offerte && !deja) ajout.push_back(offerte);
+        nr.extensions = offerte != nullptr;
+    }
+    if (nr.extensions) ext.insert(ext.end(), ajout.begin(), ajout.end());
+#endif
 }
 
 void extensions_peripherique(VkInstance inst, VkPhysicalDevice pd, const VkPhysicalDeviceProperties& pr,
@@ -502,18 +709,42 @@ void extensions_peripherique(VkInstance inst, VkPhysicalDevice pd, const VkPhysi
     }
     std::vector<const char*> ajout;
     for (const char* nom : demandees) {
-        bool offerte = false, deja = false;
-        for (auto& x : dispo) offerte |= !strcmp(x.extensionName, nom);
+        const char* offerte = nullptr;
+        bool deja = false;
+        for (const auto& x : dispo)
+            if (!strcmp(x.extensionName, nom)) offerte = x.extensionName;
         for (const char* x : ext) deja |= !strcmp(x, nom);
         for (const char* x : ajout) deja |= !strcmp(x, nom);
         if (!offerte) {
             HLOG("dlss", "device extension %s requested by NGX not available: DLSS off", nom);
             return;
         }
-        if (!deja) ajout.push_back(nom);
+        if (!deja) ajout.push_back(offerte);
     }
     ext.insert(ext.end(), ajout.begin(), ajout.end());
     g.extensions_ok = true;
+#ifdef _WIN32
+    if (!nr.extensions) return;
+    auto decouverte = g.decouverte;
+    decouverte.fonction = FONCTION_RENDU_NEURONAL;
+    n = 0;
+    e = nullptr;
+    const Res resultat = g.ext_per(inst, pd, &decouverte, &n, &e);
+    nr.extensions = reussi(resultat) || resultat == PAS_FAIT;
+    ajout.clear();
+    for (uint32_t i = 0; nr.extensions && e && i < n; i++) {
+        const char* nom = e[i].extensionName;
+        const char* offerte = nullptr;
+        bool deja = false;
+        for (const auto& x : dispo)
+            if (!strcmp(x.extensionName, nom)) offerte = x.extensionName;
+        for (const char* x : ext) deja |= !strcmp(x, nom);
+        for (const char* x : ajout) deja |= !strcmp(x, nom);
+        if (offerte && !deja) ajout.push_back(offerte);
+        nr.extensions = offerte != nullptr;
+    }
+    if (nr.extensions) ext.insert(ext.end(), ajout.begin(), ajout.end());
+#endif
 }
 
 bool init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetInstanceProcAddr gipa,
@@ -550,10 +781,94 @@ bool init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetInstanceP
     g.pret = true;
     snprintf(g.desc, sizeof g.desc, "%s", nom_modele(modele_demande()));
     HLOG("dlss", "%s ready: it replaces the game's temporal anti-aliasing (taa_resolve)", g.desc);
+#ifdef _WIN32
+    nr_init(inst, pd, dev, gdpa, cap);
+#endif
     return true;
 }
 
 bool pret() { return g.pret || fsr::pret(); }
+
+bool nvidia_disponible() { return g.pret; }
+bool nvidia_active() { return g.pret && g.actif; }
+bool rendu_actif() { return g.pret ? g.actif : fsr::pret(); }
+
+bool nr_disponible() {
+#ifdef _WIN32
+    const EtatNr etat = nr.etat;
+    return g.pret && (etat == EtatNr::pret || etat == EtatNr::actif);
+#else
+    return false;
+#endif
+}
+
+bool nr_activee() {
+#ifdef _WIN32
+    return nr.activee && nr_disponible();
+#else
+    return false;
+#endif
+}
+
+bool nr_activer(bool activee) {
+#ifdef _WIN32
+    if (activee && !nr_disponible()) return false;
+    if (nr.activee != activee) {
+        nr.activee = activee;
+        nr.reset = activee;
+        if (!activee && nr.etat == EtatNr::actif) nr.etat = EtatNr::pret;
+    }
+    return nr.activee;
+#else
+    (void)activee;
+    return false;
+#endif
+}
+
+bool activer_nvidia(bool active) {
+    if (!nvidia_disponible()) return false;
+    if (g.actif != active) {
+        g.actif = active;
+        nr_activer(active && nr_demande_au_demarrage());
+    }
+    return g.actif;
+}
+
+bool nr_pret() { return nr_activee(); }
+
+bool nr_actif() {
+#ifdef _WIN32
+    return nr_activee() && nr.etat == EtatNr::actif;
+#else
+    return false;
+#endif
+}
+
+const char* nr_raison() {
+#ifdef _WIN32
+    if (g.pret) {
+        switch (nr.etat.load()) {
+        case EtatNr::absent: return "nr_missing";
+        case EtatNr::refuse: return "nr_rejected";
+        case EtatNr::pret: return nr.activee ? "nr_ready" : "nr_off";
+        case EtatNr::actif: return "nr_active";
+        case EtatNr::echec: return "nr_failed";
+        case EtatNr::indisponible: break;
+        }
+    }
+#endif
+    return nr_demande_au_demarrage() || settings().dlss_modele == 2 ? "nr_unsupported" : "nr_not_requested";
+}
+
+void nr_echec_rendu(const char* raison) {
+#ifdef _WIN32
+    nr.activee = false;
+    nr.etat = EtatNr::echec;
+    HLOG("dlss", "DLSS 5: %s; DLSS 4.5 remains active", raison);
+#else
+    (void)raison;
+#endif
+}
 
 void couper(const char* raison) {
     if (!g.pret) return fsr::couper(raison);
@@ -569,6 +884,10 @@ bool fonction_prete(uint32_t rw, uint32_t rh, uint32_t ow, uint32_t oh) {
 }
 
 void menage(uint64_t fini) {
+#ifdef _WIN32
+    nr.fini = fini;
+    if (nr.params && !nr_pret() && nr.serie <= fini) nr_relacher();
+#endif
     fsr::menage(fini);
     for (size_t i = 0; i < g.a_liberer.size();) {
         if (g.a_liberer[i].first > fini) {
@@ -632,17 +951,6 @@ bool evaluer(VkCommandBuffer cb, const Evaluation& e, uint64_t serie) {
         HLOG("dlss", "created: %s", g.desc);
     }
     // ressources : structures gardées le temps de l'appel (NGX les lit pendant l'évaluation)
-    auto ressource = [](const Image& im, bool rw) {
-        RessourceVk r{};
-        r.r.img.vue = im.vue;
-        r.r.img.image = im.image;
-        r.r.img.plage = {im.aspect, 0, 1, 0, 1};
-        r.r.img.format = im.format;
-        r.r.img.w = im.w, r.r.img.h = im.h;
-        r.type = 0;
-        r.lecture_ecriture = rw;
-        return r;
-    };
     RessourceVk couleur = ressource(e.couleur, false), profondeur = ressource(e.profondeur, false),
                 vecteurs = ressource(e.vecteurs, false), sortie = ressource(e.sortie, true);
     Parametres* p = g.params;
@@ -677,6 +985,87 @@ bool evaluer(VkCommandBuffer cb, const Evaluation& e, uint64_t serie) {
         return false;
     }
     return true;
+}
+
+bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie) {
+#ifdef _WIN32
+    if (!nr_pret() || e.rw < 32 || e.rh < 32) return false;
+    if (nr.fonction && (nr.largeur != e.rw || nr.hauteur != e.rh)) {
+        nr.etat = EtatNr::pret;
+        if (nr.serie > nr.fini) return false;
+        nr_relacher();
+    }
+    const bool nouveau = !nr.fonction;
+    const auto entier = [](const char* cle, unsigned valeur) {
+        if (nr.direct) p_i(nr.params, cle, (int)valeur);
+        else p_ui(nr.params, cle, valeur);
+    };
+    const auto refus = [](const char* operation, Res code) {
+        HLOG("dlss", "DLSS 5: %s failed (0x%08x); DLSS 4.5 remains active", operation, code);
+        nr.activee = false;
+        nr.etat = EtatNr::echec;
+        return false;
+    };
+    if (nouveau) {
+        const Res parametres = nr.direct ? g.allouer(&nr.params) : g.capacites(&nr.params);
+        if (!reussi(parametres) || !nr.params) return refus("parameter allocation", parametres);
+        entier("DLSSNR.Enabled", 1);
+        entier("DLSSNR.Width", e.rw);
+        entier("DLSSNR.Height", e.rh);
+        entier("CreationNodeMask", 1);
+        entier("VisibilityNodeMask", 1);
+        entier("DLSSNR.Hint.Render.Preset", 0);
+        entier("DLSSNR.Style", 0);
+        entier("DLSSNR.UseAutoMask", 1);
+        entier("DLSSNR.UICorrection", 0);
+        nr.serie = serie;
+        const Res r = nr.direct ? nr.creer(nr.creer_dll, cb, FONCTION_RENDU_NEURONAL, nr.params, &nr.fonction)
+                                : g.creer(g.dev, cb, FONCTION_RENDU_NEURONAL, nr.params, &nr.fonction);
+        if (r != 1 || !nr.fonction) return refus("feature creation", r);
+        nr.largeur = e.rw;
+        nr.hauteur = e.rh;
+        // La création enregistre elle aussi du travail Vulkan dans ce tampon.
+        VkMemoryBarrier2 memoire{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+        memoire.srcStageMask = memoire.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        memoire.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+        memoire.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        VkDependencyInfo dependance{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        dependance.memoryBarrierCount = 1;
+        dependance.pMemoryBarriers = &memoire;
+        nr.barriere(cb, &dependance);
+        HLOG("dlss", "DLSS 5: feature created (%ux%u, %s)", e.rw, e.rh, nr.direct ? "FP16" : "signed NGX");
+    }
+    RessourceVk couleur = ressource(e.couleur, false), prof = ressource(e.profondeur, false),
+                mvec = ressource(e.vecteurs, false), sortie = ressource(e.sortie, true);
+    p_ptr(nr.params, "DLSSNR.Color", &couleur);
+    p_ptr(nr.params, "DLSSNR.Depth", &prof);
+    p_ptr(nr.params, "DLSSNR.MVec", &mvec);
+    p_ptr(nr.params, "DLSSNR.Output", &sortie);
+    entier("DLSSNR.DepthInverted", 0);
+    entier("DLSSNR.Reset", nouveau || e.reset || nr.reset);
+    for (const char* image : {"Color", "Depth", "MVec", "Output"}) {
+        char cle[64];
+        for (const char* axe : {"BaseX", "BaseY", "Width", "Height"}) {
+            snprintf(cle, sizeof cle, "DLSSNR.%sSubrect%s", image, axe);
+            entier(cle, *axe == 'W' ? e.rw : *axe == 'H' ? e.rh : 0);
+        }
+    }
+    p_f(nr.params, "DLSSNR.MVecScaleX", 1.0f);
+    p_f(nr.params, "DLSSNR.MVecScaleY", 1.0f);
+    nr.serie = serie;
+    const Res r = nr.direct ? nr.evaluer(nr.evaluer_dll, cb, nr.fonction, nr.params, nullptr)
+                            : g.evaluer(cb, nr.fonction, nr.params, nullptr);
+    if (r != 1) return refus("evaluation", r);
+    nr.reset = false;
+    if (nr.etat != EtatNr::actif) HLOG("dlss", "DLSS 5: first successful evaluation (%s)", nr.direct ? "FP16" : "signed NGX");
+    nr.etat = EtatNr::actif;
+    return true;
+#else
+    (void)cb;
+    (void)e;
+    (void)serie;
+    return false;
+#endif
 }
 
 }  // namespace dlss

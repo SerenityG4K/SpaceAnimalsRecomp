@@ -1,0 +1,26 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Échantillonnage profondeur/mouvement d'après Longshot #2503.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D scene;
+layout(binding = 1) uniform texture2D profondeur;
+layout(binding = 2) uniform texture2D mouvement;
+layout(binding = 3, rgba16f) uniform writeonly image2D proxy;
+layout(binding = 4, r32f) uniform writeonly image2D profondeur_nr;
+layout(binding = 5) uniform writeonly image2D mouvement_nr;
+layout(push_constant) uniform Constantes { ivec2 sortie; ivec2 rendu; } pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.sortie))) return;
+    vec2 rapport = vec2(pc.sortie) / vec2(pc.rendu);
+    ivec2 q = min(ivec2((vec2(p) + 0.5) / rapport), pc.rendu - 1);
+    float d = texelFetch(profondeur, q, 0).r;
+    vec2 mv = texelFetch(mouvement, q, 0).rg * rapport;
+    vec3 c = max(texelFetch(scene, p, 0).rgb, vec3(0.0));
+    float echelle = 1.0 + max(c.r, max(c.g, c.b));
+    imageStore(proxy, p, vec4(sqrt(c / echelle), 1.0));
+    imageStore(profondeur_nr, p, vec4(1.0 - d));
+    imageStore(mouvement_nr, p, vec4(mv, 0.0, 0.0));
+}

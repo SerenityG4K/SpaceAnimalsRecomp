@@ -33,7 +33,7 @@ struct Settings {
     // l'échelle du rendu 3D suit le mode au lieu de render_scale. Cartes NVIDIA RTX seulement, avec nvngx_dlss.dll à
     // côté de l'exécutable ; sinon le jeu garde son anticrénelage (à render_scale).
     int dlss = 0;
-    int dlss_modele = 1;   // 1 : DLSS 4 (modèle K), 2 : DLSS 4.5 (modèle M)
+    int dlss_modele = 1;   // 1 : DLSS 4, 2 : DLSS 4.5, 3 : DLSS 4.5 + rendu neuronal
     // FSR d'AMD à la place de l'anticrénelage temporel du jeu (fsr.cpp), sur toute carte : 0 non, 1 natif, 2 qualité
     // (67 %), 3 équilibré (59 %), 4 performances (50 %), 5 ultra performances (33 %). Le DLSS passe devant s'il est
     // demandé aussi et que la carte est une NVIDIA RTX. fsr_version : 0 auto (la plus récente que la carte accepte :

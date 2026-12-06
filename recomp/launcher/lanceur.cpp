@@ -5,6 +5,7 @@
 // fullbuild.py) est cherché à côté, au-dessus, ou deux niveaux au-dessus. Le jeu construit est dans
 // recomp/build/full, les extraits vidéo dans recomp/launcher/extraits, les réglages du launcher dans lanceur.ini.
 #include "lanceur.h"
+#include "../runtime/os/dlss_modele.h"
 
 #ifdef _WIN32
 #include <dwmapi.h>
@@ -670,7 +671,7 @@ void reglages_lire() {
             g.reglages.dlss = 0;
             for (int i = 1; i < 6; i++)
                 if (v == DLSS_MODES[i]) g.reglages.dlss = i;
-        } else if (k == "dlss_model") g.reglages.dlss_modele = v == "dlss45" ? 2 : 1;
+        } else if (k == "dlss_model") g.reglages.dlss_modele = std::max(1, hos::dlss::lire_modele(minuscules(v)));
         else if (k == "fsr") {
             g.reglages.fsr = 0;
             for (int i = 1; i < 6; i++)
@@ -725,7 +726,7 @@ void reglages_ecrire() {
         {"native_resolution", "true"},   // jeux construits avant render_scale : rendu natif
         {"render_scale", std::to_string(g.reglages.echelle)},
         {"dlss", DLSS_MODES[std::clamp(g.reglages.dlss, 0, 5)]},
-        {"dlss_model", g.reglages.dlss_modele == 2 ? "dlss45" : "dlss4"},
+        {"dlss_model", hos::dlss::cle_modele(g.reglages.dlss_modele)},
         {"fsr", FSR_MODES[std::clamp(g.reglages.fsr, 0, 5)]},
         {"fsr_version", g.reglages.fsr_version == 4 ? "fsr4" : g.reglages.fsr_version == 3 ? "fsr3" : "auto"},
         {"gpu", g.reglages.gpu},
@@ -1890,7 +1891,13 @@ void action(int z) {
     case Z_DLSS_G:
     case Z_DLSS_D: cycler(g.reglages.dlss, {0, 1, 2, 3, 4, 5}, z == Z_DLSS_D ? 1 : -1); reglages_ecrire(); return;
     case Z_DLSSM_G:
-    case Z_DLSSM_D: g.reglages.dlss_modele = g.reglages.dlss_modele == 2 ? 1 : 2; reglages_ecrire(); return;
+    case Z_DLSSM_D: {
+        const int dernier = hos::dlss::dernier_modele;
+        const int suivant = g.reglages.dlss_modele + (z == Z_DLSSM_G ? -1 : 1);
+        g.reglages.dlss_modele = suivant < 1 ? dernier : suivant > dernier ? 1 : suivant;
+        reglages_ecrire();
+        return;
+    }
     case Z_FSR_G:
     case Z_FSR_D: cycler(g.reglages.fsr, {0, 1, 2, 3, 4, 5}, z == Z_FSR_D ? 1 : -1); reglages_ecrire(); return;
     case Z_FSRV_G:

@@ -133,7 +133,7 @@ struct ReglagesJeu {   // recomp.ini du jeu
     // DLSS de NVIDIA (dlss) : 0 non, 1 DLAA, 2 qualité, 3 équilibré, 4 performances, 5 ultra performances (valeurs de
     // recomp.ini : DLSS_MODES)
     int dlss = 0;
-    int dlss_modele = 1;        // 1 : DLSS 4 (modèle K), 2 : DLSS 4.5 (modèle M) (dlss_model)
+    int dlss_modele = 1;        // 1 : DLSS 4, 2 : DLSS 4.5, 3 : DLSS 5 (dlss_model)
     // FSR d'AMD (fsr), sur toute carte : 0 non, 1 natif, 2 qualité, 3 équilibré, 4 performances, 5 ultra performances
     // (FSR_MODES) ; sans effet quand le DLSS sert (carte NVIDIA RTX et DLSS activé). fsr_version : 0 auto (FSR 4 si la
     // carte le propose, sinon FSR 3.1), 3 ou 4 imposé.

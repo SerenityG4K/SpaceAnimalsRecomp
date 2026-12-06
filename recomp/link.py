@@ -160,7 +160,7 @@ def main():
     if os.path.exists(part):   # reste d'une édition de liens interrompue
         os.remove(part)
     cmd = ["g++", "-o", part, "@" + rsp, "-static", "-static-libgcc", "-static-libstdc++",
-           "-latomic", "-lwinmm", "-lgdi32", "-luser32", "-lole32",
+           "-latomic", "-lwinmm", "-lgdi32", "-luser32", "-lole32", "-lbcrypt",
            "-lmfplat", "-lmfreadwrite", "-lmfuuid",   # extraits vidéo (record.cpp)
            "-Wl,--disable-high-entropy-va"]
     if plateforme.LINUX:
@@ -185,6 +185,17 @@ def main():
         if os.path.exists(part):
             os.remove(part)
         sys.exit(1)
+    if not plateforme.LINUX:
+        # Relais FP16 compilé localement. Les modèles NVIDIA sont fournis par le joueur.
+        relais = os.path.join(os.path.dirname(os.path.abspath(a.out)), "sar_nvngx.dll_nr.dll")
+        relais_part = relais + ".part.dll"
+        try:
+            subprocess.run([cxx, "-x", "c", "-std=c11", "-O2", "-Wall", "-shared",
+                            os.path.join(osdir, "dlss_nr_forwarder.c"), "-o", relais_part], check=True)
+            os.replace(relais_part, relais)
+        finally:
+            if os.path.exists(relais_part):
+                os.remove(relais_part)
     os.replace(part, a.out)
     # le manifeste accompagne l'exécutable
     import shutil
