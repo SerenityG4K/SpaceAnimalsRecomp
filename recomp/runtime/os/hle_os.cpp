@@ -18,6 +18,7 @@
 #include "plat_linux.h"   // fibres sur ucontext
 #endif
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -297,6 +298,40 @@ fin:
     ctx->x[0] = (uint32_t)((uint32_t)*a - (uint32_t)*b);
 }
 
+void debug_requirement_met(CPUState* ctx) {
+    const uint64_t out = ctx->x[8];
+    wr64(out, 1);
+    wr64(out + 8, 0);
+    wr64(out + 0x10, 3);
+}
+
+bool unlock_eclipse_debug(const Module& main) {
+    constexpr std::array<uint64_t, 2> offsets = {0xaaec620, 0xaaec800};
+    constexpr std::array<std::array<uint32_t, 8>, 2> signatures = {{
+        {0xd503237f, 0xd10103ff, 0xa9027bfd, 0xa9034ff4, 0x910083fd, 0xaa0803f3, 0xd0013748, 0x91142108},
+        {0xd503237f, 0xa9be7bfd, 0xf9000bf3, 0x910003fd, 0xaa0803f3, 0x97fffe13, 0x12000008, 0xf900027f},
+    }};
+    std::array<uint64_t, offsets.size()> addresses{};
+    const auto& entries = rt_dispatch_table();
+    for (size_t i = 0; i < offsets.size(); ++i) {
+        const uint64_t end = offsets[i] + sizeof(signatures[i]);
+        if (end > main.text_size || end > main.size) return false;
+        const uint64_t addr = main.base + offsets[i];
+        for (size_t word = 0; word < signatures[i].size(); ++word) {
+            if (rd32(addr + word * sizeof(uint32_t)) != signatures[i][word]) return false;
+        }
+        if (std::none_of(entries.begin(), entries.end(), [addr](const auto& entry) {
+                return entry.first == addr && entry.second;
+            }))
+            return false;
+        addresses[i] = addr;
+    }
+
+    const RecompFn hooks[] = {debug_requirement_met, debug_requirement_met};
+    rt_register_functions(addresses.data(), hooks, addresses.size());
+    return true;
+}
+
 int replace_libc() {
     if (const char* e = getenv("RECOMP_NO_HOST_LIBC"); e && *e && *e != '0') {
         HLOG("hle", "memmove / memcpy / strcmp: recompiled SDK code kept (RECOMP_NO_HOST_LIBC)");
@@ -331,6 +366,8 @@ void hle_os_init() {
             RecompFn fn = eng_jump;
             rt_register_functions(&a, &fn, 1);
             n++;
+            HLOG("hle", "%s", unlock_eclipse_debug(m) ? "Eclipse Debug unlocked (2 requirements)"
+                : "Eclipse Debug skipped (unexpected main code or dispatch entries)");
         }
     HLOG("hle", "nn::os fibers and engine coroutines → Windows fibers (%d functions replaced)", n);
     stub_namespace("_ZN2nn4chat", "GameChat relies on the gsv graphics system, which is bypassed");
