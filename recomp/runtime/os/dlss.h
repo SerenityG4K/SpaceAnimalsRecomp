@@ -27,6 +27,10 @@ void extensions_peripherique(VkInstance inst, VkPhysicalDevice pd, const VkPhysi
 bool init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetInstanceProcAddr gipa,
           PFN_vkGetDeviceProcAddr gdpa);
 bool pret();
+bool nvidia_disponible();
+bool nvidia_active();
+bool activer_nvidia(bool active);
+bool rendu_actif();
 void couper(const char* raison);   // DLSS abandonné pour la partie (échecs répétés)
 
 struct Image {   // vue passée à NGX
@@ -58,6 +62,9 @@ struct Evaluation {
 bool evaluer(VkCommandBuffer cb, const Evaluation& e, uint64_t serie);
 // Rendu neuronal : quatre images en GENERAL à la taille de sortie, profondeur ordinaire, vecteurs en pixels, sans gigue.
 bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie);
+bool nr_disponible();
+bool nr_activee();
+bool nr_activer(bool activee);
 bool nr_pret();
 bool nr_actif();
 const char* nr_raison();   // clé de texte du menu

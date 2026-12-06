@@ -6094,6 +6094,7 @@ struct DlssImage {
 struct DlssPasses {
     bool tente = false, ok = false;
     bool nr_tente = false, nr_ok = false;
+    float nr_force = 1.0f;
     // Passes : 0 avant, 1 après, 2 recomposition, 3 entrées NR, 4 composition NR.
     VkDescriptorSetLayout dsl[5] = {};
     VkPipelineLayout pl[5] = {};
@@ -6240,13 +6241,26 @@ void dlss_detruire(DlssImage& d) {
     d = DlssImage{};
 }
 
+// Numéro de la soumission qui contiendra les commandes enregistrées maintenant (voir drop_images).
+uint64_t dlss_serie() { return g.submitted + (g.recording ? 1 : 0); }
+
+void dlss_nr_retirer_images() {
+    for (DlssImage* im : {&g_dl.nr_proxy, &g_dl.nr_prof, &g_dl.nr_mv, &g_dl.nr_sortie, &g_dl.nr_lin}) {
+        if (im->img) g_dl.morts.emplace_back(dlss_serie(), *im);
+        *im = {};
+    }
+    g_dl.nr_image = g_dl.nr_tentative = 0;
+}
+
 // Début d'un enregistrement (begin_frame) : jeux de descripteurs de l'emplacement remis à zéro, et ménage de ce que le
 // DLSS a remplacé (images, fonctions NGX) une fois que le GPU a fini les soumissions qui pouvaient encore s'en servir.
 void dlss_emplacement(int slot) {
     if (g_dl.pools[slot]) vkResetDescriptorPool(g.dev, g_dl.pools[slot], 0);
+    if (g_dl.nr_tentative && !dlss::nr_activee()) dlss_nr_retirer_images();
     if (g_dl.morts.empty() && !g_dl.nr_tentative && !dlss::pret()) return;
     const uint64_t fini = gpu_done_serial();
     if (fini == ~0ull) return;   // périphérique perdu : ne plus rien libérer
+    dlss::menage(fini);
     for (size_t i = 0; i < g_dl.morts.size();) {
         if (g_dl.morts[i].first > fini) {
             i++;
@@ -6255,7 +6269,6 @@ void dlss_emplacement(int slot) {
         dlss_detruire(g_dl.morts[i].second);
         g_dl.morts.erase(g_dl.morts.begin() + (std::ptrdiff_t)i);
     }
-    dlss::menage(fini);
 }
 
 bool dlss_creer_passe(int k, unsigned n, unsigned ntex, VkDescriptorType tex, const uint32_t* code, size_t octets) {
@@ -6312,9 +6325,6 @@ bool dlss_passes() {
     g_dl.ok = true;
     return true;
 }
-
-// Numéro de la soumission qui contiendra les commandes enregistrées maintenant (voir drop_images).
-uint64_t dlss_serie() { return g.submitted + (g.recording ? 1 : 0); }
 
 bool dlss_image(DlssImage& d, uint32_t w, uint32_t h, VkFormat f, VkImageUsageFlags u) {
     if (d.img && d.w == w && d.h == h && d.fmt == f) return true;
@@ -6407,10 +6417,7 @@ bool dlss_nr_scene(const dlss::Evaluation& scene, uint64_t image) {
     g_dl.nr_tentative = image;
     const auto abandonner = [](const char* raison) {
         if (raison) dlss::nr_echec_rendu(raison);
-        for (DlssImage* im : {&g_dl.nr_proxy, &g_dl.nr_prof, &g_dl.nr_mv, &g_dl.nr_sortie, &g_dl.nr_lin}) {
-            if (im->img) g_dl.morts.emplace_back(dlss_serie(), *im);
-            *im = {};
-        }
+        dlss_nr_retirer_images();
         return false;
     };
     if (!g_dl.nr_tente) {
@@ -6504,7 +6511,12 @@ bool dlss_nr_scene(const dlss::Evaluation& scene, uint64_t image) {
     barrieres_images(b, 2);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[4]);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[4], 0, 1, &sets[1], 0, nullptr);
-    vkCmdPushConstants(g.cb, g_dl.pl[4], VK_SHADER_STAGE_COMPUTE_BIT, 0, 2 * sizeof(int32_t), tailles);
+    const struct {
+        int32_t taille[2];
+        float force;
+    } pc{{tailles[0], tailles[1]}, g_dl.nr_force};
+    static_assert(sizeof pc == 12);
+    vkCmdPushConstants(g.cb, g_dl.pl[4], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
     vkCmdDispatch(g.cb, (w + 7) / 8, (h + 7) / 8, 1);
     g_dl.nr_image = image;
     return true;
@@ -6769,6 +6781,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
     if (aire * 2 < aire_up && g.cur_frame + 1 <= g_dl.up_image + 300) return false;
     g_dl.up_w = rts[0]->w, g_dl.up_h = rts[0]->h, g_dl.up_src_w = src->w, g_dl.up_src_h = src->h;
     g_dl.up_image = g.cur_frame + 1;
+    if (!dlss::rendu_actif()) return false;
     if (g_dl.sr_image != g.cur_frame + 1 || g_dl.lin.w != rts[0]->w || g_dl.lin.h != rts[0]->h) return false;
     const nvn::Range& u = s.ubo[1][3];
     uint32_t mot10 = 0;
@@ -6803,7 +6816,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
         dai.pSetLayouts = &g_dl.dsl[2];
         if (vkAllocateDescriptorSets(g.dev, &dai, &set) != VK_SUCCESS) set = VK_NULL_HANDLE;
     }
-    const DlssImage& lin = set && !partage && g_dl.nr_image == g.cur_frame + 1 &&
+    const DlssImage& lin = set && !partage && g_dl.nr_image == g.cur_frame + 1 && dlss::nr_activee() &&
         g_dl.nr_lin.w == rts[0]->w && g_dl.nr_lin.h == rts[0]->h ? g_dl.nr_lin : g_dl.lin;
     if (set) {
         const VkDescriptorImageInfo ii[3] = {{g_dl.lineaire, src->view, VK_IMAGE_LAYOUT_GENERAL},
@@ -7343,7 +7356,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                     if (fs && fs->hash == "f14dbbfacf9715f3") dlss_camera(s, rts[i]->img);
                 }
         }
-        if (fs && fs->hash == "7d70390948abb483" && !g_dl.dans_partage && dlss_taa(d, s, rts, nrt)) return;
+        if (fs && fs->hash == "7d70390948abb483" && !g_dl.dans_partage && dlss::rendu_actif() &&
+            dlss_taa(d, s, rts, nrt)) return;
         if (fs && fs->hash == "45f8409ea692850d" && !g_dl.dans_partage && dlss_agrandir(d, s, rts, nrt)) return;
     }
     if (g.dbg) {
@@ -9453,12 +9467,22 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
 
 // Menu en jeu (menu.h) : la technique en service, dite sous les lignes de l'onglet Graphismes
 std::string menu::hote::technique() {
-    if (!dlss::pret()) return "";
+    if (!dlss::rendu_actif()) return "";
     const char* d = dlss::description();
     if (dlss::nr_actif()) return std::string("DLSS 5 + ") + d;
     return d && *d ? d : dlss::technique();
 }
 
 const char* menu::hote::dlss_nr_raison() { return dlss::nr_raison(); }
+bool menu::hote::dlss_nr_disponible() { return dlss::nr_disponible(); }
+void menu::hote::dlss_nr_force(int pourcent) { vkr::g_dl.nr_force = std::clamp(pourcent, 0, 200) / 100.0f; }
+bool menu::hote::dlss_disponible() { return dlss::nvidia_disponible(); }
+bool menu::hote::dlss_active() { return dlss::nvidia_active(); }
+bool menu::hote::dlss_activer(bool active) {
+    const bool avant = dlss::nvidia_active();
+    const bool apres = dlss::activer_nvidia(active);
+    if (avant != apres) vkr::g_dl.derniere = vkr::g_dl.sr_image = vkr::g_dl.base_image = 0;
+    return apres;
+}
 
 }  // namespace hos

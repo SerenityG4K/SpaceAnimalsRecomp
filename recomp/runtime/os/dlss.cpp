@@ -166,6 +166,7 @@ struct Etat {
     F_ExtAvant ext_avant = nullptr;   // facultative (extensions_peripherique)
     bool extensions_ok = false;   // extensions de périphérique demandées par NGX toutes ajoutées
     bool pret = false;
+    bool actif = true;              // activation NVIDIA pour la session, sur le fil du rendu
     VkDevice dev = VK_NULL_HANDLE;
     Parametres* params = nullptr;   // table des évaluations (allouée une fois)
     void* fonction = nullptr;       // fonction DLSS créée
@@ -187,7 +188,7 @@ struct Etat {
 Etat g;
 const char* const PROJET = "4959de5f-0d41-49b2-ac9d-49c3c65aa74f";   // identifiant de projet de SpaceAnimalsRecomp
 
-bool nr_demande() { return settings().dlss != 0 && settings().dlss_modele == 3; }
+bool nr_demande_au_demarrage() { return settings().dlss != 0 && settings().dlss_modele == 3; }
 
 #ifdef _WIN32
 constexpr int FONCTION_RENDU_NEURONAL = 18;
@@ -210,6 +211,7 @@ struct RenduNeuronal {
     DetruireParams detruire_params = nullptr;
     PFN_vkCmdPipelineBarrier2 barriere = nullptr;
     bool direct = false, extensions = false;
+    bool activee = false, reset = false;   // fil du rendu, comme la création et l'évaluation de la fonction
     Parametres* params = nullptr;
     void* fonction = nullptr;
     uint32_t largeur = 0, hauteur = 0;
@@ -347,7 +349,7 @@ std::string utf8(const std::wstring& w) {
 }
 
 void nr_fichiers() {
-    if (!nr_demande()) return;
+    if (modele_demande() != 'M') return;
     std::wstring chemins[2];
     wchar_t dossier[32768];
     const DWORD n = GetEnvironmentVariableW(L"RECOMP_DLSS_NR_DIR", dossier, 32768);
@@ -447,7 +449,8 @@ bool nr_charger_fp16(VkInstance inst, VkPhysicalDevice pd, VkDevice dev) {
 }
 
 void nr_init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetDeviceProcAddr gdpa, Parametres* cap) {
-    if (!nr_demande()) return;
+    const bool demarrage = nr_demande_au_demarrage();
+    if (modele_demande() != 'M' || (!demarrage && nr.signe.empty() && nr.fp16.empty())) return;
     const auto annoncer = [](EtatNr etat, const char* raison) {
         nr.etat = etat;
         HLOG("dlss", "DLSS 5: %s", raison);
@@ -471,6 +474,7 @@ void nr_init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetDevice
     } else {
         annoncer(EtatNr::indisponible, "signed runtime unsupported by this GPU or driver; DLSS 4.5 remains active");
     }
+    nr.activee = demarrage && nr.etat == EtatNr::pret;
 }
 
 void nr_relacher() {
@@ -785,7 +789,11 @@ bool init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetInstanceP
 
 bool pret() { return g.pret || fsr::pret(); }
 
-bool nr_pret() {
+bool nvidia_disponible() { return g.pret; }
+bool nvidia_active() { return g.pret && g.actif; }
+bool rendu_actif() { return g.pret ? g.actif : fsr::pret(); }
+
+bool nr_disponible() {
 #ifdef _WIN32
     const EtatNr etat = nr.etat;
     return g.pret && (etat == EtatNr::pret || etat == EtatNr::actif);
@@ -794,33 +802,67 @@ bool nr_pret() {
 #endif
 }
 
+bool nr_activee() {
+#ifdef _WIN32
+    return nr.activee && nr_disponible();
+#else
+    return false;
+#endif
+}
+
+bool nr_activer(bool activee) {
+#ifdef _WIN32
+    if (activee && !nr_disponible()) return false;
+    if (nr.activee != activee) {
+        nr.activee = activee;
+        nr.reset = activee;
+        if (!activee && nr.etat == EtatNr::actif) nr.etat = EtatNr::pret;
+    }
+    return nr.activee;
+#else
+    (void)activee;
+    return false;
+#endif
+}
+
+bool activer_nvidia(bool active) {
+    if (!nvidia_disponible()) return false;
+    if (g.actif != active) {
+        g.actif = active;
+        nr_activer(active && nr_demande_au_demarrage());
+    }
+    return g.actif;
+}
+
+bool nr_pret() { return nr_activee(); }
+
 bool nr_actif() {
 #ifdef _WIN32
-    return g.pret && nr.etat == EtatNr::actif;
+    return nr_activee() && nr.etat == EtatNr::actif;
 #else
     return false;
 #endif
 }
 
 const char* nr_raison() {
-    if (!nr_demande()) return "nr_not_requested";
 #ifdef _WIN32
     if (g.pret) {
         switch (nr.etat.load()) {
         case EtatNr::absent: return "nr_missing";
         case EtatNr::refuse: return "nr_rejected";
-        case EtatNr::pret: return "nr_ready";
+        case EtatNr::pret: return nr.activee ? "nr_ready" : "nr_off";
         case EtatNr::actif: return "nr_active";
         case EtatNr::echec: return "nr_failed";
         case EtatNr::indisponible: break;
         }
     }
 #endif
-    return "nr_unsupported";
+    return nr_demande_au_demarrage() || settings().dlss_modele == 2 ? "nr_unsupported" : "nr_not_requested";
 }
 
 void nr_echec_rendu(const char* raison) {
 #ifdef _WIN32
+    nr.activee = false;
     nr.etat = EtatNr::echec;
     HLOG("dlss", "DLSS 5: %s; DLSS 4.5 remains active", raison);
 #else
@@ -960,6 +1002,7 @@ bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie) {
     };
     const auto refus = [](const char* operation, Res code) {
         HLOG("dlss", "DLSS 5: %s failed (0x%08x); DLSS 4.5 remains active", operation, code);
+        nr.activee = false;
         nr.etat = EtatNr::echec;
         return false;
     };
@@ -999,7 +1042,7 @@ bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie) {
     p_ptr(nr.params, "DLSSNR.MVec", &mvec);
     p_ptr(nr.params, "DLSSNR.Output", &sortie);
     entier("DLSSNR.DepthInverted", 0);
-    entier("DLSSNR.Reset", nouveau || e.reset);
+    entier("DLSSNR.Reset", nouveau || e.reset || nr.reset);
     for (const char* image : {"Color", "Depth", "MVec", "Output"}) {
         char cle[64];
         for (const char* axe : {"BaseX", "BaseY", "Width", "Height"}) {
@@ -1013,6 +1056,7 @@ bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie) {
     const Res r = nr.direct ? nr.evaluer(nr.evaluer_dll, cb, nr.fonction, nr.params, nullptr)
                             : g.evaluer(cb, nr.fonction, nr.params, nullptr);
     if (r != 1) return refus("evaluation", r);
+    nr.reset = false;
     if (nr.etat != EtatNr::actif) HLOG("dlss", "DLSS 5: first successful evaluation (%s)", nr.direct ? "FP16" : "signed NGX");
     nr.etat = EtatNr::actif;
     return true;

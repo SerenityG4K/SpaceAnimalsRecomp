@@ -80,7 +80,13 @@ const Texte TEXTES[] = {
      "Sans effet quand le DLSS ou le FSR agrandit l'image.",
      "Scale of the 3D rendering. Below 100% (experimental), 3D is rendered smaller then enlarged: faster, less sharp. "
      "No effect when DLSS or FSR enlarges the picture."},
-    {"dlss", "DLSS (NVIDIA)", "DLSS (NVIDIA)"},
+    {"dlss", "Mode DLSS", "DLSS mode"},
+    {"dlss_actif", "DLSS", "DLSS"},
+    {"dlss_nr_force", "Intensité DLSS 5", "DLSS 5 Strength"},
+    {"dlss_nr_force_aide", "Intensité du rendu neuronal pour cette session. 0 % : scène de base. 100 % : intensité par défaut.",
+     "Neural rendering strength for this session. 0%: base scene. 100%: default strength."},
+    {"dlss_actif_aide", "Active ou désactive le DLSS pour cette session.",
+     "Turn DLSS on or off for this session."},
 #ifdef _WIN32
     {"dlss_aide",
      "Remplace l'anticrénelage du jeu. Cartes NVIDIA RTX seulement, avec nvngx_dlss.dll à côté du jeu. De Qualité à "
@@ -114,6 +120,7 @@ const Texte TEXTES[] = {
     {"nr_failed", "Échec du rendu neuronal. DLSS 4.5 actif.", "Neural rendering failed. DLSS 4.5 is active."},
     {"nr_ready", "Rendu neuronal prêt pour la scène 3D.", "Neural rendering is ready for the 3D scene."},
     {"nr_active", "Rendu neuronal actif.", "Neural rendering is active."},
+    {"nr_off", "Rendu neuronal désactivé pour cette session.", "Neural rendering is off for this session."},
     {"fsr", "FSR (AMD)", "FSR (AMD)"},
     {"fsr_natif", "Natif (100 %)", "Native (100%)"},
     {"fsr_equilibre", "Équilibré (59 %)", "Balanced (59%)"},
@@ -279,6 +286,8 @@ struct Choix {
     int echelle = 0;       // kEchelles
     int dlss = 0;          // Settings::dlss
     int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5, 2 DLSS 5
+    int dlss_actif = 0;    // état NVIDIA pour cette session
+    int dlss_nr_force = 100;
     int fsr = 0;           // Settings::fsr
     int fsr_version = 0;   // 0 auto, 1 FSR 3.1, 2 FSR 4
     int nettete = 0;       // 0 à 100
@@ -395,6 +404,8 @@ void ap_volume(int v) { audio_out::set_volume(v); }
 void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
 void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
+void ap_dlss_actif(int v) { g_c.dlss_actif = hote::dlss_activer(v != 0); }
+void ap_dlss_nr_force(int v) { hote::dlss_nr_force(v); }
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 
 // ---------------------------------------------------------------- lignes
@@ -413,8 +424,10 @@ struct Ligne {
     void (*applique)(int) = nullptr;   // réglage qui vaut tout de suite
     int ouvre = -1;                    // G_PAGE : la page ouverte
     Action action = AC_AUCUNE;         // G_ACTION
+    bool apercu_dlss = false;
 };
 std::vector<Ligne> g_lignes;
+bool g_dlss_visible = false, g_force_visible = false;
 
 void lignes_init() {
     auto choix = [](int vue, const char* nom, int Choix::* v, int hi, std::string (*tx)(int), bool relance, const char* cle,
@@ -431,8 +444,13 @@ void lignes_init() {
     choix(V_GRAPHISMES, "hz", &Choix::hz, 4, tx_hz, true, "refresh_rate");
     choix(V_GRAPHISMES, "cadence", &Choix::cadence, 1, tx_oui_non, false, "frame_pacing", ap_cadence);
     choix(V_GRAPHISMES, "echelle", &Choix::echelle, 3, tx_echelle, true, "render_scale");
+    choix(V_GRAPHISMES, "dlss_actif", &Choix::dlss_actif, 1, tx_oui_non, false, nullptr, ap_dlss_actif);
+    g_lignes.back().apercu_dlss = true;
     choix(V_GRAPHISMES, "dlss", &Choix::dlss, 5, tx_dlss, true, "dlss");
     choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, dlss::dernier_modele - 1, tx_dlss_modele, true, "dlss_model");
+    g_lignes.push_back({V_GRAPHISMES, G_CURSEUR, "dlss_nr_force", &Choix::dlss_nr_force,
+                        0, 200, 5, pourcent, false, nullptr, ap_dlss_nr_force});
+    g_lignes.back().apercu_dlss = true;
 #ifndef _WIN32   // brouillard volumétrique : réglage de la page Graphismes du launcher sous Linux (Steam Deck)
     choix(V_GRAPHISMES, "brouillard", &Choix::brouillard, 1, tx_oui_non, true, "volumetric_fog");
 #endif
@@ -460,19 +478,24 @@ void lignes_init() {
     quitter.action = AC_QUITTER;
     g_lignes.push_back(quitter);
 }
-std::vector<int> lignes_de(int vue) {
+std::vector<int> lignes_de(int vue, bool compact = false) {
     std::vector<int> v;
-    for (int i = 0; i < (int)g_lignes.size(); i++)
-        if (g_lignes[i].vue == vue) v.push_back(i);
+    for (int i = 0; i < (int)g_lignes.size(); i++) {
+        const Ligne& l = g_lignes[i];
+        if (l.vue != vue || (compact && !l.apercu_dlss)) continue;
+        if (l.v == &Choix::dlss_actif && !g_dlss_visible) continue;
+        if (l.v == &Choix::dlss_nr_force && !g_force_visible) continue;
+        v.push_back(i);
+    }
     return v;
 }
 // Touches du clavier montrées : SL et SR de chaque Joy-Con (les dernières actions) seulement en mode souris, comme la
 // page Contrôles du launcher (la manette Pro, sinon, n'en a pas)
 int nb_touches() { return settings().mouse_keyboard ? Settings::K_NB : Settings::K_LSL; }
-int nb_lignes(int vue) {
+int nb_lignes(int vue, bool compact = false) {
     if (vue == V_MANETTE) return Settings::PAD_NB + 1;   // les boutons, puis « Remettre par défaut »
     if (vue == V_CLAVIER) return nb_touches() + 1;
-    return (int)lignes_de(vue).size();
+    return (int)lignes_de(vue, compact).size();
 }
 
 // ---------------------------------------------------------------- état
@@ -492,6 +515,8 @@ std::atomic<int32_t> g_pad_lx{0}, g_pad_ly{0};
 bool g_pret = false;
 int g_vue = V_GRAPHISMES;
 int g_sel[V_NB] = {}, g_defil[V_NB] = {};
+bool g_compact = false;
+int g_sel_compact = 0;
 std::atomic<int> g_attente{0};   // 0 non, 1 le prochain bouton de la manette, 2 la prochaine touche : pour la ligne choisie
 bool g_confirme = false;   // « Quitter le jeu » attend son deuxième appui
 bool g_pad_dernier = false;   // la dernière entrée venait d'une manette
@@ -502,13 +527,13 @@ std::set<std::string> g_cles;   // clés de recomp.ini à écrire à la fermetur
 bool g_volume_change = false;
 bool g_volume_garde = true;     // le volume a pu être écrit pour le launcher
 float g_souris_x = -1, g_souris_y = -1;
-float g_h = 720;   // hauteur de la fenêtre au dernier dessin
 
 // places des éléments au dernier dessin, pour la souris
 enum GenreZone { Z_LIGNE, Z_ONGLET, Z_GAUCHE, Z_DROITE, Z_CURSEUR };
 struct Zone {
     ImVec2 a, b;
     int genre, i;
+    float marge_curseur = 0;
 };
 std::vector<Zone> g_zones;
 
@@ -560,6 +585,23 @@ void ouvrir() {
     g_dir = -1;
     g_ouvert = true;
 }
+void fermer_compact() {
+    g_compact = false;
+    g_zones.clear();
+    g_souris_x = -1;   // le retour garde la ligne choisie, même si le curseur a bougé
+}
+
+void rafraichir_dlss() {
+    // Les indices des zones dessinées restent valables pendant le traitement des entrées.
+    const bool dlss = hote::dlss_disponible();
+    const bool force = g_c.dlss_modele == 2 && hote::dlss_nr_disponible();
+    if (dlss != g_dlss_visible || force != g_force_visible) g_zones.clear();
+    g_dlss_visible = dlss;
+    g_force_visible = force;
+    if (!dlss && g_compact) fermer_compact();
+    g_c.dlss_actif = hote::dlss_active();
+}
+
 void fermer() {
     g_attente = 0;
     g_confirme = false;
@@ -569,11 +611,21 @@ void fermer() {
 }
 
 void changer(const Ligne& l, int v) {
-    if (!l.v || g_c.*l.v == v) return;
+    if (!l.v) return;
+    const int avant = g_c.*l.v;
+    if (avant == v) return;
     g_c.*l.v = v;
     if (l.applique) l.applique(v);
     if (l.cle) g_cles.insert(l.cle);
     if (l.v == &Choix::volume) g_volume_change = true;
+    if (l.apercu_dlss && !g_compact && g_c.*l.v != avant && hote::dlss_disponible()) {
+        const auto lv = lignes_de(V_GRAPHISMES, true);
+        const auto it = std::find(lv.begin(), lv.end(), (int)(&l - g_lignes.data()));
+        if (it == lv.end()) return;
+        g_compact = true;
+        g_sel_compact = (int)(it - lv.begin());
+        g_zones.clear();
+    }
 }
 
 // ---- pages des contrôles : boutons de la manette, touches du clavier ----
@@ -633,20 +685,24 @@ void pas_de_valeur(const Ligne& l, int sens) {
     changer(l, v);
 }
 void agir(Act a) {
-    const int n = nb_lignes(g_vue);
-    int& sel = g_sel[g_vue];
+    const int n = nb_lignes(g_vue, g_compact);
+    if (n == 0) return;
+    int& sel = g_compact ? g_sel_compact : g_sel[g_vue];
+    sel = std::clamp(sel, 0, n - 1);
     if (a != A_VALIDER) g_confirme = false;
     switch (a) {
     case A_HAUT: sel = (sel + n - 1) % n; return;
     case A_BAS: sel = (sel + 1) % n; return;
     case A_ONGLET_G:
     case A_ONGLET_D: {
+        if (g_compact) return;
         const int o = g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
         aller_onglet(o + (a == A_ONGLET_D ? 1 : -1));
         return;
     }
     case A_RETOUR:
-        if (g_vue >= V_NB_ONGLETS) g_vue = V_CONTROLES;   // d'une page à son onglet
+        if (g_compact) fermer_compact();
+        else if (g_vue >= V_NB_ONGLETS) g_vue = V_CONTROLES;   // d'une page à son onglet
         else fermer();
         return;
     default: break;
@@ -666,7 +722,7 @@ void agir(Act a) {
         }
         return;
     }
-    const std::vector<int> lv = lignes_de(g_vue);
+    const std::vector<int> lv = lignes_de(g_vue, g_compact);
     const Ligne& l = g_lignes[lv[sel]];
     if (l.genre == G_PAGE) {
         if (a == A_VALIDER || a == A_DROITE) g_vue = l.ouvre;
@@ -749,16 +805,17 @@ void clic_menu(int bouton) {
         aller_onglet(z->i);
         return;
     }
-    if (g_sel[g_vue] != z->i) g_confirme = false;
-    g_sel[g_vue] = z->i;
+    int& sel = g_compact ? g_sel_compact : g_sel[g_vue];
+    if (sel != z->i) g_confirme = false;
+    sel = z->i;
     switch (z->genre) {
     case Z_GAUCHE: agir(A_GAUCHE); break;
     case Z_DROITE: agir(A_DROITE); break;
     case Z_CURSEUR: {
-        const std::vector<int> lv = lignes_de(g_vue);
+        const std::vector<int> lv = lignes_de(g_vue, g_compact);
         if (z->i >= (int)lv.size()) break;
         const Ligne& l = g_lignes[lv[z->i]];
-        const float jeu = 8 * ui::unite(g_h, settings().menu_size);   // la zone déborde la piste de 8 points de chaque côté
+        const float jeu = z->marge_curseur;
         const float k = std::clamp((x - z->a.x - jeu) / std::max(1.0f, z->b.x - z->a.x - 2 * jeu), 0.0f, 1.0f);
         changer(l, std::clamp((int)std::lround(k * (l.hi - l.lo) / l.pas) * l.pas + l.lo, l.lo, l.hi));
         break;
@@ -766,7 +823,7 @@ void clic_menu(int bouton) {
     default: {   // la ligne elle-même : une page s'ouvre, une action se fait, une touche ou un bouton attend sa réponse
         bool valide = g_vue == V_MANETTE || g_vue == V_CLAVIER;
         if (!valide) {
-            const std::vector<int> lv = lignes_de(g_vue);
+            const std::vector<int> lv = lignes_de(g_vue, g_compact);
             valide = z->i < (int)lv.size() && g_lignes[lv[z->i]].genre >= G_PAGE;
         }
         if (valide) agir(A_VALIDER);
@@ -831,6 +888,7 @@ void init() {
     g_fr = language_code().compare(0, 2, "fr") == 0;
     g_cartes = hote::cartes();
     g_c = choix_de(settings());
+    rafraichir_dlss();
     g_c.volume = audio_out::volume();
     g_depart = g_c;
     lignes_init();
@@ -856,7 +914,7 @@ struct Vu {   // une ligne telle qu'elle se montre
     bool attend = false;    // attend une touche ou un bouton
     bool alerte = false;    // valeur en ambre (« Confirmer ? »)
 };
-Vu voir(int vue, int i) {
+Vu voir(int vue, int i, bool compact = false) {
     Vu v;
     if (vue == V_MANETTE || vue == V_CLAVIER) {
         const bool manette = vue == V_MANETTE;
@@ -876,7 +934,7 @@ Vu voir(int vue, int i) {
         if (manette && !v.attend) v.genre = G_CHOIX;   // Gauche et Droite la changent aussi
         return v;
     }
-    const std::vector<int> lv = lignes_de(vue);
+    const std::vector<int> lv = lignes_de(vue, compact);
     const Ligne& l = g_lignes[lv[i]];
     v.genre = l.genre;
     v.nom = T(l.nom);
@@ -886,12 +944,73 @@ Vu voir(int vue, int i) {
         v.valeur = l.texte(val);
         v.part = l.hi > l.lo ? (float)(val - l.lo) / (float)(l.hi - l.lo) : 0;
         v.relance = l.relance && val != g_depart.*l.v;
-        if (l.v == &Choix::dlss_modele && val == 2 && !v.relance) v.aide = T(hote::dlss_nr_raison());
+        if (l.v == &Choix::dlss_modele && val == 2 && !v.relance)
+            v.aide = T(hote::dlss_nr_raison());
     }
     if (l.genre == G_PAGE) v.valeur = l.ouvre == V_MANETTE ? T(defaut_manette() ? "defaut" : "perso_m") : T(defaut_clavier() ? "defaut" : "perso_f");
     if (l.genre == G_ACTION && g_confirme && g_sel[vue] == i) v.valeur = T("confirmer"), v.alerte = true;
     if (l.v == &Choix::volume && !g_volume_garde) v.aide += std::string(" ") + T("volume_partie");
     return v;
+}
+
+void dessiner_ligne(ui::Ctx& c, const Vu& v, int i, ImVec2 a, ImVec2 b, bool choisi) {
+    using namespace ui;
+    const float s = c.s, pw = b.x - a.x, bord = 26 * s, trait = std::max(1.0f, s), px = 18 * s;
+    const float ya = a.y, yb = b.y, ym = (ya + yb) * 0.5f;
+    g_zones.push_back({ImVec2(a.x, ya), ImVec2(b.x, yb), Z_LIGNE, i});
+    if (choisi) {
+        c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(b.x - trait, yb), kFondLigne);
+        c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(a.x + trait + 3 * s, yb), kVert);
+    }
+    texte_milieu(c, c.f.texte, px, a.x + bord, ym, choisi ? kBlanc : kTexte, v.nom.c_str());
+    const float xr = b.x - bord;
+    const ImU32 col = v.alerte || v.attend ? kAmbre : choisi ? kVert : kVertPale;
+    if (v.genre == G_CURSEUR) {
+        const float fl = 16 * s, nombre = 64 * s, piste = 190 * s, x1 = xr - fl - nombre, x0 = x1 - piste, ep = 3 * s;
+        c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x1, ym + ep), alpha(kVertFonce, 0.45f), ep);
+        c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x0 + piste * v.part, ym + ep), choisi ? kVert : kVertFonce, ep);
+        c.d->AddCircleFilled(ImVec2(x0 + piste * v.part, ym), 7 * s, choisi ? kBlanc : kVertPale);
+        texte_milieu_droite(c, c.f.gras, px, xr - fl, ym, col, v.valeur.c_str());   // aligné sur les valeurs des choix
+        g_zones.push_back({ImVec2(x0 - 8 * s, ya), ImVec2(x1 + 8 * s, yb), Z_CURSEUR, i, 8 * s});
+    } else {
+        const bool fleches = choisi && v.genre == G_CHOIX;
+        const float fl = 16 * s;   // place d'une flèche
+        const float place = pw * 0.52f - 2 * fl;
+        const float vpx = taille_qui_tient(c.f.gras, px, 11 * s, s, place, v.valeur.c_str());
+        const float tw = taille_de(c.f.gras, vpx, v.valeur.c_str()).x;
+        const float tx = xr - fl - tw;
+        texte_milieu(c, c.f.gras, vpx, tx, ym, col, v.valeur.c_str());
+        if (fleches) {
+            triangle(c, ImVec2(xr - 5 * s, ym), 10 * s, 1, kVert);
+            triangle(c, ImVec2(tx - fl + 5 * s, ym), 10 * s, 0, kVert);
+        } else if (v.genre == G_PAGE) {
+            triangle(c, ImVec2(xr - 5 * s, ym), 10 * s, 1, choisi ? kVert : kGris);
+        }
+        if (v.genre == G_CHOIX) {   // moitié gauche : la valeur d'avant ; moitié droite : la suivante
+            const float xm = tx + tw * 0.5f;
+            g_zones.push_back({ImVec2(tx - fl - 8 * s, ya), ImVec2(xm, yb), Z_GAUCHE, i});
+            g_zones.push_back({ImVec2(xm, ya), ImVec2(b.x, yb), Z_DROITE, i});
+        }
+        if (v.relance) texte_milieu_droite(c, c.f.texte, 12 * s, tx - fl - 14 * s, ym, kAmbre, T("relance"));
+    }
+}
+
+void dessiner_compact(ui::Ctx c) {
+    using namespace ui;
+    g_zones.clear();
+    const int n = nb_lignes(V_GRAPHISMES, true);
+    if (n == 0 || c.w <= 0 || c.h <= 0) return;
+    g_sel_compact = std::clamp(g_sel_compact, 0, n - 1);
+    const float marge = std::min(std::max(12 * c.s, 0.03f * c.h), 0.15f * std::min(c.w, c.h));
+    c.s = std::min({c.s, (c.w - 2 * marge) / 510, (c.h - 2 * marge) / (38 * n)});
+    const float h_ligne = 38 * c.s;
+    const ImVec2 a(marge, c.h - marge - n * h_ligne), b(marge + 510 * c.s, c.h - marge);
+    c.d->AddRectFilled(a, b, kFond, 5 * c.s);
+    for (int i = 0; i < n; i++) {
+        const float y = a.y + i * h_ligne;
+        dessiner_ligne(c, voir(V_GRAPHISMES, i, true), i, ImVec2(a.x, y), ImVec2(b.x, y + h_ligne), i == g_sel_compact);
+    }
+    c.d->AddRect(a, b, kTrait, 5 * c.s, 0, std::max(1.0f, c.s));
 }
 
 void dessiner_menu(ui::Ctx& c) {
@@ -947,49 +1066,13 @@ void dessiner_menu(ui::Ctx& c) {
     if (sel >= defil + visibles) defil = sel - visibles + 1;
     defil = std::clamp(defil, 0, std::max(0, n - visibles));
     Vu choisie;
-    const float px = 18 * s;
     for (int k = 0; k < visibles && defil + k < n; k++) {
         const int i = defil + k;
         const Vu v = voir(g_vue, i);
         const bool choisi = i == sel;
         if (choisi) choisie = v;
-        const float ya = y + k * h_ligne, yb = ya + h_ligne, ym = (ya + yb) * 0.5f;
-        g_zones.push_back({ImVec2(a.x, ya), ImVec2(b.x, yb), Z_LIGNE, i});
-        if (choisi) {
-            c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(b.x - trait, yb), kFondLigne);
-            c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(a.x + trait + 3 * s, yb), kVert);
-        }
-        texte_milieu(c, c.f.texte, px, a.x + bord, ym, choisi ? kBlanc : kTexte, v.nom.c_str());
-        const float xr = b.x - bord;
-        const ImU32 col = v.alerte || v.attend ? kAmbre : choisi ? kVert : kVertPale;
-        if (v.genre == G_CURSEUR) {
-            const float fl = 16 * s, nombre = 64 * s, piste = 190 * s, x1 = xr - fl - nombre, x0 = x1 - piste, ep = 3 * s;
-            c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x1, ym + ep), alpha(kVertFonce, 0.45f), ep);
-            c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x0 + piste * v.part, ym + ep), choisi ? kVert : kVertFonce, ep);
-            c.d->AddCircleFilled(ImVec2(x0 + piste * v.part, ym), 7 * s, choisi ? kBlanc : kVertPale);
-            texte_milieu_droite(c, c.f.gras, px, xr - fl, ym, col, v.valeur.c_str());   // aligné sur les valeurs des choix
-            g_zones.push_back({ImVec2(x0 - 8 * s, ya), ImVec2(x1 + 8 * s, yb), Z_CURSEUR, i});
-        } else {
-            const bool fleches = choisi && v.genre == G_CHOIX;
-            const float fl = 16 * s;   // place d'une flèche
-            const float place = pw * 0.52f - 2 * fl;
-            const float vpx = taille_qui_tient(c.f.gras, px, 11 * s, s, place, v.valeur.c_str());
-            const float tw = taille_de(c.f.gras, vpx, v.valeur.c_str()).x;
-            const float tx = xr - fl - tw;
-            texte_milieu(c, c.f.gras, vpx, tx, ym, col, v.valeur.c_str());
-            if (fleches) {
-                triangle(c, ImVec2(xr - 5 * s, ym), 10 * s, 1, kVert);
-                triangle(c, ImVec2(tx - fl + 5 * s, ym), 10 * s, 0, kVert);
-            } else if (v.genre == G_PAGE) {
-                triangle(c, ImVec2(xr - 5 * s, ym), 10 * s, 1, choisi ? kVert : kGris);
-            }
-            if (v.genre == G_CHOIX) {   // moitié gauche : la valeur d'avant ; moitié droite : la suivante
-                const float xm = tx + tw * 0.5f;
-                g_zones.push_back({ImVec2(tx - fl - 8 * s, ya), ImVec2(xm, yb), Z_GAUCHE, i});
-                g_zones.push_back({ImVec2(xm, ya), ImVec2(b.x, yb), Z_DROITE, i});
-            }
-            if (v.relance) texte_milieu_droite(c, c.f.texte, 12 * s, tx - fl - 14 * s, ym, kAmbre, T("relance"));
-        }
+        const float ya = y + k * h_ligne;
+        dessiner_ligne(c, v, i, ImVec2(a.x, ya), ImVec2(b.x, ya + h_ligne), choisi);
     }
     if (n > visibles) {   // ascenseur
         const float piste = visibles * h_ligne, hb = piste * visibles / n, yb0 = y + piste * defil / n;
@@ -1161,9 +1244,11 @@ bool a_dessiner() {
         evs.swap(g_evs);
     }
     // (pendant l'attente d'un bouton, le bouton central et Back + Start sont des réponses, pas la fermeture)
+    const bool compact_avant = g_compact;
     bool bascule = bascule_manette() && !(g_ouvert && g_attente);
     if (bascule) g_pad_dernier = true;
     for (const Ev& e : evs) {
+        if (bascule && g_compact) break;   // les zones de l'aperçu ne valent plus après le raccourci
         if (e.type == Ev::BASCULE) {
             bascule = true;
             g_pad_dernier = false;
@@ -1174,29 +1259,34 @@ bool a_dessiner() {
         } else if (e.type == Ev::CLIC) {
             clic_menu(e.n);
         } else if (e.type == Ev::MOLETTE && !g_attente) {   // la molette fait défiler les lignes
-            const int n = nb_lignes(g_vue);
-            g_sel[g_vue] = std::clamp(g_sel[g_vue] - e.n, 0, n - 1);
+            const int n = nb_lignes(g_vue, g_compact);
+            int& sel = g_compact ? g_sel_compact : g_sel[g_vue];
+            if (n > 0) sel = std::clamp(sel - e.n, 0, n - 1);
             g_confirme = false;
         }
     }
     if (bascule) {
-        if (g_ouvert) fermer();
-        else ouvrir();
+        if (g_compact) fermer_compact();
+        else if (!compact_avant) {
+            if (g_ouvert) fermer();
+            else ouvrir();
+        }
     } else if (g_ouvert) {
         manette_menu();
     }
+    if (g_ouvert) rafraichir_dlss();
     return g_ouvert || settings().show_fps || rappel_visible();
 }
 
 void dessiner(float w, float h) {
-    g_h = h;
     ui::Ctx c{ImGui::GetBackgroundDrawList(), ui::polices(), ui::unite(h, settings().menu_size), w, h, g_pad_dernier};
     // points des boutons de façade dans les invites : 0 haut, 1 droite, 2 gauche, 3 bas
     auto point = [](int e) { return e == Settings::P_NORD ? 0 : e == Settings::P_EST ? 1 : e == Settings::P_OUEST ? 2 : 3; };
     c.point_valider = point(entree_valider());
     c.point_retour = point(entree_retour());
     if (settings().show_fps) dessiner_compteur(c);
-    if (g_ouvert) dessiner_menu(c);
+    if (g_compact) dessiner_compact(c);
+    else if (g_ouvert) dessiner_menu(c);
     else if (rappel_visible()) dessiner_rappel(c);
 }
 

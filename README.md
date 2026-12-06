@@ -150,7 +150,11 @@ What's different on Linux:
 
 ## Experimental DLSS 5 on Windows
 
-In **Graphics** in the launcher or the in-game menu, set **DLSS** to DLAA or an upscaling mode. Set **DLSS model** to **DLSS 5 (Experimental)** and restart the game. DLSS 4.5 handles anti-aliasing and upscaling. DLSS 5 adds a separate neural rendering pass before the HUD and can increase GPU frame time.
+In the in-game **Graphics** menu, set **DLSS mode** to DLAA or an upscaling mode. For **DLSS model**, choose **DLSS 4.5** to start with neural rendering off, or **DLSS 5 (Experimental)** to start with it on. These settings apply after restarting the game.
+
+After NVIDIA DLSS initializes, **DLSS** toggles it live at the same render resolution. With DLSS 5 selected and its runtime available, **DLSS 5 Strength** ranges from 0% (base scene) to 200%, with 100% as the default. Both controls apply for the current session.
+
+Changing either control opens the lower-left DLSS Menu so you can see the scene. Press B, Escape, right-click, or use the menu shortcut to return to Graphics. DLSS 5 runs before the HUD and can increase GPU frame time.
 
 Supply the runtime next to `recomp_main.exe`, using one of these paths:
 

@@ -58,6 +58,11 @@ std::vector<std::string> cartes();           // menu_vk.cpp : cartes graphiques 
 std::string carte();                         // menu_vk.cpp : celle qui sert
 std::string technique();                     // vk_render.cpp : DLSS ou FSR en service (« DLSS 4, modèle K… »), vide sinon
 const char* dlss_nr_raison();                 // clé traduite de l'état du rendu neuronal
+bool dlss_nr_disponible();
+bool dlss_disponible();
+bool dlss_active();
+bool dlss_activer(bool active);
+void dlss_nr_force(int pourcent);
 }  // namespace hote
 
 }  // namespace menu
