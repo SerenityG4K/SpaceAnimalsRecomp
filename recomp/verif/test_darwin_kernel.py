@@ -24,6 +24,7 @@ KERNEL_PROBE = r'''
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <chrono>
@@ -33,7 +34,18 @@ int g_verbose = 0;
 bool g_trace_nvn = false;
 std::atomic<const char*> g_gpu_phase{nullptr};
 std::atomic<uint64_t> g_gpu_images{0};
-void logf(const char*, const char*, ...) {}
+static std::mutex g_probe_log_m;
+static std::vector<std::string> g_probe_dump_lines;
+void logf(const char* tag, const char* fmt, ...) {
+    if (!tag || std::strcmp(tag, "dump") != 0) return;
+    char b[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    std::lock_guard<std::mutex> lk(g_probe_log_m);
+    g_probe_dump_lines.emplace_back(b);
+}
 [[noreturn]] void panic(const char* fmt, ...) {
     char b[1024];
     va_list ap;
@@ -70,6 +82,34 @@ static bool wait_threads_empty(int timeout_ms = 1000) {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
     return kernel_thread_list().empty();
+}
+
+static bool dump_contains(const char* needle) {
+    {
+        std::lock_guard<std::mutex> lk(g_probe_log_m);
+        g_probe_dump_lines.clear();
+    }
+    kernel_dump_threads();
+    std::lock_guard<std::mutex> lk(g_probe_log_m);
+    for (const std::string& line : g_probe_dump_lines)
+        if (line.find(needle) != std::string::npos) return true;
+    return false;
+}
+
+static bool wait_for_dump_state(const char* needle, int timeout_ms = 1000) {
+    for (int i = 0; i < timeout_ms; i++) {
+        if (dump_contains(needle)) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return dump_contains(needle);
+}
+
+static bool wait_atomic_at_least(const std::atomic<int>& v, int want, int timeout_ms = 1000) {
+    for (int i = 0; i < timeout_ms; i++) {
+        if (v.load() >= want) return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return v.load() >= want;
 }
 
 static uint32_t start_probe_thread(RecompFn fn) {
@@ -134,15 +174,60 @@ static std::atomic<uint64_t> g_wait_index{999};
 static uint64_t g_wait_hp = 0;
 static uint64_t g_wait_timeout = ~0ull;
 
-static void wait_entry(CPUState*) {
+static void wait_sync_once(uint64_t hp, uint64_t timeout,
+                           std::atomic<uint64_t>& result, std::atomic<uint64_t>& index) {
     CPUState c{};
-    c.x[1] = g_wait_hp;
+    c.x[1] = hp;
     c.x[2] = 1;
-    c.x[3] = g_wait_timeout;
+    c.x[3] = timeout;
     svc_dispatch(&c, 0x18, 0);   // WaitSynchronization
-    g_wait_result = c.x[0];
-    g_wait_index = c.x[1];
+    result = c.x[0];
+    index = c.x[1];
+}
+
+static void wait_entry(CPUState*) {
+    wait_sync_once(g_wait_hp, g_wait_timeout, g_wait_result, g_wait_index);
     g_wait_done = 1;
+}
+
+static std::atomic<int> g_restart_stage{0};
+static std::atomic<int> g_restart_go{0};
+static std::atomic<uint64_t> g_restart_results[4];
+static std::atomic<uint64_t> g_restart_indices[4];
+
+static void spin_restart_gate(int want) {
+    while (g_restart_go.load() < want) std::this_thread::yield();
+}
+
+static void restart_wait_entry(CPUState*) {
+    wait_sync_once(g_wait_hp, 20000000ull, g_restart_results[0], g_restart_indices[0]);
+    g_restart_stage.store(1);
+    spin_restart_gate(1);
+
+    wait_sync_once(g_wait_hp, ~0ull, g_restart_results[1], g_restart_indices[1]);
+    g_restart_stage.store(2);
+    spin_restart_gate(2);
+
+    wait_sync_once(g_wait_hp, ~0ull, g_restart_results[2], g_restart_indices[2]);
+    g_restart_stage.store(3);
+
+    wait_sync_once(g_wait_hp, ~0ull, g_restart_results[3], g_restart_indices[3]);
+    g_restart_stage.store(4);
+}
+
+static std::atomic<int> g_addr_done{0};
+static std::atomic<uint64_t> g_addr_result{1};
+static uint64_t g_addr = 0;
+
+static void wait_address_entry(CPUState*) {
+    CPUState c{};
+    c.x[0] = g_addr;
+    c.x[1] = 2;              // WaitIfEqual
+    c.x[2] = 7;
+    c.x[3] = 500000000ull;   // délai fini de repli ; le test signale bien avant
+    svc_dispatch(&c, 0x34, 0);
+    g_addr_result = c.x[0];
+    g_addr_done = 1;
 }
 
 static int wait_event_mode(bool signal, uint64_t timeout, uint32_t expected_result,
@@ -165,7 +250,8 @@ static int wait_event_mode(bool signal, uint64_t timeout, uint32_t expected_resu
     g_wait_index = 999;
     erreurs += check(start_probe_thread(wait_entry) != 0, "start waiting thread");
     if (signal) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(30));
+        erreurs += check(wait_for_dump_state("[WaitSynchronization]"),
+                         "waiting thread blocks in WaitSynchronization before signal");
         CPUState s{};
         s.x[0] = wr;
         svc_dispatch(&s, 0x11, 0);   // SignalEvent
@@ -180,6 +266,102 @@ static int wait_event_mode(bool signal, uint64_t timeout, uint32_t expected_resu
 
 static int wait_event_signaled() { return wait_event_mode(true, ~0ull, 0, 0); }
 static int wait_event_timeout() { return wait_event_mode(false, 20000000ull, kr::TimedOut, 0xffffffffull); }
+
+static int wait_cancel() {
+    int erreurs = 0;
+    mem_init();
+    kernel_init();
+    CPUState e{};
+    svc_dispatch(&e, 0x45, 0);   // CreateEvent
+    erreurs += check((uint32_t)e.x[0] == 0, "CreateEvent result");
+    const uint32_t rd = (uint32_t)e.x[2];
+    const uint64_t hp = HEAP_BASE + 0x30000;
+    erreurs += check(mem_commit(hp, 0x1000), "commit synchronization handle array");
+    *guest_ptr<uint32_t>(hp) = rd;
+    g_wait_hp = hp;
+    g_wait_timeout = ~0ull;
+    g_wait_done = 0;
+    g_wait_result = 1;
+    g_wait_index = 999;
+    const uint32_t th = start_probe_thread(wait_entry);
+    erreurs += check(th != 0, "start cancellable waiting thread");
+    if (th) {
+        erreurs += check(wait_for_dump_state("[WaitSynchronization]"),
+                         "waiting thread blocks in WaitSynchronization before cancel");
+        CPUState c{};
+        c.x[0] = th;
+        svc_dispatch(&c, 0x19, 0);   // CancelSynchronization
+        erreurs += check((uint32_t)c.x[0] == 0, "CancelSynchronization result");
+    }
+    erreurs += check(wait_threads_empty(2000), "cancelled thread exits");
+    erreurs += check(g_wait_done.load() == 1, "cancelled thread recorded a result");
+    erreurs += check(g_wait_result.load() == kr::Cancelled, "WaitSynchronization cancellation result");
+    erreurs += check(g_wait_index.load() == 0xffffffffull, "WaitSynchronization cancellation index");
+    return erreurs ? 1 : 0;
+}
+
+static int wait_restart() {
+    int erreurs = 0;
+    mem_init();
+    kernel_init();
+    CPUState e{};
+    svc_dispatch(&e, 0x45, 0);   // CreateEvent
+    erreurs += check((uint32_t)e.x[0] == 0, "CreateEvent result");
+    const uint32_t wr = (uint32_t)e.x[1];
+    const uint32_t rd = (uint32_t)e.x[2];
+    const uint64_t hp = HEAP_BASE + 0x30000;
+    erreurs += check(mem_commit(hp, 0x1000), "commit synchronization handle array");
+    *guest_ptr<uint32_t>(hp) = rd;
+    g_wait_hp = hp;
+    g_restart_stage = 0;
+    g_restart_go = 0;
+    for (int i = 0; i < 4; i++) {
+        g_restart_results[i] = 1;
+        g_restart_indices[i] = 999;
+    }
+    const uint32_t th = start_probe_thread(restart_wait_entry);
+    erreurs += check(th != 0, "start restartable waiting thread");
+
+    erreurs += check(wait_atomic_at_least(g_restart_stage, 1), "timeout wait completes and thread continues");
+    erreurs += check(g_restart_results[0].load() == kr::TimedOut, "initial WaitSynchronization timeout result");
+    erreurs += check(g_restart_indices[0].load() == 0xffffffffull, "initial WaitSynchronization timeout index");
+
+    g_restart_go.store(1);
+    erreurs += check(wait_for_dump_state("[WaitSynchronization]"),
+                     "restart waiter blocks again before active cancellation");
+    CPUState cancel{};
+    cancel.x[0] = th;
+    svc_dispatch(&cancel, 0x19, 0);   // CancelSynchronization of the blocked wait
+    erreurs += check((uint32_t)cancel.x[0] == 0, "active CancelSynchronization result");
+    erreurs += check(wait_atomic_at_least(g_restart_stage, 2), "actively cancelled wait completes");
+    erreurs += check(g_restart_results[1].load() == kr::Cancelled, "active cancellation result");
+    erreurs += check(g_restart_indices[1].load() == 0xffffffffull, "active cancellation index");
+
+    // À ce stade le thread invité est dans son verrou de contrôle, hors de tout svc : cette
+    // annulation doit être mise de côté puis consommée une seule fois par la prochaine attente.
+    cancel = CPUState{};
+    cancel.x[0] = th;
+    svc_dispatch(&cancel, 0x19, 0);   // CancelSynchronization outside WaitSynchronization
+    erreurs += check((uint32_t)cancel.x[0] == 0, "pending CancelSynchronization result");
+    g_restart_go.store(2);
+    erreurs += check(wait_atomic_at_least(g_restart_stage, 3), "pending cancellation is consumed");
+    erreurs += check(g_restart_results[2].load() == kr::Cancelled, "pending cancellation result");
+    erreurs += check(g_restart_indices[2].load() == 0xffffffffull, "pending cancellation index");
+
+    // Le même thread peut attendre de nouveau : cancel_pending ne l'empoisonne pas et le
+    // booléen woken laissé par l'annulation active est réinitialisé avant ce nouvel arrêt.
+    erreurs += check(wait_for_dump_state("[WaitSynchronization]"),
+                     "restart waiter blocks again after consumed cancellation");
+    CPUState signal{};
+    signal.x[0] = wr;
+    svc_dispatch(&signal, 0x11, 0);   // SignalEvent
+    erreurs += check((uint32_t)signal.x[0] == 0, "final SignalEvent result");
+    erreurs += check(wait_threads_empty(2000), "restartable waiting thread exits");
+    erreurs += check(g_restart_stage.load() == 4, "final wait completed");
+    erreurs += check(g_restart_results[3].load() == 0, "final WaitSynchronization result");
+    erreurs += check(g_restart_indices[3].load() == 0, "final WaitSynchronization index");
+    return erreurs ? 1 : 0;
+}
 
 static int wait_for_address() {
     int erreurs = 0;
@@ -206,14 +388,47 @@ static int wait_for_address() {
     return erreurs ? 1 : 0;
 }
 
+static int wait_address_wake() {
+    int erreurs = 0;
+    mem_init();
+    kernel_init();
+    const uint64_t a = HEAP_BASE + 0x40000;
+    erreurs += check(mem_commit(a, 0x1000), "commit blocking address arbitration word");
+    __atomic_store_n(guest_ptr<uint32_t>(a), 7, __ATOMIC_SEQ_CST);
+    g_addr = a;
+    g_addr_done = 0;
+    g_addr_result = 1;
+    erreurs += check(start_probe_thread(wait_address_entry) != 0, "start WaitForAddress thread");
+    erreurs += check(wait_for_dump_state("[WaitForAddress]"),
+                     "thread blocks in WaitForAddress before signal");
+    __atomic_store_n(guest_ptr<uint32_t>(a), 8, __ATOMIC_SEQ_CST);
+    CPUState s{};
+    s.x[0] = a;
+    s.x[1] = 0;   // SignalWithoutModification
+    s.x[2] = 0;
+    s.x[3] = 1;   // un seul attendant
+    svc_dispatch(&s, 0x35, 0);   // SignalToAddress
+    erreurs += check((uint32_t)s.x[0] == 0, "SignalToAddress result");
+    erreurs += check(wait_threads_empty(2000), "WaitForAddress thread exits");
+    erreurs += check(g_addr_done.load() == 1, "WaitForAddress thread recorded a result");
+    erreurs += check(g_addr_result.load() == 0, "WaitForAddress wake result");
+    erreurs += check(__atomic_load_n(guest_ptr<uint32_t>(a), __ATOMIC_SEQ_CST) == 8,
+                     "SignalWithoutModification leaves updated guest value intact");
+    return erreurs ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 64;
+    setenv("RECOMP_SPIN_US", "0", 1);   // force la voie condition_variable Darwin, sans attente active
     const std::string mode = argv[1];
     if (mode == "create-thread") return create_thread();
     if (mode == "map-memory") return map_memory();
     if (mode == "wait-event-signaled") return wait_event_signaled();
     if (mode == "wait-event-timeout") return wait_event_timeout();
+    if (mode == "wait-cancel") return wait_cancel();
+    if (mode == "wait-restart") return wait_restart();
     if (mode == "wait-for-address") return wait_for_address();
+    if (mode == "wait-address-wake") return wait_address_wake();
     return 64;
 }
 '''
@@ -290,6 +505,15 @@ class DarwinKernelTest(unittest.TestCase):
 
     def test_wait_for_address_uses_translated_guest_atomics(self):
         self.run_probe("wait-for-address")
+
+    def test_wait_synchronization_cancel_wakes_blocked_thread(self):
+        self.run_probe("wait-cancel")
+
+    def test_wait_synchronization_restart_consumes_pending_cancel_once(self):
+        self.run_probe("wait-restart")
+
+    def test_wait_for_address_signal_to_address_wakes_blocked_thread(self):
+        self.run_probe("wait-address-wake")
 
 
 if __name__ == "__main__":

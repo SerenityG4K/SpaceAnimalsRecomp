@@ -343,7 +343,7 @@ std::shared_ptr<Service> make_romfs_storage() {
         case 0: {   // Read(offset, size) → B
             uint64_t off = r.arg<uint64_t>(0), size = r.arg<uint64_t>(8);
             auto b = r.out_buf();
-            romfs().read(off, (uint8_t*)b.addr, std::min(size, b.size));
+            romfs().read(off, guest_ptr<uint8_t>(b.addr), std::min(size, b.size));
             return true;
         }
         case 4: r.push<uint64_t>(romfs().total); return true;   // GetSize
@@ -448,8 +448,8 @@ const fs::path& save_root() {
 
 std::string guest_path(const Request& r) {
     char buf[0x302] = {};
-    if (!r.x.empty() && r.x[0].addr) memcpy(buf, (void*)r.x[0].addr, std::min<uint64_t>(r.x[0].size, 0x301));
-    else if (!r.a.empty() && r.a[0].addr) memcpy(buf, (void*)r.a[0].addr, std::min<uint64_t>(r.a[0].size, 0x301));
+    if (!r.x.empty() && r.x[0].addr) memcpy(buf, guest_ptr<const void>(r.x[0].addr), std::min<uint64_t>(r.x[0].size, 0x301));
+    else if (!r.a.empty() && r.a[0].addr) memcpy(buf, guest_ptr<const void>(r.a[0].addr), std::min<uint64_t>(r.a[0].size, 0x301));
     return buf;
 }
 
@@ -473,7 +473,7 @@ std::shared_ptr<Service> make_file(fs::path p, uint32_t mode) {
             auto b = r.out_buf();
             f->clear();
             f->seekg((std::streamoff)off);
-            f->read((char*)b.addr, (std::streamsize)std::min(size, b.size));
+            f->read(guest_ptr<char>(b.addr), (std::streamsize)std::min(size, b.size));
             r.push<uint64_t>((uint64_t)f->gcount());
             return true;
         }
@@ -482,7 +482,7 @@ std::shared_ptr<Service> make_file(fs::path p, uint32_t mode) {
             auto b = r.in_buf();
             f->clear();
             f->seekp((std::streamoff)off);
-            f->write((const char*)b.addr, (std::streamsize)std::min(size, b.size));
+            f->write(guest_ptr<const char>(b.addr), (std::streamsize)std::min(size, b.size));
             return true;
         }
         case 2: f->flush(); return true;
@@ -531,7 +531,7 @@ std::shared_ptr<Service> make_dir(fs::path p, uint32_t filter) {
         if (r.cmd == 0) {   // Read → nombre + B
             auto b = r.out_buf();
             size_t n = std::min<size_t>(entries->size() - *pos, b.size / sizeof(DirEntry));
-            memcpy((void*)b.addr, entries->data() + *pos, n * sizeof(DirEntry));
+            memcpy(guest_ptr<void>(b.addr), entries->data() + *pos, n * sizeof(DirEntry));
             *pos += n;
             r.push<int64_t>((int64_t)n);
             return true;

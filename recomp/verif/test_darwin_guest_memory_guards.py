@@ -11,9 +11,10 @@ scan production source, not prose, so reintroducing the old direct casts fails
 before the runtime crashes in a much harder-to-diagnose boot path.
 """
 
+import re
 import sys
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Tuple
 
@@ -113,14 +114,16 @@ class BoundaryRule:
     marker: Optional[str]
     positive: Tuple[str, ...]
     forbidden: Tuple[str, ...]
+    forbidden_regex: Tuple[str, ...] = field(default_factory=tuple)
 
-
-def rule(label, relpath, marker, positive, forbidden=()):
+def rule(label, relpath, marker, positive, forbidden=(), forbidden_regex=()):
     if isinstance(positive, str):
         positive = (positive,)
     if isinstance(forbidden, str):
         forbidden = (forbidden,)
-    return BoundaryRule(label, relpath, marker, tuple(positive), tuple(forbidden))
+    if isinstance(forbidden_regex, str):
+        forbidden_regex = (forbidden_regex,)
+    return BoundaryRule(label, relpath, marker, tuple(positive), tuple(forbidden), tuple(forbidden_regex))
 
 
 LOADER = "os/loader.cpp"
@@ -128,7 +131,43 @@ KERNEL = "os/kernel.cpp"
 IPC = "os/ipc.cpp"
 HLE_OS = "os/hle_os.cpp"
 HOST_MAIN = "os/host_main.cpp"
+SVC_BSD = "os/svc_bsd.cpp"
+SVC_FS = "os/svc_fs.cpp"
+SVC_AM = "os/svc_am.cpp"
+SVC_ACCOUNT = "os/svc_account.cpp"
+SVC_MISC = "os/svc_misc.cpp"
+SVC_TIME = "os/svc_time.cpp"
+SVC_HID = "os/svc_hid.cpp"
 
+# C cast of an IPC buffer `.addr` straight into a host pointer type, e.g. `(void*)b.addr` or
+# `(const uint8_t*)b.addr` — the raw canonical dereference that boot-crashes on Darwin. The class
+# scan is deliberately scoped to expressions that name IPC descriptors in service code: the
+# conventional Buf locals `b`, `in` and `out`, plus indexed Request descriptor vectors such as
+# `r.c[0].addr` (or `q.x[0].addr` in nested handlers). Host-side socket storage such as
+# `it->second.addr` and `f.addr` is not guest memory and must not trip the class rule. Integral
+# conversion casts and unary spelling tricks between the pointer cast and descriptor are part of
+# the evasion class. Legitimate uses never match: truthiness and size checks carry no cast, and
+# `guest_ptr<T>(x.addr)` has no `*)` ahead of the member.
+IPC_ADDR_EXPR_RE = (
+    r"(?:\b(?:b|in|out)\.addr\b"
+    r"|\b[rq]\.[xabwc]\s*\[[^\]]+\]\s*\.addr\b)"
+)
+INTEGRAL_CAST_OR_UNARY_RE = (
+    r"(?:\s*(?:"
+    r"\(\s*(?:const\s+)?(?:u?int(?:8|16|32|64)_t|uintptr_t|size_t)\s*\)"
+    r"|\(|\+|-|~"
+    r")\s*)*"
+)
+RAW_ADDR_CAST_RE = (
+    r"\(\s*(?:const\s+)?[A-Za-z_][\w:\s<>]*?\s*\*\s*\)"
+    + INTEGRAL_CAST_OR_UNARY_RE
+    + IPC_ADDR_EXPR_RE
+)
+CXX_ADDR_CAST_RE = (
+    r"(?:reinterpret|static|const)_cast\s*<[^;]*?\*>\s*\("
+    + INTEGRAL_CAST_OR_UNARY_RE
+    + IPC_ADDR_EXPR_RE
+)
 RULES = [
     # Loader: module bytes, MOD0/bss, relocations, and symbol strings all live in guest memory.
     rule(
@@ -426,6 +465,237 @@ RULES = [
         "memcpy(guest_ptr<void>(p), &slot, 8);",
         "memcpy((void*)p, &slot, 8);",
     ),
+
+    # Services: ipc.cpp keeps every Buf.addr canonical, so each dereference inside a service
+    # handler must pass through guest_ptr. The class rules (forbidden_regex) reject C and C++
+    # pointer casts of recognized IPC descriptor expressions, including integral-cast and unary
+    # evasions; the pinned rules keep each individual copy site honest.
+    rule(
+        "bsd Poll copies the pollfd array through translated memory",
+        SVC_BSD,
+        "void handle(Request& r) {",
+        (
+            "memcpy(p.data(), guest_ptr<const void>(in.addr), std::min<uint64_t>(in.size, p.size() * 8))",
+            "memcpy(guest_ptr<void>(out.addr), p.data(), std::min<uint64_t>(out.size, p.size() * 8))",
+        ),
+        (
+            "memcpy(p.data(), (void*)in.addr, std::min<uint64_t>(in.size, p.size() * 8))",
+            "memcpy((void*)out.addr, p.data(), std::min<uint64_t>(out.size, p.size() * 8))",
+        ),
+    ),
+    rule(
+        "bsd eventfd read and write copy through translated memory",
+        SVC_BSD,
+        "void handle(Request& r) {",
+        (
+            "memcpy(guest_ptr<void>(b.addr), &v, 8)",
+            "memcpy(&v, guest_ptr<const void>(b.addr), 8)",
+        ),
+        (
+            "memcpy((void*)b.addr, &v, 8)",
+            "memcpy(&v, (void*)b.addr, 8)",
+        ),
+    ),
+    rule(
+        "bsd socket recv and send paths use translated memory",
+        SVC_BSD,
+        "void handle(Request& r) {",
+        (
+            "guest_ptr<uint8_t>(b.addr)[i] = f.rx[i]",
+            "const uint8_t* d = guest_ptr<const uint8_t>(b.addr);",
+        ),
+        (
+            "((uint8_t*)b.addr)[i] = f.rx[i]",
+            "const uint8_t* d = (const uint8_t*)b.addr;",
+        ),
+    ),
+    rule(
+        "bsd accept, bind and connect sockaddr copies use translated memory",
+        SVC_BSD,
+        "void handle(Request& r) {",
+        (
+            "memcpy(guest_ptr<void>(b.addr), a, 16)",
+            "memcpy(it->second.addr, guest_ptr<const void>(b.addr), std::min<uint64_t>(b.size, 16))",
+            "memcpy(a, guest_ptr<const void>(b.addr), std::min<uint64_t>(b.size, 16))",
+        ),
+        (
+            "memcpy((void*)b.addr, a, 16)",
+            "memcpy(it->second.addr, (void*)b.addr, std::min<uint64_t>(b.size, 16))",
+            "memcpy(a, (void*)b.addr, std::min<uint64_t>(b.size, 16))",
+        ),
+    ),
+    rule(
+        "bsd sockname and sockopt writes use translated memory",
+        SVC_BSD,
+        "void handle(Request& r) {",
+        (
+            "memset(guest_ptr<void>(b.addr), 0, b.size)",
+            "memcpy(guest_ptr<void>(b.addr), it->second.addr, 16)",
+            "memcpy(guest_ptr<void>(b.addr), &e, 4)",
+        ),
+        (
+            "memset((void*)b.addr, 0, b.size)",
+            "memcpy((void*)b.addr, it->second.addr, 16)",
+            "memcpy((void*)b.addr, &e, 4)",
+        ),
+    ),
+    rule(
+        "bsd never casts an IPC buffer address raw",
+        SVC_BSD,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
+    rule(
+        "fs romfs storage reads into translated memory",
+        SVC_FS,
+        "std::shared_ptr<Service> make_romfs_storage() {",
+        "romfs().read(off, guest_ptr<uint8_t>(b.addr), std::min(size, b.size))",
+        "romfs().read(off, (uint8_t*)b.addr, std::min(size, b.size))",
+    ),
+    rule(
+        "fs guest path strings are read through translated memory",
+        SVC_FS,
+        "std::string guest_path(const Request& r) {",
+        (
+            "memcpy(buf, guest_ptr<const void>(r.x[0].addr), std::min<uint64_t>(r.x[0].size, 0x301))",
+            "memcpy(buf, guest_ptr<const void>(r.a[0].addr), std::min<uint64_t>(r.a[0].size, 0x301))",
+        ),
+        (
+            "memcpy(buf, (void*)r.x[0].addr, std::min<uint64_t>(r.x[0].size, 0x301))",
+            "memcpy(buf, (void*)r.a[0].addr, std::min<uint64_t>(r.a[0].size, 0x301))",
+        ),
+    ),
+    rule(
+        "fs file reads and writes use translated memory",
+        SVC_FS,
+        "std::shared_ptr<Service> make_file(fs::path p, uint32_t mode) {",
+        (
+            "f->read(guest_ptr<char>(b.addr), (std::streamsize)std::min(size, b.size))",
+            "f->write(guest_ptr<const char>(b.addr), (std::streamsize)std::min(size, b.size))",
+        ),
+        (
+            "f->read((char*)b.addr, (std::streamsize)std::min(size, b.size))",
+            "f->write((const char*)b.addr, (std::streamsize)std::min(size, b.size))",
+        ),
+    ),
+    rule(
+        "fs directory reads copy through translated memory",
+        SVC_FS,
+        "std::shared_ptr<Service> make_dir(fs::path p, uint32_t filter) {",
+        "memcpy(guest_ptr<void>(b.addr), entries->data() + *pos, n * sizeof(DirEntry))",
+        "memcpy((void*)b.addr, entries->data() + *pos, n * sizeof(DirEntry))",
+    ),
+    rule(
+        "fs never casts an IPC buffer address raw",
+        SVC_FS,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
+    rule(
+        "am storage accessor copies use translated memory",
+        SVC_AM,
+        "struct Storage : Service {",
+        (
+            "memcpy(d->data() + off, guest_ptr<const void>(b.addr), b.size)",
+            "memcpy(guest_ptr<void>(b.addr), d->data() + off,",
+        ),
+        (
+            "memcpy(d->data() + off, (void*)b.addr, b.size)",
+            "memcpy((void*)b.addr, d->data() + off,",
+        ),
+    ),
+    rule(
+        "am lm logger reads the log packet through translated memory",
+        SVC_AM,
+        "std::shared_ptr<Service> make_lm() {",
+        "lm_log(guest_ptr<const uint8_t>(b.addr), (size_t)b.size)",
+        "lm_log((const uint8_t*)b.addr, (size_t)b.size)",
+    ),
+    rule(
+        "am never casts an IPC buffer address raw",
+        SVC_AM,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
+    rule(
+        "account profile user-data buffer is cleared through translated memory",
+        SVC_ACCOUNT,
+        "std::shared_ptr<Service> make_profile() {",
+        "memset(guest_ptr<void>(b.addr), 0, b.size)",
+        "memset((void*)b.addr, 0, b.size)",
+    ),
+    rule(
+        "account user-id list writes use translated memory",
+        SVC_ACCOUNT,
+        "std::shared_ptr<Service> make_acc(const char* n) {",
+        (
+            "memset(guest_ptr<void>(b.addr), 0, b.size)",
+            "memcpy(guest_ptr<void>(b.addr), k_user_uid, 16)",
+        ),
+        (
+            "memset((void*)b.addr, 0, b.size)",
+            "memcpy((void*)b.addr, k_user_uid, 16)",
+        ),
+    ),
+    rule(
+        "account never casts an IPC buffer address raw",
+        SVC_ACCOUNT,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
+    rule(
+        "misc nfp indexed device-handle output uses translated memory",
+        SVC_MISC,
+        "std::shared_ptr<Service> make_nfp_user() {",
+        "memcpy(guest_ptr<void>(r.c[0].addr), &joueur1, 8)",
+        "memcpy((void*)r.c[0].addr, &joueur1, 8)",
+    ),
+    rule(
+        "misc csrng random bytes use translated memory",
+        SVC_MISC,
+        "struct Registrar {",
+        "guest_ptr<uint8_t>(b.addr)[i] = (uint8_t)rng()",
+        "((uint8_t*)b.addr)[i] = (uint8_t)rng()",
+    ),
+    rule(
+        "misc never casts an IPC buffer address raw",
+        SVC_MISC,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
+    rule(
+        "time ToPosixTime output uses translated memory",
+        SVC_TIME,
+        "std::shared_ptr<Service> make_timezone() {",
+        "memcpy(guest_ptr<void>(b.addr), &t, 8)",
+        "memcpy((void*)b.addr, &t, 8)",
+    ),
+    rule(
+        "time never casts an IPC buffer address raw",
+        SVC_TIME,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
+    rule(
+        "hid never casts an IPC buffer address raw",
+        SVC_HID,
+        None,
+        (),
+        (),
+        (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
+    ),
 ]
 
 
@@ -449,6 +719,38 @@ class DarwinGuestMemoryGuardTest(unittest.TestCase):
         self.assertNotIn(compact("const char* name = (const char*)(B + d.strtab + s.name);"), stripped)
         self.assertNotIn(compact("memcpy((void*)buf, w.data(), w.size() * 4)"), stripped)
 
+    def test_ipc_addr_cast_class_regexes_cover_evasions_without_host_false_positives(self):
+        raw_evasions = (
+            "(void*)b.addr",
+            "(const uint8_t*)in.addr",
+            "(unsigned char*)out.addr",
+            "(void*)(uintptr_t)b.addr",
+            "(void*)+b.addr",
+            "memcpy((void*)r.c[0].addr, &v, 8)",
+            "memcpy((void*)r.x[0].addr, &v, 8)",
+        )
+        cxx_evasions = (
+            "static_cast<void*>(b.addr)",
+            "reinterpret_cast<uint8_t*>(r.c[0].addr)",
+        )
+        for sample in raw_evasions:
+            self.assertIsNotNone(re.search(RAW_ADDR_CAST_RE, sample), sample)
+        for sample in cxx_evasions:
+            self.assertIsNotNone(re.search(CXX_ADDR_CAST_RE, sample), sample)
+
+        legitimate = (
+            "if (b.addr && b.size >= 8)",
+            "if (!r.c.empty() && r.c[0].addr && r.c[0].size >= 8)",
+            "memset(guest_ptr<void>(b.addr), 0, b.size)",
+            "guest_ptr<uint8_t>(b.addr)[i] = v",
+            "(void*)it->second.addr",
+            "(void*)f.addr",
+            "memcpy(it->second.addr, guest_ptr<const void>(b.addr), 16)",
+        )
+        for sample in legitimate:
+            self.assertIsNone(re.search(RAW_ADDR_CAST_RE, sample), sample)
+            self.assertIsNone(re.search(CXX_ADDR_CAST_RE, sample), sample)
+
     def test_native_runtime_guest_memory_boundaries_use_guest_ptr(self):
         failures = []
         for item in RULES:
@@ -465,6 +767,13 @@ class DarwinGuestMemoryGuardTest(unittest.TestCase):
                 if compact(bad) in got:
                     failures.append(
                         f"{item.label}: forbidden raw canonical dereference `{bad}` returned in "
+                        f"recomp/runtime/{item.relpath}. {WHY}"
+                    )
+            for pattern in item.forbidden_regex:
+                hit = re.search(pattern, scope)
+                if hit:
+                    failures.append(
+                        f"{item.label}: raw canonical IPC buffer dereference `{hit.group(0)}` in "
                         f"recomp/runtime/{item.relpath}. {WHY}"
                     )
         if failures:

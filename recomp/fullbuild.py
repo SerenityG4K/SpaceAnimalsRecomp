@@ -203,7 +203,7 @@ def _discover(task):
 
 def _gen(task):
     """Génère un lot (≈ 0,3 s) et dit s'il faut le compiler : l'objet est gardé si son empreinte n'a pas changé."""
-    idx, chunk, additions, name, flags, keep = task
+    idx, chunk, additions, name, cxx, flags, keep = task
     _apply(additions)
     t0 = time.time()
     srcdir = os.path.join(SRC, name)
@@ -215,8 +215,11 @@ def _gen(task):
     _rc.cache.clear()
     src = files[0]
     obj = os.path.join(objdir, f"{name}_{idx:05d}.o")
-    data = open(src, "rb").read()
-    cles = build.cles_objet(flags, data)   # sans le chemin d'installation ; l'ancienne forme reste acceptée
+    data = build.lire_octets(src)
+    # sans le chemin d'installation ; l'ancienne forme reste acceptée. L'environnement du compilateur (identité,
+    # version, SDK, cible : build.environnement_compilation) invalide l'objet comme dans compile_one — le compilateur
+    # est exactement celui choisi par build_module, passé dans la tâche, pas un autre recalculé ici.
+    cles = build.cles_objet(flags, data, build.environnement_compilation(cxx, flags))
     key = cles[0]
     a_faire = not build.objet_a_jour(obj, cles)
     if not a_faire and not keep:
@@ -372,7 +375,7 @@ def build_module(name, jobs, opt, keep, insns_per_file, log=print, figer=False):
         log(f"{name}: {len(chunks)} batch starts written to {LOTS} [{time.time() - t0:.0f} s]")
         return m
     add_list = sorted(additions.values())
-    tasks = [(i, c, add_list, name, flags, keep) for i, c in enumerate(chunks)]
+    tasks = [(i, c, add_list, name, cxx, flags, keep) for i, c in enumerate(chunks)]   # cxx exact de drapeaux_genere
     objs, errors = [None] * len(chunks), []
     vides = {i for i, c in enumerate(chunks) if not c}   # lot figé dont toutes les fonctions ont disparu : rien à compiler
     done = len(vides)

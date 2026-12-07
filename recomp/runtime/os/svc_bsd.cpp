@@ -99,7 +99,7 @@ void handle(Request& r) {
         auto in = r.in_buf();
         auto out = r.out_buf();
         std::vector<PollFd> p(nfds > 0 ? nfds : 0);
-        if (nfds > 0 && in.addr) memcpy(p.data(), (void*)in.addr, std::min<uint64_t>(in.size, p.size() * 8));
+        if (nfds > 0 && in.addr) memcpy(p.data(), guest_ptr<const void>(in.addr), std::min<uint64_t>(in.size, p.size() * 8));
         std::unique_lock<std::mutex> lk(g_lk);
         auto count = [&] {
             int n = 0;
@@ -116,7 +116,7 @@ void handle(Request& r) {
                       std::chrono::milliseconds(timeout < 0 ? 1000 : std::min(timeout, 1000));
             while (!(n = count()) && g_cv.wait_until(lk, dl) != std::cv_status::timeout) {}
         }
-        if (out.addr) memcpy((void*)out.addr, p.data(), std::min<uint64_t>(out.size, p.size() * 8));
+        if (out.addr) memcpy(guest_ptr<void>(out.addr), p.data(), std::min<uint64_t>(out.size, p.size() * 8));
         ret(r, n, 0);
         return;
     }
@@ -134,7 +134,7 @@ void handle(Request& r) {
             uint64_t v = f.semaphore ? 1 : f.counter;
             f.counter -= v;
             auto b = r.out_buf();
-            if (b.addr && b.size >= 8) memcpy((void*)b.addr, &v, 8);
+            if (b.addr && b.size >= 8) memcpy(guest_ptr<void>(b.addr), &v, 8);
             ret(r, 8, 0);
             return;
         }
@@ -142,7 +142,7 @@ void handle(Request& r) {
             if (f.rx.empty()) { ret(r, f.peer_closed ? 0 : -1, f.peer_closed ? 0 : E_AGAIN); return; }
             auto b = r.out_buf();
             size_t n = std::min<size_t>(f.rx.size(), (size_t)b.size);
-            for (size_t i = 0; i < n; i++) ((uint8_t*)b.addr)[i] = f.rx[i];
+            for (size_t i = 0; i < n; i++) guest_ptr<uint8_t>(b.addr)[i] = f.rx[i];
             f.rx.erase(f.rx.begin(), f.rx.begin() + n);
             ret(r, (int32_t)n, 0);
             return;
@@ -158,7 +158,7 @@ void handle(Request& r) {
         if (f.eventfd) {
             auto b = r.in_buf();
             uint64_t v = 0;
-            if (b.addr && b.size >= 8) memcpy(&v, (void*)b.addr, 8);
+            if (b.addr && b.size >= 8) memcpy(&v, guest_ptr<const void>(b.addr), 8);
             f.counter += v;
             g_cv.notify_all();
             ret(r, 8, 0);
@@ -168,7 +168,7 @@ void handle(Request& r) {
             auto pit = g_fds.find(f.peer);
             if (pit == g_fds.end()) { ret(r, -1, 32 /*EPIPE*/); return; }
             auto b = r.in_buf();
-            const uint8_t* d = (const uint8_t*)b.addr;
+            const uint8_t* d = guest_ptr<const uint8_t>(b.addr);
             pit->second.rx.insert(pit->second.rx.end(), d, d + b.size);
             g_cv.notify_all();
             ret(r, (int32_t)b.size, 0);
@@ -187,7 +187,7 @@ void handle(Request& r) {
         auto b = r.out_buf();
         if (b.addr && b.size >= 16) {
             uint8_t a[16] = {16, 2, 0, 0, 127, 0, 0, 1};
-            memcpy((void*)b.addr, a, 16);
+            memcpy(guest_ptr<void>(b.addr), a, 16);
         }
         ret(r, fd, 0);
         r.push<uint32_t>(16);
@@ -199,7 +199,7 @@ void handle(Request& r) {
         if (it == g_fds.end()) { ret(r, -1, E_BADF); return; }
         auto b = r.in_buf();
         memset(it->second.addr, 0, 16);
-        if (b.addr) memcpy(it->second.addr, (void*)b.addr, std::min<uint64_t>(b.size, 16));
+        if (b.addr) memcpy(it->second.addr, guest_ptr<const void>(b.addr), std::min<uint64_t>(b.size, 16));
         it->second.addr[0] = 16;
         it->second.addr[1] = 2;
         if (!port_of(it->second.addr)) {        // port éphémère
@@ -226,7 +226,7 @@ void handle(Request& r) {
         if (it == g_fds.end()) { ret(r, -1, E_BADF); return; }
         uint8_t a[16] = {};
         auto b = r.in_buf();
-        if (b.addr) memcpy(a, (void*)b.addr, std::min<uint64_t>(b.size, 16));
+        if (b.addr) memcpy(a, guest_ptr<const void>(b.addr), std::min<uint64_t>(b.size, 16));
         bool local = (a[4] == 127) || (!a[4] && !a[5] && !a[6] && !a[7]);
         int32_t lst = -1;
         if (local)
@@ -262,17 +262,17 @@ void handle(Request& r) {
     case 15: ret(r, -1, E_NOTCONN); return;      // GetPeerName
     case 16: case 17: {                          // GetSockName / GetSockOpt → B (zéros ; SO_ERROR = 0)
         auto b = r.out_buf();
-        if (b.addr) memset((void*)b.addr, 0, b.size);
+        if (b.addr) memset(guest_ptr<void>(b.addr), 0, b.size);
         if (r.cmd == 16) {                       // GetSockName : adresse liée
             std::lock_guard<std::mutex> lk(g_lk);
             auto it = g_fds.find(a0);
-            if (it != g_fds.end() && b.addr && b.size >= 16) memcpy((void*)b.addr, it->second.addr, 16);
+            if (it != g_fds.end() && b.addr && b.size >= 16) memcpy(guest_ptr<void>(b.addr), it->second.addr, 16);
         }
         if (r.cmd == 17 && a2 == 0x1007) {       // SO_ERROR : erreur de connexion différée
             std::lock_guard<std::mutex> lk(g_lk);
             auto it = g_fds.find(a0);
             int32_t e = it != g_fds.end() && it->second.failed_connect ? E_NETUNREACH : 0;
-            if (b.addr && b.size >= 4) memcpy((void*)b.addr, &e, 4);
+            if (b.addr && b.size >= 4) memcpy(guest_ptr<void>(b.addr), &e, 4);
         }
         ret(r, 0, 0);
         r.push<uint32_t>((uint32_t)b.size);

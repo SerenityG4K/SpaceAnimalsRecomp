@@ -21,6 +21,10 @@ PROBE = r'''
 #include "cpu.h"
 #include <cstdio>
 #include <cstdint>
+#include <cstring>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <xmmintrin.h>
+#endif
 
 static uint32_t crc_ref(uint32_t crc, uint64_t data, int bytes, uint32_t poly) {
     for (int i = 0; i < bytes; i++) {
@@ -35,9 +39,38 @@ static int check(bool ok, const char* nom) {
     return ok ? 0 : 1;
 }
 
+static float f32_bits(uint32_t u) { float f; std::memcpy(&f, &u, sizeof f); return f; }
+static double f64_bits(uint64_t u) { double d; std::memcpy(&d, &u, sizeof d); return d; }
+static uint32_t bits_f32(float f) { uint32_t u; std::memcpy(&u, &f, sizeof u); return u; }
+static uint64_t bits_f64(double d) { uint64_t u; std::memcpy(&u, &d, sizeof u); return u; }
+
+static int check32(uint32_t want, uint32_t got, const char* nom) {
+    if (want != got) std::fprintf(stderr, "FAIL %s: want 0x%08x got 0x%08x\n", nom, want, got);
+    return want == got ? 0 : 1;
+}
+static int check64(uint64_t want, uint64_t got, const char* nom) {
+    if (want != got) std::fprintf(stderr, "FAIL %s: want 0x%llx got 0x%llx\n", nom,
+                                  (unsigned long long)want, (unsigned long long)got);
+    return want == got ? 0 : 1;
+}
+
+// Instantané du registre de contrôle FP hôte (FPCR sur AArch64, MXCSR sur x86) pour
+// restauration bit-exacte en fin de sonde.
+#if defined(__aarch64__)
+static uint64_t ctl_lire() { uint64_t m; __asm__ volatile("mrs %0, fpcr" : "=r"(m)); return m; }
+static void ctl_ecrire(uint64_t m) { __asm__ volatile("msr fpcr, %0" :: "r"(m) : "memory"); }
+#elif defined(__x86_64__) || defined(_M_X64)
+static uint64_t ctl_lire() { return _mm_getcsr(); }
+static void ctl_ecrire(uint64_t m) { _mm_setcsr((unsigned)m); }
+#else
+static uint64_t ctl_lire() { return 0; }
+static void ctl_ecrire(uint64_t) {}
+#endif
+
 int main() {
     int erreurs = 0;
     CPUState c{};
+    const uint64_t host_ctl = ctl_lire();
 
     // FPCR.RMode: 0 nearest-even, 1 +inf, 2 -inf, 3 zero. nearbyintf observes the host control register.
     volatile float p12 = 1.2f, p18 = 1.8f, p15 = 1.5f, p25 = 2.5f, m12 = -1.2f, m18 = -1.8f;
@@ -50,6 +83,82 @@ int main() {
     rt_set_fpcr(&c, 3u << 22);
     erreurs += check(__builtin_nearbyintf(p18) == 1.0f && __builtin_nearbyintf(m18) == -1.0f, "round-zero");
     rt_set_fpcr(&c, 0u);
+
+    // ---------------------------------------------------------------------------------
+    // FZ (FPCR[24]) — flush-to-zero. Comportement architectural vérifié ici : avec FZ=1,
+    // un résultat arrondi dans l'intervalle sous-normal est remplacé par un zéro de même
+    // signe (sorties), ET les entrées sous-normales sont traitées comme zéro avant
+    // l'opération (entrées). Sur x86, rt_set_fpcr traduit FZ vers FTZ+DAZ du MXCSR, qui a
+    // exactement ce double effet observable : le test reste valide sur les deux hôtes.
+    // Opérandes volatiles : interdit le repli constant à la compilation — l'opération
+    // s'exécute dans le matériel avec le registre de contrôle réellement programmé.
+    // ---------------------------------------------------------------------------------
+    volatile float fx = 1e-20f, fy = 1e-20f, fnx = -1e-20f;   // fx*fy ≈ 1e-40 : sous-normal float
+    volatile double dx = 1e-155, dy = 1e-160;                  // dx*dy ≈ 1e-315 : sous-normal double
+    volatile float un_f = 1.0f;
+    volatile double un_d = 1.0;
+    rt_set_fpcr(&c, 0u);
+    uint32_t nf32 = bits_f32(fx * fy);
+    uint64_t nf64 = bits_f64(dx * dy);
+    // Sans FZ : sous-normal non nul (champ d'exposant nul, mantisse non nulle). L'arrondi
+    // IEEE est déterministe : sur Apple Silicon, float 0x000116c2, double 0x000000000c1069cd.
+    erreurs += check((nf32 & 0x7f800000u) == 0 && (nf32 & 0x007fffffu) != 0, "fz-off-float-subnormal-kept");
+    erreurs += check((nf64 & 0x7ff0000000000000ull) == 0 && (nf64 & 0x000fffffffffffffull) != 0,
+                     "fz-off-double-subnormal-kept");
+    rt_set_fpcr(&c, 1u << 24);
+    erreurs += check32(0x00000000u, bits_f32(fx * fy), "fz-on-float-flushes-plus-zero");
+    erreurs += check32(0x80000000u, bits_f32(fnx * fy), "fz-on-float-flushes-minus-zero");
+    erreurs += check64(0x0000000000000000ull, bits_f64(dx * dy), "fz-on-double-flushes-zero");
+
+    // Entrées sous-normales : multiplication par exactement 1.0 — exacte en IEEE — donc
+    // toute perte ne peut venir que du flush matériel de l'entrée avant l'opération.
+    volatile uint32_t sub32 = 0x00400000u;               // 2^-127, sous-normal float
+    volatile uint64_t sub64 = 0x0008000000000000ull;     // sous-normal double
+    rt_set_fpcr(&c, 0u);
+    erreurs += check32(0x00400000u, bits_f32(f32_bits(sub32) * un_f), "fz-off-input-subnormal-exact");
+    erreurs += check64(0x0008000000000000ull, bits_f64(f64_bits(sub64) * un_d),
+                       "fz-off-input-subnormal-exact-double");
+    rt_set_fpcr(&c, 1u << 24);
+    erreurs += check32(0x00000000u, bits_f32(f32_bits(sub32) * un_f), "fz-on-input-flushes-to-zero");
+    erreurs += check64(0x0000000000000000ull, bits_f64(f64_bits(sub64) * un_d),
+                       "fz-on-input-flushes-to-zero-double");
+
+#if defined(__aarch64__)
+    // ---------------------------------------------------------------------------------
+    // DN (FPCR[25]) — NaN par défaut. x86 n'a aucun équivalent : ce pan est propre à
+    // l'hôte AArch64. Comportement architectural ARM (FPProcessNaNs) vérifié ici :
+    //   DN=0 — la charge utile de l'unique opérande NaN se propage inchangée dans le
+    //          résultat ; un sNaN est de plus rendu silencieux (bit de quiet posé), sa
+    //          charge étant conservée ;
+    //   DN=1 — tout résultat NaN est remplacé par le NaN par défaut positif
+    //          (0x7fc00000 en float, 0x7ff8000000000000 en double), charge perdue.
+    // L'opération choisie (addition avec un non-NaN volatile) n'a qu'un seul opérande
+    // NaN : la sélection de la charge ne dépend donc pas de l'ordre des opérandes.
+    // ---------------------------------------------------------------------------------
+    volatile uint32_t qnan32 = 0x7fc00001u;              // qNaN float, charge 1
+    volatile uint32_t snan32 = 0x7f800001u;              // sNaN float, charge 1
+    volatile uint64_t qnan64 = 0x7ff8000000000001ull;    // qNaN double, charge 1
+    rt_set_fpcr(&c, 0u);
+    erreurs += check32(0x7fc00001u, bits_f32(f32_bits(qnan32) + un_f), "dn-off-qnan-payload-propagates");
+    erreurs += check32(0x7fc00001u, bits_f32(f32_bits(snan32) + un_f), "dn-off-snan-quieted-payload-kept");
+    erreurs += check64(0x7ff8000000000001ull, bits_f64(f64_bits(qnan64) + un_d),
+                       "dn-off-qnan-payload-propagates-double");
+    rt_set_fpcr(&c, 1u << 25);
+    erreurs += check32(0x7fc00000u, bits_f32(f32_bits(qnan32) + un_f), "dn-on-default-nan-float");
+    erreurs += check32(0x7fc00000u, bits_f32(f32_bits(snan32) + un_f), "dn-on-snan-becomes-default-nan");
+    erreurs += check64(0x7ff8000000000000ull, bits_f64(f64_bits(qnan64) + un_d), "dn-on-default-nan-double");
+#endif
+
+    // Restauration : rt_set_fpcr remet les champs de contrôle (RMode/FZ/DN) à zéro, puis
+    // le registre hôte est restauré à son état exact d'entrée — ni les assertions qui
+    // suivent ni le reste du processus ne doivent hériter des modes programmés ici.
+    rt_set_fpcr(&c, 0u);
+    ctl_ecrire(host_ctl);
+    erreurs += check(ctl_lire() == host_ctl, "host-control-restored");
+    erreurs += check(__builtin_nearbyintf(p15) == 2.0f && __builtin_nearbyintf(p25) == 2.0f,
+                     "post-restore-round-nearest-even");
+    uint32_t apres = bits_f32(fx * fy);
+    erreurs += check((apres & 0x7f800000u) == 0 && (apres & 0x007fffffu) != 0, "post-restore-subnormal-alive");
     return erreurs ? 1 : 0;
 }
 '''

@@ -241,7 +241,12 @@ std::atomic<int> g_crashing{0};
 void sig_crash(int sig, siginfo_t* si, void* ucv) {
     const ucontext_t* uc = (const ucontext_t*)ucv;
     const uint64_t rip = PLAT_UC_RIP(uc);
-    const uint64_t a = (uint64_t)si->si_addr;
+    uint64_t a = (uint64_t)si->si_addr;
+    // macOS translate la mémoire invitée de RECOMP_MEM_OFFSET (GPTR, cpu.h) : une faute dans la fenêtre
+    // invitée arrive avec l'adresse hôte, alors que mem_fault, mem_query et le reste du rapport (piles,
+    // registres, dumps) raisonnent en adresses canoniques invitées ; la fenêtre réservée n'appartient
+    // qu'à l'invité, la correspondance est sans ambiguïté (identité quand RECOMP_MEM_OFFSET est nul).
+    if (a - (AS_BASE + (uint64_t)RECOMP_MEM_OFFSET) < AS_END - AS_BASE) a -= (uint64_t)RECOMP_MEM_OFFSET;
     const bool ecriture = (PLAT_UC_ERR(uc) & 2) != 0;
     if (sig == SIGSEGV && mem_fault(a, ecriture)) return;   // (rien à engager sous Linux : toujours 0)
     if (g_crashing++) {

@@ -55,6 +55,25 @@ class DarwinBenchTest(unittest.TestCase):
         self.assertTrue(harness.bench_library_path("rtld").endswith("_bench.dylib"))
         self.assertTrue(harness.fuzz_library_path("rtld").endswith("fuzz_rtld.dylib"))
 
+    def test_tiny_bench_dylib_inspects_as_arm64_macho(self):
+        with tempfile.TemporaryDirectory() as td:
+            src = os.path.join(td, "bad.cpp")
+            dll = os.path.join(td, "bad.dylib")
+            with open(src, "w", encoding="utf-8") as f:
+                f.write(BAD_FUNCTION)
+            build.build([src], dll, os.path.join(td, "obj"), opt="-O1", defs=build.BENCH_DEFS,
+                        log=lambda *_: None)
+
+            file_out = subprocess.check_output(["file", dll], text=True)
+            archs = subprocess.check_output(["xcrun", "lipo", "-archs", dll], text=True).strip()
+            otool_out = subprocess.check_output(["otool", "-hv", dll], text=True)
+
+        self.assertIn("Mach-O 64-bit", file_out)
+        self.assertIn("arm64", file_out)
+        self.assertEqual("arm64", archs)
+        self.assertIn("ARM64", otool_out)
+        self.assertIn("DYLIB", otool_out)
+
     def test_sigsegv_inside_guest_call_returns_fault_and_process_survives(self):
         with tempfile.TemporaryDirectory() as td:
             src = os.path.join(td, "bad.cpp")

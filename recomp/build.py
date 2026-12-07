@@ -91,31 +91,99 @@ def drapeaux_genere(opt=None):
 _ENV_COMPILATEUR = {}
 
 
+def _racine_installation():
+    """Racine du paquet/de dépôt qui contient recomp/ (et en général outils/)."""
+    return os.path.dirname(os.path.abspath(HERE))
+
+
+def _chemin_canonique(chemin):
+    """Chemin absolu sans lien symbolique, avec la casse canonique de la plateforme (minuscules sous Windows)."""
+    return os.path.normcase(os.path.realpath(chemin))
+
+
+def _chemin_neutre_install(chemin):
+    """chemin canonique, sauf sous la racine d'installation : « <install>/chemin/relatif ».
+
+    Un compilateur fourni dans outils/ bouge avec tout le paquet ; le préfixe absolu ne fait alors pas partie de son
+    identité. Le reste du chemin relatif reste haché : outils/gcc/bin/c++.exe et outils/autre/bin/c++.exe ne sont pas
+    le même compilateur pour le cache. Les chemins externes gardent leur identité absolue.
+    """
+    canon = _chemin_canonique(chemin)
+    racine = _chemin_canonique(_racine_installation())
+    if os.path.dirname(racine) == racine:
+        return canon   # racine de volume : rien à retrancher sans risquer de fusionner des chemins externes
+    try:
+        if os.path.commonpath((canon, racine)) != racine:
+            return canon
+    except ValueError:   # autre lecteur Windows, ou mélange impossible de chemins
+        return canon
+    rel = os.path.relpath(canon, racine)
+    return "<install>" if rel == os.curdir else os.path.join("<install>", rel)
+
+
+def _variantes_racine_installation():
+    """Spellings textuels de la racine à neutraliser dans une sortie de compilateur (lien symbolique, séparateurs)."""
+    brut = _racine_installation()
+    reel = os.path.realpath(brut)
+    if os.path.dirname(reel) == reel:
+        return []   # racine de volume : la remplacer rendrait la sortie moins précise sans utile équivalence
+    variantes = []
+    for base in (brut, reel, os.path.normcase(brut), os.path.normcase(reel)):
+        for texte in (base, base.replace(os.sep, "/") if os.sep != "/" else base):
+            if texte and texte not in variantes:
+                variantes.append(texte)
+    return sorted(variantes, key=len, reverse=True)
+
+
+def _texte_neutre_install(texte):
+    """texte dont les spellings connus de la racine d'installation sont remplacés par « <install> »."""
+    for racine in _variantes_racine_installation():
+        texte = texte.replace(racine, "<install>")
+    return texte
+
+
+def _empreinte_fichier(chemin):
+    """SHA-256 du contenu du pilote ; seules les métadonnées restent utilisées si le fichier est illisible."""
+    h = hashlib.sha256()
+    try:
+        with open(chemin, "rb") as f:
+            for bloc in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(bloc)
+        return "sha256:" + h.hexdigest()
+    except OSError as e:
+        try:
+            st = os.stat(chemin)
+            return f"illisible:{e.errno}:{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            return f"illisible:{e.errno}"
+
+
 def environnement_compilation(cxx, flags=()):
     """Empreinte de l'environnement du compilateur, en octets, pour invalider les objets du cache.
 
     Les drapeaux ne suffisent pas : deux Xcode/clang++ peuvent accepter exactement la même ligne et produire des objets
-    différents. L'identité retient le chemin résolu, la version affichée, le fichier du pilote et, sous macOS, le SDK.
+    différents. L'identité retient donc le chemin résolu (neutralisé sous l'installation), le contenu du fichier du
+    pilote, la version affichée et, sous macOS, le SDK, la cible de déploiement, l'architecture et le CPU.
+
+    `flags` est conservé dans la signature pour les appels existants mais n'entre volontairement pas dans cette
+    empreinte : cles_objet hache déjà chaque drapeau sous sa forme neutralisée, donc un -O/-D/-I modifié invalide bien
+    l'objet. Les reprendre ici sous leur forme brute ne renforçait pas cette invalidation ; cela rendait au contraire
+    l'environnement dépendant du chemin absolu d'installation porté par -I<runtime> et -include <runtime>/clang_compat.h.
     """
-    cle = (os.path.realpath(str(cxx)), tuple(flags))
+    chemin = shutil.which(str(cxx)) or str(cxx)
+    reel = os.path.realpath(chemin)
+    cle = os.path.normcase(reel)
     if cle in _ENV_COMPILATEUR:
         return _ENV_COMPILATEUR[cle]
     try:
         r = subprocess.run([str(cxx), "--version"], capture_output=True, text=True, timeout=5)
-        version = (r.stdout + r.stderr).strip()
+        version = _texte_neutre_install((r.stdout + r.stderr).strip())
     except (OSError, subprocess.SubprocessError):
         version = ""
-    chemin = shutil.which(str(cxx)) or str(cxx)
-    reel = os.path.realpath(chemin)
-    try:
-        st = os.stat(reel)
-        fichier = f"{st.st_size}:{st.st_mtime_ns}"
-    except OSError:
-        fichier = "absent"
-    champs = [reel, fichier, version, "\0".join(flags)]
+    champs = [_chemin_neutre_install(reel), _empreinte_fichier(reel), version]
     if plateforme.DARWIN:
-        champs += [plateforme.sdk_macos(), plateforme.sdk_macos_version(), plateforme.version_cible_macos(),
-                   plateforme.CIBLE_DARWIN_ARCH, plateforme.CIBLE_DARWIN_CPU]
+        champs += [_texte_neutre_install(plateforme.sdk_macos()), plateforme.sdk_macos_version(),
+                   plateforme.version_cible_macos(), plateforme.CIBLE_DARWIN_ARCH, plateforme.CIBLE_DARWIN_CPU]
     empreinte = hashlib.sha256("\0".join(champs).encode("utf-8", errors="replace")).hexdigest().encode("ascii")
     _ENV_COMPILATEUR[cle] = empreinte
     return empreinte

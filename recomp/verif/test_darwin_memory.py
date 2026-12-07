@@ -22,6 +22,7 @@ MEMORY_PROBE = r'''
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
+#include <unistd.h>
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -60,12 +61,29 @@ static int regions() {
         {EXTRA_BASE, "extra"}, {STACK_BASE, "stack"}, {KMISC_BASE, "kmisc"},
     };
     for (const Region& r : regs) {
-        erreurs += check(mem_commit(r.base, 0x1000), r.nom);
+        char nom[128];
+        auto verifie = [&](bool ok, const char* phase) {
+            std::snprintf(nom, sizeof nom, "%s %s", r.nom, phase);
+            return check(ok, nom);
+        };
+        const bool engage = mem_commit(r.base, 0x1000);
+        erreurs += verifie(engage, "initial commit");
+        if (!engage) continue;
         volatile uint64_t* p = (volatile uint64_t*)guest_ptr<uint64_t>(r.base);
         const uint64_t marker = 0x5a00000000000000ull ^ r.base;
         *p = marker;
-        erreurs += check(*p == marker, r.nom);
-        erreurs += check(mem_valid(r.base, 0x1000), r.nom);
+        erreurs += verifie(*p == marker, "write before decommit");
+        erreurs += verifie(mem_valid(r.base, 0x1000), "valid before decommit");
+        mem_decommit(r.base, 0x1000);
+        erreurs += verifie(!mem_valid(r.base, 0x1000), "invalid after decommit");
+        const bool reengage = mem_commit(r.base, 0x1000);
+        erreurs += verifie(reengage, "recommit");
+        if (!reengage) continue;
+        erreurs += verifie(mem_valid(r.base, 0x1000), "valid after recommit");
+        erreurs += verifie(*p == 0, "zero on recommit");
+        const uint64_t marker2 = marker ^ 0x00ff00ff00ff00ffull;
+        *p = marker2;
+        erreurs += verifie(*p == marker2, "write after recommit");
     }
     return erreurs ? 1 : 0;
 }
@@ -121,6 +139,65 @@ static int pinned_decommit() {
     return erreurs ? 1 : 0;
 }
 
+static int pinned_neighbor_host_page() {
+    int erreurs = 0;
+    mem_init();
+    const long page_hote = sysconf(_SC_PAGESIZE);
+    if (page_hote <= 0) {
+        std::fprintf(stderr, "SETUP host page size unavailable\n");
+        return 65;
+    }
+    const uint64_t page = (uint64_t)page_hote;
+    const uint64_t victim = HEAP_BASE + 0x1000;
+    const uint64_t neighbor = victim + 0x1000;
+    const uint64_t pin = neighbor + 0x800;
+    const uint64_t pin_size = 0x800;
+    const uint64_t hv0 = (uint64_t)(uintptr_t)GPTR(victim);
+    const uint64_t hv1 = (uint64_t)(uintptr_t)GPTR(victim + 0xfff);
+    const uint64_t hn0 = (uint64_t)(uintptr_t)GPTR(neighbor);
+    const uint64_t hn1 = (uint64_t)(uintptr_t)GPTR(neighbor + 0xfff);
+    if (hv0 / page != hv1 / page || hv0 / page != hn0 / page || hv0 / page != hn1 / page) {
+        std::fprintf(stderr, "SETUP victim and pinned neighbor are not in one host page\n");
+        return 65;
+    }
+
+    erreurs += check(mem_commit(victim, 0x2000), "commit victim and pinned-neighbor pages");
+    if (erreurs) return 1;
+    volatile uint64_t* pv = (volatile uint64_t*)guest_ptr<uint64_t>(victim);
+    volatile uint64_t* pp = (volatile uint64_t*)guest_ptr<uint64_t>(pin);
+    *pv = 0xaaaa000011110000ull;
+    *pp = 0xbbbb000022220000ull;
+    mem_epingler(pin, pin_size);
+
+    // Retire d'abord la page voisine épinglée des métadonnées invitées : quand la page
+    // victime est désengagée ensuite, aucune page invitée engagée ne protège encore la
+    // page hôte. Seul le sous-intervalle épinglé peut alors la garder accessible.
+    mem_decommit(neighbor, 0x1000);
+    erreurs += check(!mem_valid(neighbor, 0x1000), "pinned neighbor invalid after its decommit");
+    erreurs += check(*pp == 0, "pinned neighbor zeroed by its decommit");
+    const uint64_t pinned_marker = 0x3333444455556666ull;
+    *pp = pinned_marker;
+    erreurs += check(*pp == pinned_marker, "pinned neighbor writable before victim decommit");
+
+    mem_decommit(victim, 0x1000);
+    erreurs += check(!mem_valid(victim, 0x1000), "unpinned victim invalid after decommit");
+    erreurs += check(!mem_valid(neighbor, 0x1000), "pinned neighbor remains invalid");
+    erreurs += check(*pp == pinned_marker, "pinned neighbor bytes survive victim decommit");
+    const uint64_t pinned_marker2 = 0x7777888899990000ull;
+    *pp = pinned_marker2;
+    erreurs += check(*pp == pinned_marker2, "pinned neighbor writable after victim decommit");
+
+    erreurs += check(mem_commit(victim, 0x1000), "recommit unpinned victim");
+    erreurs += check(mem_valid(victim, 0x1000), "unpinned victim valid after recommit");
+    erreurs += check(!mem_valid(neighbor, 0x1000), "pinned neighbor still not recommitted");
+    erreurs += check(*pv == 0, "unpinned victim zero on recommit");
+    *pv = 0xccccddddeeeeffffull;
+    erreurs += check(*pv == 0xccccddddeeeeffffull, "unpinned victim writable after recommit");
+    erreurs += check(*pp == pinned_marker2, "pinned neighbor bytes survive victim recommit");
+    mem_desepingler(pin, pin_size);
+    return erreurs ? 1 : 0;
+}
+
 static int host_page_span() {
     int erreurs = 0;
     mem_init();
@@ -169,6 +246,7 @@ int main(int argc, char** argv) {
     if (mode == "zero-recommit") return zero_recommit();
     if (mode == "adjacent-host-page") return adjacent_host_page();
     if (mode == "pinned-decommit") return pinned_decommit();
+    if (mode == "pinned-neighbor-host-page") return pinned_neighbor_host_page();
     if (mode == "host-page-span") return host_page_span();
     if (mode == "conflict") return conflict();
     return 64;
@@ -201,7 +279,7 @@ class DarwinMemoryTest(unittest.TestCase):
         flags = plateforme.cible_darwin(cxx)
         self.assertIn("-DRECOMP_MEM_OFFSET=0x1000000000", flags)
 
-    def test_translated_reservation_commits_all_real_guest_regions(self):
+    def test_translated_reservation_cycles_all_real_guest_regions(self):
         with tempfile.TemporaryDirectory() as td:
             exe = self.compile_probe(td)
             r = subprocess.run([exe, "regions"], capture_output=True, text=True)
@@ -223,6 +301,12 @@ class DarwinMemoryTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             exe = self.compile_probe(td)
             r = subprocess.run([exe, "pinned-decommit"], capture_output=True, text=True)
+            self.assertEqual(0, r.returncode, r.stderr)
+
+    def test_pinned_neighbor_in_host_page_survives_adjacent_decommit(self):
+        with tempfile.TemporaryDirectory() as td:
+            exe = self.compile_probe(td)
+            r = subprocess.run([exe, "pinned-neighbor-host-page"], capture_output=True, text=True)
             self.assertEqual(0, r.returncode, r.stderr)
 
     def test_decommit_span_preserves_partial_host_page_edges(self):

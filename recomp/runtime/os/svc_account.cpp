@@ -32,7 +32,7 @@ std::shared_ptr<Service> make_profile() {
         switch (r.cmd) {
         case 0: {   // Get → UserData (B) + ProfileBase
             auto b = r.out_buf();
-            if (b.addr) memset((void*)b.addr, 0, b.size);
+            if (b.addr) memset(guest_ptr<void>(b.addr), 0, b.size);
             r.push(pb);
             return true;
         }
@@ -49,8 +49,8 @@ std::shared_ptr<Service> make_acc(const char* n) {
         auto write_uid_list = [&] {
             auto b = r.out_buf();
             if (b.addr) {
-                memset((void*)b.addr, 0, b.size);
-                if (b.size >= 16) memcpy((void*)b.addr, k_user_uid, 16);
+                memset(guest_ptr<void>(b.addr), 0, b.size);
+                if (b.size >= 16) memcpy(guest_ptr<void>(b.addr), k_user_uid, 16);
             }
         };
         switch (r.cmd) {
