@@ -314,3 +314,5 @@ template <class T> static inline T vqshl_u(T a, int8_t s) {
     if (n >= bits) return 0;
     return (T)(a >> n);
 }
+
+#include "crypto.h"   // AES, SHA-1, SHA-256, PMULL

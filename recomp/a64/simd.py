@@ -41,7 +41,42 @@ def mask_of(cond_expr, esize):
 # =====================================================================================
 # Aiguillage principal
 # =====================================================================================
+def crypto(w, pc):
+    """Extension cryptographique (AES, SHA-1, SHA-256) : un helper de runtime/crypto.h par instruction ; None si w
+    n'en est pas une."""
+    rd, rn, rm = w & 31, (w >> 5) & 31, (w >> 16) & 31
+    if w & 0xFFFE0C00 == 0x4E280800:      # AES : 0100 1110 00 10100 opcode 10 Rn Rd
+        opc = (w >> 12) & 31
+        e = {4: f"a64_aese(ctx->v[{rd}], ctx->v[{rn}])", 5: f"a64_aesd(ctx->v[{rd}], ctx->v[{rn}])",
+             6: f"a64_aesmc(ctx->v[{rn}])", 7: f"a64_aesimc(ctx->v[{rn}])"}.get(opc)
+        if e is None:
+            raise Unallocated("aes")
+        return mk(pc, w, f"ctx->v[{rd}] = {e};", ("aese", "aesd", "aesmc", "aesimc")[opc - 4])
+    if w & 0xFFE08C00 == 0x5E000000:      # SHA à trois registres : 0101 1110 00 0 Rm 0 opcode 00 Rn Rd
+        opc = (w >> 12) & 7
+        d, n, m = f"ctx->v[{rd}]", f"ctx->v[{rn}]", f"ctx->v[{rm}]"
+        e = {0: f"a64_sha1_hash({d}, {n}.u32[0], {m}, 0)", 1: f"a64_sha1_hash({d}, {n}.u32[0], {m}, 1)",
+             2: f"a64_sha1_hash({d}, {n}.u32[0], {m}, 2)", 3: f"a64_sha1su0({d}, {n}, {m})",
+             4: f"a64_sha256_hash({d}, {n}, {m}, true)", 5: f"a64_sha256_hash({n}, {d}, {m}, false)",
+             6: f"a64_sha256su1({d}, {n}, {m})"}.get(opc)
+        if e is None:
+            raise Unallocated("sha3")
+        names = ("sha1c", "sha1p", "sha1m", "sha1su0", "sha256h", "sha256h2", "sha256su1")
+        return mk(pc, w, f"ctx->v[{rd}] = {e};", names[opc])
+    if w & 0xFFFE0C00 == 0x5E280800:      # SHA à deux registres : 0101 1110 00 10100 opcode 10 Rn Rd
+        opc = (w >> 12) & 31
+        d, n = f"ctx->v[{rd}]", f"ctx->v[{rn}]"
+        e = {0: f"a64_sha1h({n})", 1: f"a64_sha1su1({d}, {n})", 2: f"a64_sha256su0({d}, {n})"}.get(opc)
+        if e is None:
+            raise Unallocated("sha2")
+        return mk(pc, w, f"ctx->v[{rd}] = {e};", ("sha1h", "sha1su1", "sha256su0")[opc])
+    return None
+
+
 def simd_fp(w, pc):
+    c = crypto(w, pc)
+    if c is not None:
+        return c
     op0 = w >> 28
     op1 = (w >> 23) & 3
     op2 = (w >> 19) & 15
@@ -830,6 +865,9 @@ def vec_three_diff(w, pc):
     opc = (w >> 12) & 15
     rn = (w >> 5) & 31
     rd = w & 31
+    if opc == 0b1110 and not u and size in (0, 3):   # PMULL/PMULL2 (runtime/crypto.h)
+        f = "a64_pmull64" if size == 3 else "a64_pmull8"
+        return mk(pc, w, f"ctx->v[{rd}] = {f}(ctx->v[{rn}], ctx->v[{rm}], {q});", "pmull")
     if size == 3:
         raise Unallocated("three diff")
     es = 8 << size
