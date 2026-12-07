@@ -142,9 +142,28 @@ def cible_linux(cxx):
 
 
 def sdl3():
-    """(dossier des en-têtes, dossier de libSDL3.so) fournis avec le paquet, ou (None, None)."""
+    """(dossier des en-têtes, dossier de la bibliothèque SDL3) fournis avec le paquet ou installés sur l'hôte."""
     inc, lib = outil("sdl3", "include"), outil("sdl3", "lib")
-    return (inc, lib) if inc and lib else (None, None)
+    if inc and lib:
+        return inc, lib
+    if DARWIN:
+        # Pas de SDL3 dans le paquet de développement macOS : Homebrew est la source de développement. Les liens de
+        # /opt/homebrew suffisent en général ; opt/sdl3 garde le cas d'un keg non relié. /usr/local reste le repli Intel.
+        prefixes = []
+        homebrew = os.environ.get("HOMEBREW_PREFIX")
+        if homebrew:
+            prefixes += [homebrew, os.path.join(homebrew, "opt", "sdl3")]
+        prefixes += ["/opt/homebrew", "/opt/homebrew/opt/sdl3", "/usr/local", "/usr/local/opt/sdl3"]
+        vus = set()
+        for pre in prefixes:
+            if pre in vus:
+                continue
+            vus.add(pre)
+            inc = os.path.join(pre, "include")
+            lib = os.path.join(pre, "lib")
+            if os.path.exists(os.path.join(inc, "SDL3", "SDL.h")) and os.path.exists(os.path.join(lib, "libSDL3.dylib")):
+                return inc, lib
+    return None, None
 
 
 def glslang():
