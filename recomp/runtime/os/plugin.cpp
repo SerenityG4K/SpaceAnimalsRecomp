@@ -808,8 +808,11 @@ void plugin_charger(int argc, char** argv) {
     g_courant = -1;
     g_ouvert = false;
     const int n = inscrire_remplacements();
-    HLOG("mod", "%d plugin(s) loaded, %zu override(s) at %d address(es), %zu hooked function(s) in the build",
-         g_n, g_remplacements.size(), n, g_accroches.size());
+    // g_n compte aussi les greffons qui ont refusé (lib remise à nul) : seuls ceux qui ont accepté sont comptés
+    int charges = 0;
+    for (int k = 0; k < g_n; k++) charges += g_greffons[k].lib != nullptr;
+    HLOG("mod", "%d plugin(s) loaded, %zu not loaded, %zu override(s) at %d address(es), %zu hooked function(s) in the build",
+         charges, refus.size(), g_remplacements.size(), n, g_accroches.size());
     if (!refus.empty()) {
         std::string t = refus[0];
         if (refus.size() > 1) t += " (and " + std::to_string(refus.size() - 1) + " more: see recomp_run.log)";
