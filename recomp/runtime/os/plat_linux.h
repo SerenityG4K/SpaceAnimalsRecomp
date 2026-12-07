@@ -14,6 +14,13 @@
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <malloc/malloc.h>
+// (pas <mach/mach.h> : il déclare un panic() qui entre en conflit avec celui du runtime)
+#include <mach/host_info.h>
+#include <mach/mach_host.h>
+#include <mach/mach_init.h>
+#include <mach/vm_page_size.h>
+#include <mach/vm_statistics.h>
+#include <sys/sysctl.h>
 #else
 #include <malloc.h>
 #endif
@@ -51,6 +58,34 @@ inline uint64_t gettid() {
     pthread_threadid_np(nullptr, &t);
     return t;
 }
+// sysinfo de Linux : seuls totalram, freeram et mem_unit servent au runtime (journal, budget mémoire de Vulkan).
+struct sysinfo {
+    unsigned long long totalram = 0, freeram = 0;
+    unsigned mem_unit = 1;
+};
+inline int sysinfo(struct sysinfo* si) {
+    uint64_t total = 0;
+    size_t n = sizeof total;
+    if (!sysctlbyname("hw.memsize", &total, &n, nullptr, 0)) si->totalram = total;
+    vm_statistics64_data_t v{};
+    mach_msg_type_number_t c = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t)&v, &c) == KERN_SUCCESS)
+        si->freeram = ((uint64_t)v.free_count + v.inactive_count + v.purgeable_count) * vm_page_size;
+    si->mem_unit = 1;
+    return 0;
+}
+// registres d'un contexte de signal : pointeur d'instruction, code d'erreur de la faute de page (bit 1 : écriture).
+// arm64 Darwin expose le sens de l'accès dans ESR (bit ISS_DA_WnR, 0x40 ; même lecture que compiler-rt/LLVM).
+#if defined(__arm64__) || defined(__aarch64__)
+#define PLAT_UC_RIP(uc) ((uint64_t)(uc)->uc_mcontext->__ss.__pc)
+#define PLAT_UC_ERR(uc) (((uc)->uc_mcontext->__es.__esr & 0x40) ? 2ull : 0ull)
+#else
+#define PLAT_UC_RIP(uc) ((uint64_t)(uc)->uc_mcontext->__ss.__rip)
+#define PLAT_UC_ERR(uc) ((uint64_t)(uc)->uc_mcontext->__es.__err)
+#endif
+#else
+#define PLAT_UC_RIP(uc) ((uint64_t)(uc)->uc_mcontext.gregs[REG_RIP])
+#define PLAT_UC_ERR(uc) ((uint64_t)(uc)->uc_mcontext.gregs[REG_ERR])
 #endif
 
 // ---------------------------------------------------------------- temps

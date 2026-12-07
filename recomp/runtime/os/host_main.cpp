@@ -19,8 +19,12 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#endif
+#ifndef __APPLE__
 #include <sys/sysinfo.h>
+#endif
 #include <sys/utsname.h>
 #include <ucontext.h>
 #endif
@@ -30,7 +34,11 @@
 #include <csignal>
 #include <exception>
 #include <new>
+#if defined(_WIN32) || !defined(__APPLE__)
 #include <malloc.h>
+#else
+#include <malloc/malloc.h>
+#endif
 #include <vector>
 #include <chrono>
 #include <cstdio>
@@ -232,9 +240,9 @@ std::atomic<int> g_crashing{0};
 // code d'erreur de la faute de page (bit 1 : écriture).
 void sig_crash(int sig, siginfo_t* si, void* ucv) {
     const ucontext_t* uc = (const ucontext_t*)ucv;
-    const uint64_t rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
+    const uint64_t rip = PLAT_UC_RIP(uc);
     const uint64_t a = (uint64_t)si->si_addr;
-    const bool ecriture = (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+    const bool ecriture = (PLAT_UC_ERR(uc) & 2) != 0;
     if (sig == SIGSEGV && mem_fault(a, ecriture)) return;   // (rien à engager sous Linux : toujours 0)
     if (g_crashing++) {
         for (;;) pause();
@@ -693,12 +701,25 @@ void journal_systeme() {
         while (!version.empty() && (version.back() == '\n' || version.back() == '\r' || version.back() == ' ')) version.pop_back();
     }
 #ifndef _WIN32
-    // Linux : distribution (/etc/os-release), noyau, processeur (/proc/cpuinfo), mémoire (sysinfo). AVX2 par CPUID
-    // (__builtin_cpu_supports lit une table que le compiler-rt de zig ne remplit pas : « NO » à tort)
+    // Linux : AVX2 par CPUID (__builtin_cpu_supports lit une table que le compiler-rt de zig ne remplit pas : « NO »
+    // à tort). Apple silicon a NEON dans la cible arm64 obligatoire du port ; x86 reste la mesure de Linux/macOS Intel.
+#if defined(__x86_64__) || defined(__i386__)
     const auto avx2 = [] {
         unsigned a = 0, b = 0, c = 0, d = 0;
         return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 5));
     };
+    const std::string simd = std::string("AVX2 ") + (avx2() ? "yes" : "NO");
+#elif defined(__arm64__) || defined(__aarch64__)
+    const std::string simd = "NEON yes";
+#else
+    const std::string simd = "SIMD ?";
+#endif
+#ifdef __APPLE__
+    std::string os = "macOS", cpu = "?";
+    char marque[256] = {};
+    size_t taille_marque = sizeof marque;
+    if (!sysctlbyname("machdep.cpu.brand_string", marque, &taille_marque, nullptr, 0)) cpu = marque;
+#else
     std::string os = "Linux", cpu = "?";
     if (FILE* f = fopen("/etc/os-release", "r")) {
         char l[256];
@@ -719,13 +740,14 @@ void journal_systeme() {
             }
         fclose(f);
     }
+#endif
     utsname un{};
     uname(&un);
     struct sysinfo si{};
     sysinfo(&si);
-    HLOG("main", "SpaceAnimalsRecomp %s; %s (kernel %s); %s, %ld threads, AVX2 %s; RAM %.1f GB (%.1f available)",
-         version.c_str(), os.c_str(), un.release, cpu.c_str(), sysconf(_SC_NPROCESSORS_ONLN),
-         avx2() ? "yes" : "NO", (double)si.totalram * si.mem_unit / 1073741824.0,
+    HLOG("main", "SpaceAnimalsRecomp %s; %s (kernel %s); %s, %ld threads, %s; RAM %.1f GB (%.1f available)",
+         version.c_str(), os.c_str(), un.release, cpu.c_str(), sysconf(_SC_NPROCESSORS_ONLN), simd.c_str(),
+         (double)si.totalram * si.mem_unit / 1073741824.0,
          memoire_validable_libre_go());
     // Horloge du noyau et coût d'une lecture de l'heure. Sur certains portables (AMD surtout), le noyau écarte le
     // compteur du processeur au démarrage (« tsc: Marking TSC unstable ») et lit l'heure par hpet : un appel système

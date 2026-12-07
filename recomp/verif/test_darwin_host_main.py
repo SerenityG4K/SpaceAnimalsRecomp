@@ -48,12 +48,7 @@ def extract_rtld_block(source):
 
 def make_probe_source():
     host = production_host_main()
-    # The probe is Darwin-only. These two Linux register reads are in a crash-signal path that
-    # the probe never executes; replacing them is a compile compatibility shim for the copied
-    # translation unit, not a change to the guest-memory behavior under test. When host_main
-    # gains its real Darwin signal adaptation, these replacements simply stop matching.
-    host = host.replace("uc->uc_mcontext.gregs[REG_RIP]", "0")
-    host = host.replace("uc->uc_mcontext.gregs[REG_ERR]", "0")
+    # Aucune retouche du texte de production : la sonde compile host_main.cpp tel quel.
     rtld_block = extract_rtld_block(host)
     return r'''
 #include <string>
@@ -156,19 +151,9 @@ class DarwinHostMainTest(unittest.TestCase):
 
     @staticmethod
     def write_shims(td):
-        # macOS has no Linux sysinfo or userspace x86 CPUID interface. These shims satisfy
-        # host_main's diagnostic includes; the probe never executes that diagnostic path.
-        os.makedirs(os.path.join(td, "sys"), exist_ok=True)
-        with open(os.path.join(td, "cpuid.h"), "w", encoding="utf-8") as f:
-            f.write("#pragma once\n"
-                    "inline int __get_cpuid_count(unsigned,unsigned,unsigned*a,unsigned*b,unsigned*c,unsigned*d)"
-                    "{*a=*b=*c=*d=0;return 0;}\n")
-        with open(os.path.join(td, "sys", "sysinfo.h"), "w", encoding="utf-8") as f:
-            f.write("#pragma once\n"
-                    "struct sysinfo { unsigned long totalram; unsigned long mem_unit; };\n"
-                    "inline int sysinfo(struct sysinfo* s){s->totalram=0;s->mem_unit=1;return 0;}\n")
-        with open(os.path.join(td, "malloc.h"), "w", encoding="utf-8") as f:
-            f.write("#pragma once\n#include <malloc/malloc.h>\n")
+        # Aucun shim d'en-tête : cette sonde doit compiler host_main.cpp exactement comme le fait link.py.
+        # Elle existait pour masquer les interfaces Linux (cpuid/sysinfo/malloc.h) avant le portage Darwin.
+        return None
 
     @classmethod
     def _compile_probe(cls, td):
@@ -178,7 +163,7 @@ class DarwinHostMainTest(unittest.TestCase):
             raise RuntimeError(f"expected clang, got {nom}")
         target = plateforme.cible_darwin(cxx)
         common = (build.BASE_FLAGS + ["-O1", "-w", "-ffunction-sections", "-fdata-sections",
-                                      "-I" + td, "-I" + os.path.join(build.RUNTIME, "os")] + target)
+                                      "-I" + os.path.join(build.RUNTIME, "os")] + target)
         probe_cpp = os.path.join(td, "host_main_probe.cpp")
         with open(probe_cpp, "w", encoding="utf-8") as f:
             f.write(make_probe_source())

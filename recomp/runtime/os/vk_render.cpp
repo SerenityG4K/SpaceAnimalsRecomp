@@ -26,7 +26,9 @@
 #include "plat_linux.h"
 #include <dlfcn.h>
 #include <signal.h>
+#ifndef __APPLE__
 #include <sys/sysinfo.h>
+#endif
 #include <sys/wait.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -68,7 +70,11 @@ uint64_t rt_stall_cache_ms();
 #include <map>
 #include <set>
 #include <sstream>
-#include <immintrin.h>   // désentrelacement (AVX2, écritures non temporelles)
+#if defined(__aarch64__)
+#include <arm_neon.h>      // désentrelacement NEON (ARM64)
+#else
+#include <immintrin.h>     // désentrelacement (AVX2, écritures non temporelles)
+#endif
 #include <thread>
 
 namespace hos {
@@ -2949,6 +2955,19 @@ inline void gob_vers_lignes(const RegionBL& R, const uint8_t* q, uint32_t x, uin
     if (x + 64 <= R.wbytes) {
         for (uint32_t r = 0; r < nr; r++, d += R.wbytes) {
             const uint8_t* s = q + YO[r];   // octets x[0..15] / [16..31] / [32..47] / [48..63] : +0, +64, +256, +320
+#if defined(__aarch64__)
+            // ARM64 n'a pas de « streaming stores » NEON portables : quatre accès de 16 octets non alignés produisent
+            // exactement les mêmes octets que les deux accès AVX2 de 32 octets du chemin x86.
+            const uint8x16_t a0 = vld1q_u8(s);
+            const uint8x16_t a1 = vld1q_u8(s + 64);
+            const uint8x16_t b0 = vld1q_u8(s + 256);
+            const uint8x16_t b1 = vld1q_u8(s + 320);
+            vst1q_u8(d, a0);
+            vst1q_u8(d + 16, a1);
+            vst1q_u8(d + 32, b0);
+            vst1q_u8(d + 48, b1);
+            (void)nt;
+#else
             const __m256i a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)s)),
                                                       _mm_loadu_si128((const __m128i*)(s + 64)), 1);
             const __m256i b = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(s + 256))),
@@ -2960,6 +2979,7 @@ inline void gob_vers_lignes(const RegionBL& R, const uint8_t* q, uint32_t x, uin
                 _mm256_storeu_si256((__m256i*)d, a);
                 _mm256_storeu_si256((__m256i*)(d + 32), b);
             }
+#endif
         }
     } else {   // fin de ligne de moins de 64 octets
         static const uint32_t PO[4] = {0, 64, 256, 320};
@@ -2998,7 +3018,13 @@ uint64_t envoi_morceau_source(const uint8_t* src, const RegionBL* rg, size_t nrg
     const uint64_t r = (m1 - o) & ~31ull;
     H.suite(src + o, r);
     o += r;
-    if (nt_fait) _mm_sfence();   // écritures non temporelles visibles avant la copie par le GPU
+    if (nt_fait) {
+#if defined(__aarch64__)
+        asm volatile("dmb ish" ::: "memory");   // ordonne les écritures NEON avant la copie par le GPU
+#else
+        _mm_sfence();   // écritures non temporelles visibles avant la copie par le GPU
+#endif
+    }
     return H.fin(src + o, m1 - o);
 }
 

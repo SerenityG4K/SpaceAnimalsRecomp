@@ -105,7 +105,13 @@ struct Romfs {
                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
 #else
         nup = open(g_nup_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (nup >= 0) posix_fadvise(nup, 0, 0, POSIX_FADV_RANDOM);
+        if (nup >= 0) {
+#ifdef __APPLE__
+            fcntl(nup, F_RDAHEAD, 0);   // lectures dispersées : pas de read-ahead (POSIX_FADV_RANDOM n'existe pas)
+#else
+            posix_fadvise(nup, 0, 0, POSIX_FADV_RANDOM);
+#endif
+        }
 #endif
         if (!nup_ouvert()) HLOG("fs", "container not found: %s", g_nup_path.c_str());
         const uint32_t NONE = 0xFFFFFFFFu, NB = 3;
