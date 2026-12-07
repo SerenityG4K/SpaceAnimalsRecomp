@@ -5,6 +5,7 @@
 // (runtime/os/input.cpp : mêmes indices, EntreePad = Settings::P_*).
 #include "lanceur.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <fstream>
 #include <type_traits>
@@ -37,12 +38,23 @@ int16_t (*GetGamepadAxis)(Gamepad*, int);
 const char* (*GetGamepadName)(Gamepad*);
 int (*GetGamepadType)(Gamepad*);
 void (*Free)(void*);
+bool (*SetGamepadPlayerIndex)(Gamepad*, int);   // facultatives : voyant du joueur, chemin du périphérique
+const char* (*GetGamepadPath)(Gamepad*);
 }  // namespace sdl
 
 struct Pad {
     sdl::Gamepad* g = nullptr;
     sdl::JoystickID id = 0;
+    std::string nom;
+    std::string ident;      // identité partagée avec le jeu (runtime/os/input.cpp, même règle) : voir suivre
+    uint32_t avant = 0;     // entrées du tour précédent
+    bool retenu = false;    // l'appui qui l'a fait rejoindre comme joueur 2 à 4, pas encore relâché
+    int voyant = -1;        // joueur montré par son voyant
 };
+// Co-op local : identité de la manette de chaque joueur (vide : libre), gardée dans recomp.ini (player1_controller… :
+// reglages_lire, reglages_ecrire), que le jeu lit et écrit de même (runtime/os/input.cpp). Débranchée, une manette garde
+// son joueur : rebranchée, elle le reprend sans appui.
+std::string g_places[NB_JOUEURS];
 EtatManettes g_etat;
 HMODULE g_lib = nullptr;
 bool g_tente = false;   // chargement de SDL3.dll essayé (une fois par lancement du launcher)
@@ -147,6 +159,9 @@ bool charger() {
     f(sdl::GetGamepadName, "SDL_GetGamepadName");
     f(sdl::GetGamepadType, "SDL_GetGamepadType");
     f(sdl::Free, "SDL_free");
+    sdl::SetGamepadPlayerIndex = reinterpret_cast<decltype(sdl::SetGamepadPlayerIndex)>(
+        (void*)GetProcAddress(g_lib, "SDL_SetGamepadPlayerIndex"));
+    sdl::GetGamepadPath = reinterpret_cast<decltype(sdl::GetGamepadPath)>((void*)GetProcAddress(g_lib, "SDL_GetGamepadPath"));
 #ifndef _WIN32
     static void (*quitter_sous_systeme)(uint32_t) = nullptr;
     f(quitter_sous_systeme, "SDL_QuitSubSystem");
@@ -200,25 +215,58 @@ void suivre() {
         p.g = sdl::OpenGamepad(id);
         if (!p.g) continue;
         p.id = id;
-        g_pads.push_back(p);
         const char* nom = sdl::GetGamepadName(p.g);
-        jlog(L"controllers: %ls connected (type %d)", wide(nom ? nom : "?").c_str(), sdl::GetGamepadType(p.g));
+        p.nom = nom ? nom : "?";
+        // identité : le chemin du périphérique, sinon le nom et son rang parmi les manettes de ce nom sans chemin ; la
+        // même que celle du jeu (input.cpp, suivre_pads), qui reprend ainsi les joueurs choisis ici
+        const char* chemin = sdl::GetGamepadPath ? sdl::GetGamepadPath(p.g) : nullptr;
+        if (chemin && *chemin) {
+            p.ident = chemin;
+        } else {
+            int rang = 0;
+            for (const Pad& o : g_pads) rang += o.nom == p.nom && o.ident.rfind(o.nom + "#", 0) == 0;
+            p.ident = p.nom + "#" + std::to_string(rang);
+        }
+        g_pads.push_back(p);
+        jlog(L"controllers: %ls connected (type %d)", wide(p.nom).c_str(), sdl::GetGamepadType(p.g));
     }
     g_etat.nb = (int)g_pads.size();
-    g_etat.nom.clear();
-    g_etat.famille = 0;
-    g_etat.type = -1;
-    if (!g_pads.empty()) {
-        const char* nom = sdl::GetGamepadName(g_pads[0].g);
-        g_etat.nom = wide(nom ? nom : "?");
-        g_etat.type = sdl::GetGamepadType(g_pads[0].g);
-        g_etat.famille = famille(g_etat.type);
-    }
+}
+
+bool branchee(const std::string& ident) {
+    for (const Pad& p : g_pads)
+        if (p.ident == ident) return true;
+    return false;
 }
 
 }  // namespace
 
 const EtatManettes& manettes() { return g_etat; }
+
+void joueurs_liberer(int joueur) {
+    bool change = false;
+    for (int j = 0; j < NB_JOUEURS; j++)
+        if ((joueur < 0 || j == joueur) && !g_places[j].empty()) {
+            jlog(L"controllers: player %d released (joins again on its next press)", j + 1);
+            g_places[j].clear();
+            change = true;
+        }
+    // l'appui qui l'a rendue (A sur la ligne du joueur) ne la fait pas rejoindre : il faut un nouvel appui
+    for (Pad& p : g_pads) p.avant = ~0u;
+    if (change) recomp_ini_ecrire();
+}
+
+void joueurs_echanger(int a, int b) {
+    if (a < 0 || b < 0 || a >= NB_JOUEURS || b >= NB_JOUEURS || a == b) return;
+    std::swap(g_places[a], g_places[b]);
+    jlog(L"controllers: players %d and %d swapped", a + 1, b + 1);
+    recomp_ini_ecrire();
+}
+
+void joueur_garder(int joueur, const std::string& ident) {
+    if (joueur >= 0 && joueur < NB_JOUEURS) g_places[joueur] = ident;
+}
+std::string joueur_ident(int joueur) { return joueur >= 0 && joueur < NB_JOUEURS ? g_places[joueur] : std::string(); }
 
 void manettes_lire() {
     // SDL seulement quand une manette est branchée (ou sur l'onglet Manette, qui dit s'il en voit une) ; arrêté quand
@@ -234,6 +282,7 @@ void manettes_lire() {
     if (!toujours && !g_branchee && !(g.page == Page::Controles && g.onglet_controles == 1)) {
         if (g_init) manettes_fermer();
         g_etat = EtatManettes{};
+        for (int k = 0; k < NB_JOUEURS; k++) g_etat.gardes[k] = !g_places[k].empty();   // gardées, débranchées
         return;
     }
     if (!g_init) {
@@ -259,20 +308,70 @@ void manettes_lire() {
     sdl::PumpEvents();
     if (g_tour++ % 15 == 0) suivre();   // branchements : quatre fois par seconde
     sdl::UpdateGamepads();
+    // Co-op local, comme dans le jeu (runtime/os/input.cpp, repartir) : une manette sans joueur rejoint à son premier
+    // appui comme le plus petit joueur sans manette gardée ; à défaut, celui d'une manette gardée débranchée (le joueur
+    // 1 : tout de suite). L'appui qui fait rejoindre les joueurs 2 à 4 ne mène pas le launcher tant qu'il n'est pas
+    // relâché (le joueur 1, lui, le mène tout de suite). Joueurs en local : 1, personne ne rejoint (les manettes gardées
+    // le restent). Un changement est écrit dans recomp.ini, pour le jeu.
+    const int nj = std::clamp(g.reglages.joueurs, 1, NB_JOUEURS);
+    bool change = false;
+    for (int j = nj; j < NB_JOUEURS && nj > 1; j++)
+        if (!g_places[j].empty()) g_places[j].clear(), change = true;
     uint32_t m = 0;
-    for (const Pad& p : g_pads) {
+    g_etat.sans_joueur = 0;
+    for (Pad& p : g_pads) {
+        uint32_t e = 0;
         for (int b = 0; b < sdl::BOUTONS; b++)
-            if (sdl::GetGamepadButton(p.g, b)) m |= 1u << (P_SUD + b);
-        if (sdl::GetGamepadAxis(p.g, sdl::LEFT_TRIGGER) > 8000) m |= 1u << P_GACHETTE_G;   // quart de course, comme le jeu
-        if (sdl::GetGamepadAxis(p.g, sdl::RIGHT_TRIGGER) > 8000) m |= 1u << P_GACHETTE_D;
+            if (sdl::GetGamepadButton(p.g, b)) e |= 1u << (P_SUD + b);
+        if (sdl::GetGamepadAxis(p.g, sdl::LEFT_TRIGGER) > 8000) e |= 1u << P_GACHETTE_G;   // quart de course, comme le jeu
+        if (sdl::GetGamepadAxis(p.g, sdl::RIGHT_TRIGGER) > 8000) e |= 1u << P_GACHETTE_D;
+        int j = -1;
+        for (int k = 0; k < nj; k++)
+            if (g_places[k] == p.ident) j = k;
+        if (j < 0 && nj > 1 && (e & ~p.avant)) {
+            int libre = 0;
+            while (libre < nj && !g_places[libre].empty() && (libre > 0 || branchee(g_places[0]))) libre++;
+            if (libre == nj) {
+                libre = 0;
+                while (libre < nj && branchee(g_places[libre])) libre++;
+            }
+            if (libre < nj) {
+                j = libre;
+                g_places[j] = p.ident;
+                p.retenu = j > 0;
+                change = true;
+                jlog(L"controllers: player %d: %ls", j + 1, wide(p.nom).c_str());
+            }
+        }
+        if (p.retenu && !e) p.retenu = false;
+        if (!p.retenu) m |= e;
+        if (j < 0 && nj > 1) g_etat.sans_joueur++;
+        if (j != p.voyant && sdl::SetGamepadPlayerIndex) sdl::SetGamepadPlayerIndex(p.g, j), p.voyant = j;
+        p.avant = e;
+    }
+    for (int k = 0; k < NB_JOUEURS; k++) {
+        g_etat.joueurs[k].clear();
+        for (const Pad& p : g_pads)
+            if (!g_places[k].empty() && p.ident == g_places[k]) g_etat.joueurs[k] = wide(p.nom);
+        g_etat.gardes[k] = !g_places[k].empty() && g_etat.joueurs[k].empty();
     }
     g_etat.sdl = true;
     g_etat.appuyees = m;
-    // sticks de la première manette (le dessin les fait bouger), petite zone morte
+    // manette montrée par l'onglet Manette : celle du joueur choisi, sinon la première ; son nom, ses entrées, ses sticks
+    // (le dessin les fait bouger, petite zone morte)
+    const Pad* vue = g_pads.empty() ? nullptr : &g_pads[0];
+    const int pj = std::clamp(g.pad_joueur, 0, NB_JOUEURS - 1);
+    for (const Pad& p : g_pads)
+        if (nj > 1 && !g_places[pj].empty() && p.ident == g_places[pj]) vue = &p;
+    g_etat.nom = vue ? wide(vue->nom) : std::wstring();
+    g_etat.type = vue ? sdl::GetGamepadType(vue->g) : -1;
+    g_etat.famille = vue ? famille(g_etat.type) : 0;
+    g_etat.montree = vue ? vue->avant : 0;
     for (int a = 0; a < 4; a++) {
-        const float v = g_pads.empty() ? 0.f : sdl::GetGamepadAxis(g_pads[0].g, a) / 32767.f;
+        const float v = vue ? sdl::GetGamepadAxis(vue->g, a) / 32767.f : 0.f;
         g_etat.axes[a] = v > -0.08f && v < 0.08f ? 0.f : (v < -1.f ? -1.f : v > 1.f ? 1.f : v);
     }
+    if (change) recomp_ini_ecrire();
 }
 
 void manettes_fermer() {

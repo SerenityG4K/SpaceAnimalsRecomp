@@ -603,28 +603,34 @@ void touches_choisir_prereglage(int p) {
 }
 // Donne l'entrée de la manette au bouton de la Switch `action` ; si un autre bouton l'avait, il reçoit l'ancienne entrée
 // de celui-ci (échange, comme pour les touches). « Aucun » n'est jamais échangé.
+// (boutons du joueur choisi dans l'onglet Manette : chacun les siens, pad_… joueur 1, p2_pad_… joueurs 2 à 4)
+std::string cle_pad(int joueur, int action) {
+    return (joueur > 0 ? "p" + std::to_string(joueur + 1) + "_" : std::string()) + PAD_CLES[action];
+}
 void pad_affecter(int action, int entree) {
-    uint8_t* m = g.reglages.manette;
+    const int j = std::clamp(g.pad_joueur, 0, NB_JOUEURS - 1);
+    uint8_t* m = g.reglages.manette[j];
     if (entree != P_AUCUNE)
         for (int i = 0; i < NB_PAD; i++)
             if (i != action && m[i] == entree) m[i] = m[action];
     m[action] = (uint8_t)entree;
-    g.reglages.manette_ecrite = true;
+    g.reglages.manette_ecrite[j] = true;
     reglages_ecrire();
-    jlog(L"controls: %hs = %hs", PAD_CLES[action], ENTREES_PAD[entree]);
+    jlog(L"controls: %hs = %hs", cle_pad(j, action).c_str(), ENTREES_PAD[entree]);
 }
 void pad_par_defaut() {
+    const int j = std::clamp(g.pad_joueur, 0, NB_JOUEURS - 1);
     const ReglagesJeu defaut;
-    memcpy(g.reglages.manette, defaut.manette, sizeof defaut.manette);
-    g.reglages.manette_ecrite = true;
+    memcpy(g.reglages.manette[j], defaut.manette[0], sizeof defaut.manette[0]);
+    g.reglages.manette_ecrite[j] = true;
     reglages_ecrire();
-    jlog(L"controls: controller buttons back to the default layout");
+    jlog(L"controls: player %d's controller buttons back to the default layout", j + 1);
 }
 // Onglet Manette en attente d'un appui : la première entrée appuyée qui ne l'était pas au début de l'attente est donnée
 // au bouton choisi (une entrée déjà tenue ne compte qu'après avoir été relâchée)
 void pad_suivre_capture() {
     if (g.capture_pad < 0) return;
-    const uint32_t a = manettes().appuyees, nouvelles = a & ~g.pad_tenues;
+    const uint32_t a = manettes().montree, nouvelles = a & ~g.pad_tenues;   // la manette du joueur choisi
     g.pad_tenues &= a;
     if (!nouvelles) return;
     int e = 0;
@@ -638,19 +644,20 @@ void pad_suivre_capture() {
 // se met à attendre (une entrée qui ne fait rien n'est cliquable que pendant une attente : dessin.cpp, zone_bouton).
 void pad_entree_cliquee(int e, int attente) {
     if (attente >= 0) {
-        if (g.reglages.manette[attente] != e) pad_affecter(attente, e);   // la sienne : l'attente est seulement annulée
+        if (g.reglages.manette[g.pad_joueur][attente] != e) pad_affecter(attente, e);   // la sienne : l'attente est seulement annulée
         return;
     }
     for (int i = 0; i < NB_PAD; i++)
-        if (g.reglages.manette[i] == e) {
+        if (g.reglages.manette[g.pad_joueur][i] == e) {
             g.capture_pad = i;
-            g.pad_tenues = manettes().appuyees;
+            g.pad_tenues = manettes().montree;
             return;
         }
 }
 
 void reglages_lire() {
     bool echelle_lue = false;
+    for (int j = 0; j < NB_JOUEURS; j++) joueur_garder(j, "");   // (une clé absente : joueur libre)
     for (const std::string& l0 : lignes_fichier(recomp_ini())) {
         const std::string l = trim(l0);
         if (l.empty() || l[0] == ';' || l[0] == '#' || l[0] == '[') continue;
@@ -683,6 +690,14 @@ void reglages_lire() {
         else if (k == "fsr4_library") g.reglages.fsr4_lib = wide(v);
         else if (k == "volumetric_fog") g.reglages.brouillard = !(v == "false" || v == "0" || v == "off" || v == "non");
         else if (k == "mouse_keyboard") lire_bool(v, &g.reglages.souris);
+        else if (k == "stick_aim_speed") {
+            long n;
+            if (lire_entier(v, &n) && n >= 10 && n <= 400) g.reglages.visee = (int)n;
+        }
+        else if (k == "local_players") {
+            long n;
+            if (lire_entier(v, &n) && n >= 1 && n <= NB_JOUEURS) g.reglages.joueurs = (int)n;
+        }
         else if (k == "mouse_speed") {
             long n;
             if (lire_entier(v, &n)) g.reglages.souris_vitesse = (int)std::clamp<long>(n, 10, 1000);
@@ -695,14 +710,19 @@ void reglages_lire() {
                         if (m == TOUCHES_CLES[b] + 4) g.reglages.souris_boutons[i] = b;
                 }
         }
-        else if (k.rfind("pad_", 0) == 0) {
-            for (int i = 0; i < NB_PAD; i++)
-                if (k == PAD_CLES[i])
-                    for (int e = 0; e < P_NB; e++)
-                        if (v == ENTREES_PAD[e]) {
-                            g.reglages.manette[i] = (uint8_t)e;
-                            g.reglages.manette_ecrite = true;
-                        }
+        else if (k.size() == 18 && k.rfind("player", 0) == 0 && k.compare(7, std::string::npos, "_controller") == 0 &&
+                 k[6] >= '1' && k[6] <= '4') {
+            joueur_garder(k[6] - '1', v);   // manette du joueur (co-op local), écrite aussi par le jeu
+        }
+        else if (k.rfind("pad_", 0) == 0 || (k.size() > 7 && k[0] == 'p' && k[1] >= '2' && k[1] <= '4' && k.compare(2, 5, "_pad_") == 0)) {
+            for (int j = 0; j < NB_JOUEURS; j++)
+                for (int i = 0; i < NB_PAD; i++)
+                    if (k == cle_pad(j, i))
+                        for (int e = 0; e < P_NB; e++)
+                            if (v == ENTREES_PAD[e]) {
+                                g.reglages.manette[j][i] = (uint8_t)e;
+                                g.reglages.manette_ecrite[j] = true;
+                            }
         } else if (k.rfind("key_", 0) == 0) {
             for (int i = 0; i < NB_TOUCHES; i++)
                 if (k == TOUCHES_CLES[i]) {
@@ -733,6 +753,8 @@ void reglages_ecrire() {
         {"language", g.reglages.langue},
         {"vibration", std::to_string(g.reglages.vibration)},
         {"mouse_keyboard", g.reglages.souris ? "true" : "false"},
+        {"local_players", std::to_string(g.reglages.joueurs)},
+        {"stick_aim_speed", std::to_string(g.reglages.visee)},
     };
 #ifndef _WIN32
     cles.push_back({"volumetric_fog", g.reglages.brouillard ? "true" : "false"});   // page Graphismes (Linux)
@@ -752,13 +774,35 @@ void reglages_ecrire() {
         for (int i = 0; i < NB_TOUCHES; i++) {
             cles.push_back({TOUCHES_CLES[i], touche_texte(g.reglages.touches[i])});
         }
-    if (g.reglages.manette_ecrite)   // boutons de la manette : seulement une fois que le joueur en a changé un
-        for (int i = 0; i < NB_PAD; i++) cles.push_back({PAD_CLES[i], ENTREES_PAD[std::min<int>(g.reglages.manette[i], P_NB - 1)]});
-    bool section_clavier = false, section_manette = false;
+    // boutons de la manette de chaque joueur : seulement une fois qu'il en a changé un
+    for (int j = 0; j < NB_JOUEURS; j++)
+        if (g.reglages.manette_ecrite[j])
+            for (int i = 0; i < NB_PAD; i++)
+                cles.push_back({cle_pad(j, i), ENTREES_PAD[std::min<int>(g.reglages.manette[j][i], P_NB - 1)]});
+    // manettes des joueurs (co-op local) : seulement si l'une est gardée, ou si elles sont déjà dans le fichier
+    bool joueurs_ecrits = std::any_of(v.begin(), v.end(), [](const std::string& l) { return trim(l) == "[players]"; });
+    for (int j = 0; j < NB_JOUEURS; j++) joueurs_ecrits = joueurs_ecrits || !joueur_ident(j).empty();
+    if (joueurs_ecrits)
+        for (int j = 0; j < NB_JOUEURS; j++) cles.push_back({"player" + std::to_string(j + 1) + "_controller", joueur_ident(j)});
+    bool section_clavier = false, section_manette = false, section_joueurs = false;
     for (const std::string& l : v) {
         section_clavier = section_clavier || trim(l) == "[keyboard]";
         section_manette = section_manette || trim(l) == "[controller]";
+        section_joueurs = section_joueurs || trim(l) == "[players]";
     }
+    // dernière ligne des boutons (tous les joueurs) ou des manettes des joueurs : une clé absente de ce groupe s'y ajoute
+    auto groupe_pad = [](const std::string& c) {
+        return c.rfind("pad_", 0) == 0 || (c.size() > 7 && c[0] == 'p' && c.compare(2, 5, "_pad_") == 0);
+    };
+    auto groupe_joueur = [](const std::string& c) { return c.rfind("player", 0) == 0 && c.find("_controller") != std::string::npos; };
+    auto derniere = [&](bool pad) {
+        for (int i = (int)v.size() - 1; i >= 0; i--) {
+            const std::string t = trim(v[i]);
+            const size_t eq = t.find('=');
+            if (eq != std::string::npos && (pad ? groupe_pad(trim(t.substr(0, eq))) : groupe_joueur(trim(t.substr(0, eq))))) return i;
+        }
+        return -1;
+    };
     for (auto& [k, val] : cles) {
         bool fait = false;
         for (std::string& l : v) {
@@ -777,7 +821,24 @@ void reglages_ecrire() {
             v.push_back("; Keyboard keys, one per controller button: set from the launcher's Controls page.");
             v.push_back("; Value: position of the key (scancode; 0xE0..: extended key; 0: no key).");
         }
-        if (!fait && k.rfind("pad_", 0) == 0 && !section_manette) {
+        const bool pad_j = groupe_pad(k) && k.rfind("pad_", 0) != 0, joueur = groupe_joueur(k);
+        if (!fait && (pad_j || (joueur && section_joueurs))) {   // après les lignes de leur groupe, s'il y en a
+            const int i = derniere(pad_j);
+            if (i >= 0) {
+                v.insert(v.begin() + i + 1, k + " = " + val);
+                continue;
+            }
+        }
+        if (!fait && joueur && !section_joueurs) {   // même texte que le jeu (runtime/os/settings_ecrire.cpp)
+            section_joueurs = true;
+            v.push_back("");
+            v.push_back("[players]");
+            v.push_back("; Co-op local : manette de chaque joueur, écrite par le jeu et le launcher dès qu'un joueur en change");
+            v.push_back("; (page Joueurs). Chemin du périphérique, ou « nom#rang » ; vide : le joueur est libre.");
+            v.push_back("; Local co-op: each player's controller, written by the game and the launcher whenever a player");
+            v.push_back("; changes controller (Players page). Device path, or \"name#rank\"; empty: the player is free.");
+        }
+        if (!fait && groupe_pad(k) && !section_manette) {
             section_manette = true;
             v.push_back("");
             v.push_back("[controller]");
@@ -786,7 +847,8 @@ void reglages_ecrire() {
             v.push_back("; PlayStation, B d'une Nintendo ; east, west, north, leftshoulder, lefttrigger, start, back, dpad_up… ; none).");
             v.push_back("; Controller buttons, one per Switch button: set from the launcher's Controls page (Controller tab).");
             v.push_back("; Value: input by position (south: bottom button, A on Xbox, ✕ on PlayStation, B on Nintendo; east, west,");
-            v.push_back("; north, leftshoulder, lefttrigger, start, back, dpad_up…; none).");
+            v.push_back("; north, leftshoulder, lefttrigger, start, back, dpad_up…; none). pad_… : player 1 ; p2_pad_… p4_pad_… :");
+            v.push_back("; players 2 to 4 (local co-op).");
         }
         if (!fait && k == "fsr") {   // apparu après la 1.0.3 : expliqué (comme le jeu le fait, settings.cpp kCleFsr)
             const std::vector<std::string> bloc = {
@@ -1544,6 +1606,11 @@ void lancer_jeu() {
     if (!g.copie.empty() && existe(g.copie)) SetEnvironmentVariableW(L"RECOMP_NUP", g.copie.c_str());
     // menu en jeu (F1) : il écrit le volume changé pendant la partie dans lanceur.ini (runtime/os/settings.cpp)
     SetEnvironmentVariableW(L"RECOMP_LANCEUR_INI", g.ini.c_str());
+    // co-op local : les joueurs choisis ici sont dans recomp.ini (player1_controller…, reglages_ecrire) ; le jeu donne à
+    // chaque manette son joueur dès qu'il la voit (runtime/os/input.cpp). RECOMP_PLAYERS (essais) passerait devant.
+    SetEnvironmentVariableW(L"RECOMP_PLAYERS", nullptr);
+    for (int j = 0; j < NB_JOUEURS; j++)
+        if (!joueur_ident(j).empty()) jlog(L"player %d: controller %hs", j + 1, joueur_ident(j).c_str());
     // environnement : celui du launcher, plus le volume choisi
     std::vector<wchar_t> env;
     if (g.volume != 100) {
@@ -1566,8 +1633,9 @@ void lancer_jeu() {
         jlog(L"game: cannot start (error %lu)", GetLastError());
         return;
     }
-    jlog(L"game started (pid %lu, volume %d %%, %dp, %d Hz, %ls, rumble %d %%)", pi.dwProcessId, g.volume,
-            g.reglages.resolution, g.reglages.hz, g.reglages.sans_bordure ? L"fullscreen" : L"windowed", g.reglages.vibration);
+    jlog(L"game started (pid %lu, volume %d %%, %dp, %d Hz, %ls, rumble %d %%, local players %d)", pi.dwProcessId, g.volume,
+            g.reglages.resolution, g.reglages.hz, g.reglages.sans_bordure ? L"fullscreen" : L"windowed", g.reglages.vibration,
+            g.reglages.joueurs);
     CloseHandle(pi.hThread);
     g.jeu_lance = true;
     g.statut_jeu.clear();
@@ -1807,7 +1875,22 @@ void action(int z) {
     }
     if (z >= Z_PAD0 && z <= Z_PAD_FIN) {   // onglet Manette : ce bouton attend un appui sur la manette, ou un clic sur
         g.capture_pad = z - Z_PAD0;        // une entrée du dessin (avec ou sans manette branchée)
-        g.pad_tenues = manettes().appuyees;
+        g.pad_tenues = manettes().montree;
+        return;
+    }
+    if (z >= Z_PADJ_L0 && z <= Z_PADJ_L_FIN) {   // onglet Manette : joueur choisi dans la liste
+        g.pad_joueur = z - Z_PADJ_L0;
+        g.liste_joueurs = false;
+        return;
+    }
+    if (z >= Z_JOUEUR0 && z <= Z_JOUEUR_FIN) {   // onglet Joueurs : ce joueur rend sa manette
+        joueurs_liberer(z - Z_JOUEUR0);
+        return;
+    }
+    if ((z >= Z_JOUEURG0 && z <= Z_JOUEURG_FIN) || (z >= Z_JOUEURD0 && z <= Z_JOUEURD_FIN)) {   // ‹ › : échanger
+        const bool suiv = z >= Z_JOUEURD0;
+        const int j = z - (suiv ? Z_JOUEURD0 : Z_JOUEURG0), o = j + (suiv ? 1 : -1);
+        if (o >= 0 && o < g.reglages.joueurs) joueurs_echanger(j, o);
         return;
     }
     if ((z >= Z_PADG0 && z <= Z_PADG_FIN) || (z >= Z_PADD0 && z <= Z_PADD_FIN)) {
@@ -1815,11 +1898,12 @@ void action(int z) {
         // possible) : pas d'échange en cascade en faisant défiler ; pour échanger deux boutons, appuyer sur la manette
         const bool suiv = z >= Z_PADD0;
         const int i = z - (suiv ? Z_PADD0 : Z_PADG0);
-        int e = g.reglages.manette[i];
+        const uint8_t* m = g.reglages.manette[g.pad_joueur];
+        int e = m[i];
         for (int n = 0; n < P_NB; n++) {
             e = (e + (suiv ? 1 : P_NB - 1)) % P_NB;
             bool prise = false;
-            for (int k = 0; k < NB_PAD; k++) prise |= k != i && e != P_AUCUNE && g.reglages.manette[k] == e;
+            for (int k = 0; k < NB_PAD; k++) prise |= k != i && e != P_AUCUNE && m[k] == e;
             if (!prise) break;
         }
         pad_affecter(i, e);
@@ -1829,6 +1913,20 @@ void action(int z) {
     case Z_ONGLET_CLAVIER: g.onglet_controles = 0; return;
     case Z_ONGLET_MANETTE: g.onglet_controles = 1; return;
     case Z_ONGLET_SOURIS: g.onglet_controles = 2; return;
+    case Z_ONGLET_JOUEURS: g.onglet_controles = 3; return;
+    case Z_ACCUEIL_JOUEURS: g.onglet_controles = 3; return basculer(Page::Controles);
+    case Z_JOUEURS_G:
+    case Z_JOUEURS_D:
+        cycler(g.reglages.joueurs, {1, 2, 3, 4}, z == Z_JOUEURS_D ? 1 : -1);
+        g.pad_joueur = std::min(g.pad_joueur, g.reglages.joueurs - 1);
+        reglages_ecrire();
+        return;
+    case Z_JOUEURS_RENDRE: joueurs_liberer(-1); return;
+    case Z_VISEE_G:
+    case Z_VISEE_D:   // mêmes valeurs que le menu en jeu (menu.cpp, kVisees)
+        cycler(g.reglages.visee, {25, 50, 75, 100, 150, 200, 300, 400}, z == Z_VISEE_D ? 1 : -1);
+        reglages_ecrire();
+        return;
     case Z_SOURIS_G:
     case Z_SOURIS_D: g.reglages.souris = !g.reglages.souris; reglages_ecrire(); return;
     case Z_SOURIS_VIT_G:
@@ -1837,6 +1935,14 @@ void action(int z) {
         reglages_ecrire();
         return;
     case Z_PAD_DEFAUT: pad_par_defaut(); return;
+    case Z_PADJ_LISTE: g.liste_joueurs = true, g.capture_pad = -1; return;
+    case Z_PADJ_G:
+    case Z_PADJ_D: {   // onglet Manette : le joueur dont les boutons sont montrés, en faisant le tour
+        const int nj = std::clamp(g.reglages.joueurs, 1, NB_JOUEURS);
+        g.pad_joueur = (std::clamp(g.pad_joueur, 0, nj - 1) + (z == Z_PADJ_D ? 1 : nj - 1)) % nj;
+        g.capture_pad = -1;
+        return;
+    }
     case Z_PRESET_G:
     case Z_PRESET_D: {   // deux préréglages : l'un puis l'autre ; depuis des touches personnalisées, ‹ WASD, › ZQSD
         const int p = prereglage_courant();
@@ -2077,7 +2183,7 @@ bool boucle_tour() {
         manettes_lire();
         manette_naviguer();   // avant la capture : l'appui qui la termine ne déplace pas aussi la sélection
         if (g.page == Page::Controles && g.onglet_controles == 1 && !g.cons.active && !g.question.active) pad_suivre_capture();
-        else g.capture_pad = -1;
+        else g.capture_pad = -1, g.liste_joueurs = false;
     } else {
         manettes_fermer();
         g.capture_pad = -1;
@@ -2197,6 +2303,11 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g.capture = -1, g.capture_mod = 0;
         const int attente_pad = g.capture_pad;   // ou d'un appui sur la manette (onglet Manette)
         g.capture_pad = -1;
+        // liste des joueurs ouverte (onglet Manette) : un clic hors de ses lignes la ferme seulement
+        if (g.liste_joueurs && !(z >= Z_PADJ_L0 && z <= Z_PADJ_L_FIN && z == a)) {
+            g.liste_joueurs = false;
+            return 0;
+        }
         if (z != Z_AUCUNE && z == a) {
             if (z >= Z_ENTREE0 && z <= Z_ENTREE_FIN)   // entrée du dessin : donnée au bouton qui attendait, ou attente
                 pad_entree_cliquee(z - Z_ENTREE0, attente_pad);
@@ -2219,6 +2330,10 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g.pad_nav = true;   // sélection affichée par le cadre, comme à la manette
                 g.sx = g.sy = -1;
             }
+            return 0;
+        }
+        if (g.liste_joueurs) {   // onglet Manette : Échap ferme la liste des joueurs
+            if (w == VK_ESCAPE) g.liste_joueurs = false;
             return 0;
         }
         if (g.capture_pad >= 0) {   // onglet Manette : Échap annule l'attente d'un appui sur la manette
@@ -2433,6 +2548,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 int fils_effectifs() { return g.fils ? g.fils : std::max(1, g.fils_max - 1); }
 int touches_prereglage_courant() { return prereglage_courant(); }   // pour dessin.cpp (page Contrôles)
+void recomp_ini_ecrire() { reglages_ecrire(); }   // pour manette.cpp (joueurs du co-op local)
+
 int raccourci_etat() {   // pour dessin.cpp (page Réglages) : relu au plus une fois par seconde
     const ULONGLONG t = GetTickCount64();
     if (g_raccourci < 0 || t - g_raccourci_t > 1000) g_raccourci = raccourci_lire(), g_raccourci_t = t;
@@ -2478,7 +2595,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         if (!wcscmp(p, L"reglages")) g.page = Page::Reglages;
         else if (!wcscmp(p, L"controles")) g.page = Page::Controles;
         else if (!wcscmp(p, L"manette")) g.page = Page::Controles, g.onglet_controles = 1;
+        else if (!wcscmp(p, L"manette_liste")) g.page = Page::Controles, g.onglet_controles = 1, g.liste_joueurs = true;
         else if (!wcscmp(p, L"souris")) g.page = Page::Controles, g.onglet_controles = 2;
+        else if (!wcscmp(p, L"joueurs")) g.page = Page::Controles, g.onglet_controles = 3;
         else if (!wcscmp(p, L"construction")) g.page = Page::Construction;
         else if (!wcscmp(p, L"graphismes")) g.page = Page::Graphismes;
     }

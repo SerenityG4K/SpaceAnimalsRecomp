@@ -1,9 +1,10 @@
 // Entrées hôte pour la manette émulée (svc_hid.cpp) : clavier et manettes, fusionnés, lus seulement si la fenêtre du
 // jeu a le focus. Manettes : SDL3 (SDL3.dll, chargée dynamiquement, fournie avec le paquet) reconnaît les manettes
 // Xbox, PlayStation 4 et 5 (DualShock 4, DualSense), Pro de la Switch et bien d'autres, branchées ou en Bluetooth ;
-// sans SDL3.dll, première manette XInput (xinput1_4.dll, Xbox seulement). Toutes les manettes branchées pilotent le
-// joueur 1. Les vibrations du jeu (nn::hid::SendVibrationValue, svc_hid.cpp) passent par SDL_RumbleGamepad ou
-// XInputSetState.
+// sans SDL3.dll, manettes XInput (xinput1_4.dll, Xbox seulement). Co-op local (local_players, 4 par défaut) : chaque
+// manette rejoint à son premier appui comme le plus petit joueur libre (voir repartir) ; local_players = 1 : toutes les
+// manettes branchées pilotent le joueur 1. Les vibrations du jeu (nn::hid::SendVibrationValue, svc_hid.cpp) vont à la
+// manette du joueur visé, par SDL_RumbleGamepad ou XInputSetState.
 //
 // Clavier : une touche par action (settings().keys, clés key_… de recomp.ini, changées depuis la page Contrôles du
 // launcher), par position des touches (scancodes). Sans réglage, les positions de toujours, identiques en QWERTY et
@@ -44,11 +45,13 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <map>
 #include <mutex>
 #include <type_traits>
 #include <string>
@@ -71,6 +74,14 @@ constexpr int32_t STICK_MAX = 0x7FFF;
 // bits des boutons de la Switch, dans l'ordre K_A … K_RIGHT de Settings (touches du clavier, boutons de la manette)
 const uint64_t kBoutons[16] = {BTN_A, BTN_B, BTN_X, BTN_Y, BTN_L, BTN_R, BTN_ZL, BTN_ZR, BTN_PLUS, BTN_MINUS,
                                BTN_LSTICK, BTN_RSTICK, BTN_UP, BTN_DOWN, BTN_LEFT, BTN_RIGHT};
+// boutons de la Switch appuyés, d'après les entrées d'une manette par position (un bit par Settings::P_*) et les
+// boutons d'un joueur (pad_de : chaque joueur les siens)
+uint64_t boutons_de(uint32_t brut, const uint8_t* m) {
+    uint64_t b = 0;
+    for (int i = 0; i < 16; i++)
+        if (m[i] && (brut >> m[i] & 1)) b |= kBoutons[i];
+    return b;
+}
 
 #ifdef _WIN32
 typedef DWORD(WINAPI* XInputGetStateFn)(DWORD, XINPUT_STATE*);
@@ -110,6 +121,8 @@ int16_t (*GetGamepadAxis)(Gamepad*, int);
 bool (*RumbleGamepad)(Gamepad*, uint16_t, uint16_t, uint32_t);
 const char* (*GetGamepadName)(Gamepad*);
 int (*GetGamepadType)(Gamepad*);
+bool (*SetGamepadPlayerIndex)(Gamepad*, int);   // facultative : voyant du joueur (PlayStation, Pro de la Switch)
+const char* (*GetGamepadPath)(Gamepad*);         // facultative : chemin du périphérique (joueurs choisis dans le launcher)
 void (*Free)(void*);
 }  // namespace sdl
 
@@ -117,6 +130,7 @@ struct Pad {
     sdl::Gamepad* g = nullptr;
     sdl::JoystickID id = 0;
     std::string nom;
+    std::string ident;   // même manette pour le launcher et le jeu (identite) : chemin du périphérique, sinon nom#n
     int type = 0;
     uint16_t vib[2] = {0, 0};   // dernière vibration envoyée (bande basse, bande haute)
     uint64_t t_vib = 0;
@@ -201,6 +215,9 @@ bool charger_sdl() {
     f(sdl::GetGamepadType, "SDL_GetGamepadType");
     f(sdl::Free, "SDL_free");
     if (!ok) return false;
+    sdl::SetGamepadPlayerIndex =
+        reinterpret_cast<decltype(sdl::SetGamepadPlayerIndex)>((void*)GetProcAddress(m, "SDL_SetGamepadPlayerIndex"));
+    sdl::GetGamepadPath = reinterpret_cast<decltype(sdl::GetGamepadPath)>((void*)GetProcAddress(m, "SDL_GetGamepadPath"));
     const int v = sdl::GetVersion();
     if (v / 1000000 != 3) {
         HLOG("input", "SDL3.dll: unexpected version %d, skipped", v);
@@ -284,6 +301,16 @@ void suivre_pads() {
         const char* nom = sdl::GetGamepadName(p.g);
         p.nom = nom ? nom : "?";
         p.type = sdl::GetGamepadType(p.g);
+        // identité partagée avec le launcher (launcher/manette.cpp, même règle) : le chemin du périphérique, sinon le nom
+        // et son rang parmi les manettes de ce nom sans chemin
+        const char* chemin = sdl::GetGamepadPath ? sdl::GetGamepadPath(p.g) : nullptr;
+        if (chemin && *chemin) {
+            p.ident = chemin;
+        } else {
+            int rang = 0;
+            for (const Pad& o : g_pads) rang += o.nom == p.nom && o.ident.rfind(o.nom + "#", 0) == 0;
+            p.ident = p.nom + "#" + std::to_string(rang);
+        }
         const bool vib = sdl::RumbleGamepad(p.g, 0, 0, 0);
         HLOG("input", "controller connected: %s (type %s, rumble %s)", p.nom.c_str(),
              p.type >= 0 && p.type < (int)(sizeof sdl::kTypes / sizeof *sdl::kTypes) ? sdl::kTypes[p.type] : "?",
@@ -308,19 +335,20 @@ void init() {
 #else
     if (g_sdl) suivre_pads();
 #endif
-    HLOG("input", "inputs: keyboard%s, read when the window is active%s; rumble %d %%",
-         g_sdl ? " + controllers (SDL3)" : g_xget ? " + XInput controller" : "",
+    HLOG("input", "inputs: keyboard%s, read when the window is active%s; rumble %d %%; local players: %d%s",
+         g_sdl ? " + controllers (SDL3)" : g_xget ? " + XInput controllers" : "",
          getenv("RECOMP_BACKGROUND_INPUT") ? " (controller also in the background: RECOMP_BACKGROUND_INPUT)" : "",
-         settings().vibration);
+         settings().vibration, std::clamp(settings().local_players, 1, HOST_MAX_PLAYERS),
+         settings().local_players > 1 ? " (a controller joins as the next player on its first press)" : "");
 }
 
 // ---------------------------------------------------------------- vibrations
-// Dernière valeur envoyée par le jeu pour chaque côté de la manette (0 gauche, 1 droite) : amplitude et fréquence des
-// bandes basse (≈ 160 Hz) et haute (≈ 320 Hz) de la vibration HD. Une manette à deux moteurs reçoit la bande basse sur
+// Dernière valeur envoyée par le jeu pour chaque joueur et chaque côté de sa manette (0 gauche, 1 droite) : amplitude et
+// fréquence des bandes basse (≈ 160 Hz) et haute (≈ 320 Hz) de la vibration HD. Une manette à deux moteurs reçoit la bande basse sur
 // son gros moteur (basse fréquence) et la bande haute sur le petit ; SDL fait de même avec les deux moteurs linéaires
 // de la manette Pro. Les fréquences exactes de la vibration HD ne passent pas : SDL n'en donne pas l'accès.
 std::mutex g_vib_lk;
-float g_vib[2][4] = {};
+float g_vib[HOST_MAX_PLAYERS][2][4] = {};
 uint64_t g_vib_n = 0;
 
 uint16_t amplitude(float a, bool lineaire) {
@@ -331,17 +359,28 @@ uint16_t amplitude(float a, bool lineaire) {
     return (uint16_t)std::min(65535.0f, v * 65535.0f * (float)settings().vibration / 100.0f);
 }
 
+// Joueur (0 à 3) que pilote la manette `cle` (« sdl:<id> », « xinput:<n> ») ; -1 : aucun (co-op local, pas encore
+// jointe). Défini avec le co-op local, plus bas.
+int joueur_de(const std::string& cle);
+
 void appliquer_vibrations(bool actif) {
-    float v[2][4];
+    float v[HOST_MAX_PLAYERS][2][4];
     {
         std::lock_guard<std::mutex> lk(g_vib_lk);
         memcpy(v, g_vib, sizeof v);
     }
     if (!actif || settings().vibration <= 0) memset(v, 0, sizeof v);   // fenêtre en arrière-plan : rien
-    const float bas = std::max(v[0][0], v[1][0]), haut = std::max(v[0][2], v[1][2]);
+    // bandes basse et haute du joueur de la manette `cle` (les deux côtés réunis) ; rien pour une manette sans joueur
+    auto bandes = [&](const std::string& cle, float* bas, float* haut) {
+        const int j = joueur_de(cle);
+        *bas = j < 0 ? 0.0f : std::max(v[j][0][0], v[j][1][0]);
+        *haut = j < 0 ? 0.0f : std::max(v[j][0][2], v[j][1][2]);
+    };
     const uint64_t t = GetTickCount64();
     if (g_sdl) {
         for (Pad& p : g_pads) {
+            float bas, haut;
+            bandes("sdl:" + std::to_string(p.id), &bas, &haut);
             const bool pro = p.type == sdl::TYPE_SWITCH_PRO;
             const uint16_t b = amplitude(bas, pro), h = amplitude(haut, pro);
             // renvoyée à chaque changement, et toutes les 150 ms tant qu'elle dure (durée 250 ms : elle s'arrête
@@ -354,12 +393,14 @@ void appliquer_vibrations(bool actif) {
         return;
     }
 #ifdef _WIN32
-    static uint16_t avant[2] = {0, 0};
-    if (g_xset) {
+    static uint16_t avant[XUSER_MAX_COUNT][2] = {};
+    for (DWORD n = 0; g_xset && n < XUSER_MAX_COUNT; n++) {
+        float bas, haut;
+        bandes("xinput:" + std::to_string(n), &bas, &haut);
         XINPUT_VIBRATION x{amplitude(bas, false), amplitude(haut, false)};
-        if (x.wLeftMotorSpeed != avant[0] || x.wRightMotorSpeed != avant[1]) {
-            g_xset(0, &x);
-            avant[0] = x.wLeftMotorSpeed, avant[1] = x.wRightMotorSpeed;
+        if (x.wLeftMotorSpeed != avant[n][0] || x.wRightMotorSpeed != avant[n][1]) {
+            g_xset(n, &x);
+            avant[n][0] = x.wLeftMotorSpeed, avant[n][1] = x.wRightMotorSpeed;
         }
     }
 #endif
@@ -577,19 +618,454 @@ void input_record(uint64_t ms, uint64_t buttons) {
 
 }  // namespace
 
-void host_set_vibration(int side, float amp_low, float freq_low, float amp_high, float freq_high) {
-    if (side < 0 || side > 1) return;
+void host_set_vibration(int player, int side, float amp_low, float freq_low, float amp_high, float freq_high) {
+    if (player < 0 || player >= HOST_MAX_PLAYERS || side < 0 || side > 1) return;
     std::lock_guard<std::mutex> lk(g_vib_lk);
-    g_vib[side][0] = std::isfinite(amp_low) ? amp_low : 0.0f;
-    g_vib[side][1] = freq_low;
-    g_vib[side][2] = std::isfinite(amp_high) ? amp_high : 0.0f;
-    g_vib[side][3] = freq_high;
+    float* v = g_vib[player][side];
+    v[0] = std::isfinite(amp_low) ? amp_low : 0.0f;
+    v[1] = freq_low;
+    v[2] = std::isfinite(amp_high) ? amp_high : 0.0f;
+    v[3] = freq_high;
     // la première valeur reçue est notée ; RECOMP_INPUT_LOG=1 : les 20 premières
     static const bool log = getenv("RECOMP_INPUT_LOG") != nullptr;
     if (g_vib_n++ < 20 && (log || g_vib_n == 1))
-        HLOG("input", "rumble %s: low %.2f at %.0f Hz, high %.2f at %.0f Hz%s", side ? "right" : "left", amp_low,
-             freq_low, amp_high, freq_high, g_vib_n == 1 && !log ? " (first value from the game)" : "");
+        HLOG("input", "rumble player %d %s: low %.2f at %.0f Hz, high %.2f at %.0f Hz%s", player + 1,
+             side ? "right" : "left", amp_low, freq_low, amp_high, freq_high,
+             g_vib_n == 1 && !log ? " (first value from the game)" : "");
 }
+
+namespace {
+
+// ---------------------------------------------------------------- co-op local
+// Joueurs (réglage local_players, 1 à 4 ; 4 par défaut), comme sur la console : une manette branchée attend un appui,
+// puis rejoint comme le plus petit joueur libre et le garde tant qu'elle reste branchée (la première à appuyer est le
+// joueur 1). Le clavier pilote toujours le joueur 1. Tant qu'aucune manette ne tient le joueur 1, toutes celles qui
+// ne tiennent pas un autre joueur le pilotent, tout de suite (comme avant : rien ne se perd au premier appui, ni
+// après le débranchement de sa manette). L'appui qui fait rejoindre les joueurs 2 à 4 ne passe au jeu qu'une fois tous
+// les boutons relâchés. Une manette qui appuie sur
+// la même chose qu'une manette déjà jointe, au même moment (MIROIR_MS), est la même manette vue deux fois (Steam Input,
+// DS4Windows) : elle ne rejoint pas. local_players = 1 : toutes les manettes pilotent le joueur 1, personne ne rejoint
+// (comportement d'avant le co-op local). Fait comme kart-recomp (host/services/gamepads_sdl.cpp), qui joue de même le
+// multijoueur local de son jeu.
+constexpr uint64_t MIROIR_MS = 50;
+
+struct Source {           // une manette lue à ce tour
+    std::string cle;      // « sdl:<id> » ou « xinput:<n> » : stable tant qu'elle reste branchée
+    std::string ident;    // identité partagée avec le launcher (Pad::ident ; vide en XInput)
+    std::string nom;
+    HostPad etat;         // boutons (réglages pad_… appliqués) et sticks ; vide sans le focus
+    uint32_t brut = 0;    // entrées par position (un bit par Settings::P_*), pour le menu en jeu
+    int32_t brut_lx = 0, brut_ly = 0;
+    sdl::Gamepad* g = nullptr;
+};
+struct Place {             // un joueur tenu par une manette (cle vide : libre)
+    std::string cle, nom;
+    bool retenu = false;   // l'appui qui l'a fait rejoindre, pas encore relâché
+    // identité de la manette de ce joueur, gardée quand elle est débranchée (recomp.ini, player1_controller…, partagé
+    // avec le launcher) : rebranchée, elle reprend son joueur sans appui ; vide : joueur libre
+    std::string ident;
+};
+struct Appui {             // dernier appui d'une manette
+    uint64_t boutons = 0, appuyes = 0, t = 0;
+    bool attente = false;  // appui d'une manette sans joueur, à examiner MIROIR_MS plus tard
+    int voyant = -1;       // joueur montré par le voyant de la manette (-1 : aucun)
+};
+
+std::mutex g_places_lk;    // g_places, g_partis et g_joueurs : lus aussi par les fils du jeu (svc_hid.cpp) et le menu
+Place g_places[HOST_MAX_PLAYERS];
+// manettes renvoyées (DisconnectNpad du jeu, menu en jeu) : rejoignent à un nouvel appui, une fois relâchées
+std::vector<std::string> g_partis;
+std::map<std::string, Appui> g_appuis;
+HostPad g_joueurs[HOST_MAX_PLAYERS];   // état des joueurs 2 à 4 (le joueur 1 est rendu par host_poll_input)
+std::vector<std::string> g_vues;       // manettes du tour précédent (annonce d'une manette branchée)
+std::atomic<int> g_nb_manettes{0};     // manettes branchées (menu en jeu)
+// Manettes des joueurs gardées dans recomp.ini (player1_controller…, section [players]), comme le launcher
+// (launcher/manette.cpp) : lues au premier tour ; chaque manette reprend son joueur dès qu'elle est vue, sans appui.
+// Pendant GARDE_MS (le temps que SDL voie toutes les manettes), le joueur d'une manette pas encore vue n'est pris par
+// aucune autre ; ensuite, une manette qui rejoint prend d'abord un joueur sans manette gardée, sinon celui d'une manette
+// gardée mais débranchée. RECOMP_PLAYERS (identités séparées par « | ») passe devant recomp.ini, pour les essais.
+constexpr uint64_t GARDE_MS = 3000;
+uint64_t g_garde_fin = 0;
+std::string g_ecrites[HOST_MAX_PLAYERS];   // manettes des joueurs telles qu'écrites dans recomp.ini
+
+int nb_joueurs() { return std::clamp(settings().local_players, 1, HOST_MAX_PLAYERS); }
+
+void memoire_lire(uint64_t t) {
+    g_garde_fin = t + GARDE_MS;
+    std::string v[HOST_MAX_PLAYERS];
+    const char* e = getenv("RECOMP_PLAYERS");
+    if (e && *e) {
+        std::string s = e;
+        for (int i = 0; i < HOST_MAX_PLAYERS && !s.empty(); i++) {
+            const size_t k = s.find('|');
+            v[i] = s.substr(0, k);
+            s = k == std::string::npos ? std::string() : s.substr(k + 1);
+        }
+    } else {
+        for (int i = 0; i < HOST_MAX_PLAYERS; i++) v[i] = settings().players[i];
+    }
+    for (int i = 0; i < HOST_MAX_PLAYERS; i++) {
+        g_places[i].ident = v[i];
+        g_ecrites[i] = settings().players[i];   // ce que recomp.ini contient (RECOMP_PLAYERS y est donc écrit)
+        if (!v[i].empty()) HLOG("input", "player %d: controller %s remembered%s", i + 1, v[i].c_str(), e && *e ? " (RECOMP_PLAYERS)" : "");
+    }
+}
+
+// Un joueur perd sa manette (g_places_lk tenu) : elle rejoint à son prochain appui, une fois relâchée ; le joueur
+// l'oublie
+void liberer(int j, const char* pourquoi) {
+    Place& pl = g_places[j];
+    pl.ident.clear();
+    if (pl.cle.empty()) return;
+    HLOG("input", "player %d left (%s): %s joins again on its next press", j + 1, pourquoi, pl.nom.c_str());
+    menu::annonce(menu::AN_PARTI, j, pl.nom);
+    g_partis.push_back(pl.cle);
+    pl = Place{};
+}
+void echanger(int a, int b, const char* qui) {
+    if (a < 0 || b < 0 || a >= HOST_MAX_PLAYERS || b >= HOST_MAX_PLAYERS || a == b) return;
+    std::swap(g_places[a], g_places[b]);
+    g_places[a].retenu = g_places[b].retenu = false;
+    HLOG("input", "players %d and %d swapped by %s: %s, %s", a + 1, b + 1, qui,
+         g_places[a].cle.empty() ? "no controller" : g_places[a].nom.c_str(),
+         g_places[b].cle.empty() ? "no controller" : g_places[b].nom.c_str());
+}
+
+int joueur_de(const std::string& cle) {
+    if (nb_joueurs() == 1) return 0;
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    for (int i = 0; i < HOST_MAX_PLAYERS; i++)
+        if (g_places[i].cle == cle) return i;
+    return -1;
+}
+
+void voyant(sdl::Gamepad* g, int joueur) {   // numéro du joueur sur la manette (-1 : éteint)
+    if (g && sdl::SetGamepadPlayerIndex) sdl::SetGamepadPlayerIndex(g, joueur);
+}
+
+// Manettes branchées. Sans le focus (et sans RECOMP_BACKGROUND_INPUT), elles restent listées, état vide : un joueur ne
+// perd pas sa place quand la fenêtre passe en arrière-plan.
+std::vector<Source> lire_sources(bool lire) {
+    std::vector<Source> v;
+    if (g_sdl) {
+        static int tour = 0;
+#ifdef _WIN32
+        sdl::PumpEvents();
+#endif   // (Linux : les événements de SDL sont traités par le fil principal, present.cpp)
+        if (++tour % 30 == 0) suivre_pads();
+        sdl::UpdateGamepads();
+        for (Pad& pd : g_pads) {
+            Source s;
+            s.cle = "sdl:" + std::to_string(pd.id);
+            s.ident = pd.ident;
+            s.nom = pd.nom;
+            s.g = pd.g;
+            s.etat.xinput = true;
+            if (lire) {
+                // chaque bouton de la Switch : l'entrée choisie (settings().pad ; par défaut, la disposition par position)
+                for (int i = 0; i < Settings::PAD_NB; i++)
+                    if (entree_sdl(pd.g, settings().pad[i])) s.etat.buttons |= kBoutons[i];
+                for (int e = Settings::P_SUD; e < Settings::P_NB; e++)
+                    if (entree_sdl(pd.g, e)) s.brut |= 1u << e;
+                // SDL : y positif vers le bas ; Switch : vers le haut
+                auto ax = [&](int a, bool inv, int32_t dz) {
+                    int32_t x = sdl::GetGamepadAxis(pd.g, a);
+                    if (inv) x = -x;
+                    return dead(std::max(-STICK_MAX, std::min(STICK_MAX, x)), dz);
+                };
+                s.etat.lx = ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+                s.etat.ly = ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+                s.etat.rx = ax(sdl::RIGHTX, false, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+                s.etat.ry = ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+                s.brut_lx = s.etat.lx, s.brut_ly = s.etat.ly;
+            }
+            v.push_back(s);
+        }
+        return v;
+    }
+#ifdef _WIN32
+    // XInput (sans SDL3.dll) : les 4 emplacements ; un emplacement vide n'est réinterrogé que toutes les 2 s
+    // (XInputGetState sur un emplacement vide est lent)
+    static uint64_t prochain[XUSER_MAX_COUNT] = {};
+    const uint64_t t = GetTickCount64();
+    for (DWORD n = 0; g_xget && n < XUSER_MAX_COUNT; n++) {
+        if (t < prochain[n]) continue;
+        XINPUT_STATE st{};
+        if (g_xget(n, &st) != ERROR_SUCCESS) {
+            prochain[n] = t + 2000;
+            continue;
+        }
+        prochain[n] = 0;
+        Source s;
+        s.cle = "xinput:" + std::to_string(n);
+        s.nom = "XInput controller " + std::to_string(n + 1);
+        s.etat.xinput = true;
+        if (lire) {
+            const uint32_t e = entrees_xinput(st.Gamepad);   // mêmes réglages que les manettes SDL
+            for (int i = 0; i < Settings::PAD_NB; i++)
+                if (settings().pad[i] && (e >> settings().pad[i] & 1)) s.etat.buttons |= kBoutons[i];
+            s.etat.lx = dead(st.Gamepad.sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+            s.etat.ly = dead(st.Gamepad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+            s.etat.rx = dead(st.Gamepad.sThumbRX, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+            s.etat.ry = dead(st.Gamepad.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
+            s.brut = e;
+            s.brut_lx = s.etat.lx, s.brut_ly = s.etat.ly;
+        }
+        v.push_back(s);
+    }
+#else
+    (void)lire;
+#endif
+    return v;
+}
+
+// Les manettes de ce tour réparties entre les joueurs : `p1` reçoit celle du joueur 1 (toutes si local_players = 1),
+// g_joueurs celles des joueurs 2 à 4.
+void repartir(const std::vector<Source>& src, HostPad& p1, uint64_t t) {
+    auto mix = [](int32_t a, int32_t b) { return a ? a : b; };
+    auto ajouter = [&](HostPad& d, const HostPad& e) {
+        d.buttons |= e.buttons;
+        d.lx = mix(d.lx, e.lx), d.ly = mix(d.ly, e.ly), d.rx = mix(d.rx, e.rx), d.ry = mix(d.ry, e.ry);
+    };
+    auto trouver = [&](const std::string& cle) -> const Source* {
+        for (const Source& s : src)
+            if (s.cle == cle) return &s;
+        return nullptr;
+    };
+    const int n = nb_joueurs();
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    g_nb_manettes = (int)src.size();
+    for (HostPad& j : g_joueurs) j = HostPad{};
+    const bool premier = !g_garde_fin;
+    if (premier) memoire_lire(t);
+    if (n == 1) {   // (les manettes gardées le restent, pour quand le co-op revient)
+        for (const Source& s : src) ajouter(p1, s.etat);
+        for (Place& pl : g_places) pl.cle.clear(), pl.nom.clear(), pl.retenu = false;
+        g_appuis.clear();
+        g_vues.clear();
+        return;
+    }
+    auto tenu = [&](const std::string& cle) {
+        return std::any_of(std::begin(g_places), std::end(g_places), [&](const Place& pl) { return pl.cle == cle; });
+    };
+    // appuis : nouveaux boutons de chaque manette ; une manette sans joueur est examinée MIROIR_MS plus tard
+    for (auto it = g_appuis.begin(); it != g_appuis.end();)
+        it = trouver(it->first) ? std::next(it) : g_appuis.erase(it);
+    for (const Source& s : src) {
+        Appui& a = g_appuis[s.cle];
+        if (s.etat.buttons & ~a.boutons) {
+            a.appuyes = s.etat.buttons;
+            a.t = t;
+            a.attente = !tenu(s.cle);
+        }
+        a.boutons = s.etat.buttons;
+    }
+    // manettes débranchées : leur joueur est libre, mais la garde (elle le reprend rebranchée)
+    for (int i = 0; i < HOST_MAX_PLAYERS; i++) {
+        Place& pl = g_places[i];
+        if (pl.cle.empty() || trouver(pl.cle)) continue;
+        HLOG("input", "player %d left (%s disconnected; it takes the player back when plugged in again)", i + 1, pl.nom.c_str());
+        menu::annonce(menu::AN_PARTI, i, pl.nom);
+        pl.cle.clear(), pl.nom.clear(), pl.retenu = false;
+    }
+    // moins de joueurs (local_players baissé depuis le menu en jeu) : les joueurs en trop rendent leur manette
+    for (int i = n; i < HOST_MAX_PLAYERS; i++) liberer(i, "fewer local players");
+    // manettes gardées (recomp.ini, launcher, débranchées puis rebranchées) : reprennent leur joueur dès qu'elles sont vues
+    for (int i = 0; i < n; i++) {
+        Place& pl = g_places[i];
+        if (pl.ident.empty() || !pl.cle.empty()) continue;
+        for (const Source& s : src)
+            if (s.ident == pl.ident && !tenu(s.cle)) {
+                pl.cle = s.cle, pl.nom = s.nom, pl.retenu = false;
+                HLOG("input", "player %d: %s (remembered, no press needed)", i + 1, s.nom.c_str());
+                menu::annonce(menu::AN_REJOINT, i, s.nom);
+                g_appuis[s.cle].attente = false;
+                break;
+            }
+    }
+    const bool garde = t < g_garde_fin;
+    // manettes renvoyées par le jeu : rejoignent de nouveau une fois tous leurs boutons relâchés
+    g_partis.erase(std::remove_if(g_partis.begin(), g_partis.end(),
+                                  [&](const std::string& cle) {
+                                      const Source* s = trouver(cle);
+                                      return !s || s->etat.buttons == 0;
+                                  }),
+                   g_partis.end());
+    // la place du joueur dont `a` répète l'appui (même manette vue deux fois), ou null
+    auto copie_de = [&](const Appui& a) -> const Place* {
+        for (const Place& pl : g_places) {
+            if (pl.cle.empty()) continue;
+            const Appui& o = g_appuis[pl.cle];
+            const uint64_t ecart = a.t > o.t ? a.t - o.t : o.t - a.t;
+            if (o.appuyes == a.appuyes && ecart <= MIROIR_MS) return &pl;
+        }
+        return nullptr;
+    };
+    // manettes sans joueur : rejoignent, à leur appui, comme le plus petit joueur libre
+    for (const Source& s : src) {
+        Appui& a = g_appuis[s.cle];
+        if (!a.attente || t - a.t < MIROIR_MS) continue;
+        a.attente = false;
+        if (tenu(s.cle) || std::find(g_partis.begin(), g_partis.end(), s.cle) != g_partis.end()) continue;
+        // le plus petit joueur sans manette gardée ; à défaut (après GARDE_MS), celui d'une manette gardée débranchée. Le
+        // joueur 1 n'attend sa manette gardée que pendant GARDE_MS : ensuite, la première manette qui appuie le prend.
+        int libre = 0;
+        while (libre < n && (!g_places[libre].cle.empty() || (!g_places[libre].ident.empty() && (garde || libre > 0))))
+            libre++;
+        if (libre == n && !garde) {
+            libre = 0;
+            while (libre < n && !g_places[libre].cle.empty()) libre++;
+        }
+        if (libre == n) continue;
+        if (const Place* o = copie_de(a)) {
+            HLOG("input", "%s pressed with %s: the same controller twice (Steam Input?), not a new player",
+                 s.nom.c_str(), o->nom.c_str());
+            continue;
+        }
+        g_places[libre] = Place{s.cle, s.nom, libre > 0, s.ident};
+        HLOG("input", "player %d: %s", libre + 1, s.nom.c_str());
+        // annonce à l'écran : un joueur 2 à 4, ou le joueur 1 quand d'autres manettes sont branchées (seul, rien à dire)
+        if (libre > 0 || src.size() > 1) menu::annonce(menu::AN_REJOINT, libre, s.nom);
+    }
+    // voyants : le numéro de son joueur sur chaque manette, éteint sans joueur ; une manette branchée pendant la partie
+    // est annoncée quand un joueur peut encore la prendre
+    bool place_libre = false, quelquun = false;
+    for (int i = 0; i < n; i++) (g_places[i].cle.empty() ? place_libre : quelquun) = true;
+    for (const Source& s : src) {
+        Appui& a = g_appuis[s.cle];
+        int j = -1;
+        for (int i = 0; i < n; i++)
+            if (g_places[i].cle == s.cle) j = i;
+        if (j != a.voyant) voyant(s.g, j), a.voyant = j;
+        if (!premier && j < 0 && place_libre && quelquun && std::find(g_vues.begin(), g_vues.end(), s.cle) == g_vues.end())
+            menu::annonce(menu::AN_BRANCHEE, -1, s.nom);
+    }
+    g_vues.clear();
+    for (const Source& s : src) g_vues.push_back(s.cle);
+    if (g_places[0].cle.empty())   // joueur 1 sans manette : toutes les manettes sans joueur le pilotent
+        for (const Source& s : src)
+            if (!tenu(s.cle)) ajouter(p1, s.etat);
+    for (int i = 0; i < n; i++) {
+        Place& pl = g_places[i];
+        const Source* s = pl.cle.empty() ? nullptr : trouver(pl.cle);
+        if (!s) continue;
+        if (pl.retenu && s->etat.buttons == 0) pl.retenu = false;
+        if (pl.retenu) continue;
+        HostPad& d = i == 0 ? p1 : g_joueurs[i];
+        HostPad e = s->etat;   // boutons de la manette de ce joueur (p2_pad_… ; lire_sources a appliqué ceux du joueur 1)
+        e.buttons = boutons_de(s->brut, pad_de(settings(), i));
+        ajouter(d, e);
+        d.xinput = true;
+        if (i > 0) d.buttons |= stick_dirs(d.lx, d.ly, BTN_LS_LEFT) | stick_dirs(d.rx, d.ry, BTN_RS_LEFT);
+    }
+}
+
+// Manettes des joueurs changées (rejointe, échangée, rendue) : écrites dans recomp.ini (player1_controller…), où le
+// launcher les relit à la fin de la partie (launcher/lanceur.cpp, reglages_lire). Une manette XInput n'a pas
+// d'identité : son joueur s'écrit libre.
+void memoire_ecrire() {
+    std::vector<std::pair<std::string, std::string>> cles;
+    {
+        std::lock_guard<std::mutex> lk(g_places_lk);
+        if (!g_garde_fin) return;
+        for (int i = 0; i < HOST_MAX_PLAYERS; i++)
+            if (g_places[i].ident != g_ecrites[i]) {
+                g_ecrites[i] = g_places[i].ident;
+                cles.push_back({cle_joueur(i), g_ecrites[i]});
+            }
+    }
+    if (cles.empty()) return;
+    const bool ok = settings_enregistrer(cles);
+    HLOG("input", "players' controllers %s recomp.ini (%d change(s))", ok ? "written to" : "could NOT be written to", (int)cles.size());
+}
+
+}  // namespace
+
+// stick droit du joueur 1 au dernier host_poll_input (clavier et manettes compris), pour sa visée au stick
+std::atomic<int32_t> g_p1_rx{0}, g_p1_ry{0};
+
+bool host_player_aim(int player, int32_t* rx, int32_t* ry) {
+    if (player == 0) {
+        *rx = g_p1_rx.load(std::memory_order_relaxed), *ry = g_p1_ry.load(std::memory_order_relaxed);
+        return true;
+    }
+    HostPad p;
+    if (!host_player_input(player, &p)) return false;
+    *rx = p.rx, *ry = p.ry;
+    return true;
+}
+
+bool host_player_input(int player, HostPad* out) {
+    if (player < 1 || player >= HOST_MAX_PLAYERS) return false;
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    if (g_places[player].cle.empty()) return false;
+    *out = g_joueurs[player];
+    return true;
+}
+
+int host_players_connected() {
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    int n = 1;
+    while (n < nb_joueurs() && !g_places[n].cle.empty()) n++;
+    return n;
+}
+
+bool host_players_compact() {
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    bool change = false;
+    const int n = nb_joueurs();
+    for (int i = 1; i < n; i++) {
+        if (!g_places[i].cle.empty()) continue;
+        for (int k = i + 1; k < n; k++)
+            if (!g_places[k].cle.empty()) {
+                HLOG("input", "player %d becomes player %d (the controller applet numbers the players in order): %s", k + 1,
+                     i + 1, g_places[k].nom.c_str());
+                std::swap(g_places[i], g_places[k]);
+                change = true;
+                break;
+            }
+    }
+    return change;
+}
+
+void host_player_leave(int player) {
+    if (player < 1 || player >= HOST_MAX_PLAYERS) return;
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    liberer(player, "the game disconnected it");
+}
+
+void host_player_swap(int a, int b) {
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    echanger(a, b, "the game");
+}
+
+// ---- joueurs pour le menu en jeu (menu.h, espace hote) : page Joueurs
+namespace menu {
+namespace hote {
+std::vector<std::string> joueurs() {
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    std::vector<std::string> v;
+    for (int i = 0; i < nb_joueurs(); i++) v.push_back(g_places[i].nom);
+    return v;
+}
+std::vector<bool> joueurs_gardes() {
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    std::vector<bool> v;
+    for (int i = 0; i < nb_joueurs(); i++) v.push_back(g_places[i].cle.empty() && !g_places[i].ident.empty());
+    return v;
+}
+int manettes() { return g_nb_manettes.load(); }
+void joueur_liberer(int j) {
+    if (j < 0 || j >= HOST_MAX_PLAYERS) return;
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    liberer(j, "released from the in-game menu");
+}
+void joueurs_echanger(int a, int b) {
+    std::lock_guard<std::mutex> lk(g_places_lk);
+    echanger(a, b, "the in-game menu");
+}
+}  // namespace hote
+}  // namespace menu
 
 HostPad host_poll_input() {
     std::call_once(g_once, init);
@@ -622,70 +1098,46 @@ HostPad host_poll_input() {
         p.rx = axis(actif[Settings::K_RS_LEFT], actif[Settings::K_RS_RIGHT]);
         p.ry = axis(actif[Settings::K_RS_DOWN], actif[Settings::K_RS_UP]);
     }
-    // Manette XInput lue seulement quand la fenêtre du jeu est active, comme le clavier : sinon une partie
-    // jouée ailleurs avec la même manette pilotait aussi le jeu (le 2026-11-09, 17 appuis sur Start =
-    // « + » pendant un test en arrière-plan avaient mis la cinématique en pause).
-    // RECOMP_BACKGROUND_INPUT=1 : manette lue même sans le focus (ancien comportement).
+    // Manettes lues seulement quand la fenêtre du jeu est active, comme le clavier : sinon une partie jouée ailleurs
+    // avec la même manette pilotait aussi le jeu (le 2026-11-09, 17 appuis sur Start = « + » pendant un test en
+    // arrière-plan avaient mis la cinématique en pause).
+    // RECOMP_BACKGROUND_INPUT=1 : manettes lues même sans le focus (ancien comportement).
     static const bool background = getenv("RECOMP_BACKGROUND_INPUT") != nullptr;
     const bool lire = background || gfx_window_focused();
     auto mix = [](int32_t a, int32_t b) { return a ? a : b; };   // le clavier prime
-    // pour le menu en jeu (menu.h) : entrées des manettes par position (un bit par Settings::P_*), sans les réglages du
-    // joueur, et stick gauche de la première manette qui le penche
+    const std::vector<Source> sources = lire_sources(lire);
+    // pour le menu en jeu (menu.h) : entrées de toutes les manettes par position (un bit par Settings::P_*), sans les
+    // réglages du joueur, et stick gauche de la première manette qui le penche
     uint32_t brut = 0;
     int32_t brut_lx = 0, brut_ly = 0;
-    if (g_sdl) {
-        static int tour = 0;
-#ifdef _WIN32
-        sdl::PumpEvents();
-#endif   // (Linux : les événements de SDL sont traités par le fil principal, present.cpp)
-        if (++tour % 30 == 0) suivre_pads();
-        sdl::UpdateGamepads();
-        for (Pad& pd : g_pads) {
-            if (!lire) break;
-            p.xinput = true;
-            // chaque bouton de la Switch : l'entrée choisie (settings().pad ; par défaut, la disposition par position)
-            for (int i = 0; i < Settings::PAD_NB; i++)
-                if (entree_sdl(pd.g, settings().pad[i])) p.buttons |= kBoutons[i];
-            for (int e = Settings::P_SUD; e < Settings::P_NB; e++)
-                if (entree_sdl(pd.g, e)) brut |= 1u << e;
-            // SDL : y positif vers le bas ; Switch : vers le haut
-            auto ax = [&](int a, bool inv, int32_t dz) {
-                int32_t v = sdl::GetGamepadAxis(pd.g, a);
-                if (inv) v = -v;
-                return dead(std::max(-STICK_MAX, std::min(STICK_MAX, v)), dz);
-            };
-            p.lx = mix(p.lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            p.ly = mix(p.ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            p.rx = mix(p.rx, ax(sdl::RIGHTX, false, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
-            p.ry = mix(p.ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
-            brut_lx = mix(brut_lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            brut_ly = mix(brut_ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-        }
-    }
-    appliquer_vibrations(lire && !menu::ouvert());   // pas de vibrations pendant que le menu en jeu est ouvert
-#ifdef _WIN32
-    XINPUT_STATE st{};
-    if (!g_sdl && g_xget && lire && g_xget(0, &st) == ERROR_SUCCESS) {
+    for (const Source& s : sources) {
         p.xinput = true;
-        const uint32_t e = entrees_xinput(st.Gamepad);   // mêmes réglages que les manettes SDL
-        for (int i = 0; i < Settings::PAD_NB; i++)
-            if (settings().pad[i] && (e >> settings().pad[i] & 1)) p.buttons |= kBoutons[i];
-        p.lx = mix(p.lx, dead(st.Gamepad.sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-        p.ly = mix(p.ly, dead(st.Gamepad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-        p.rx = mix(p.rx, dead(st.Gamepad.sThumbRX, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
-        p.ry = mix(p.ry, dead(st.Gamepad.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
-        brut = e;
-        brut_lx = dead(st.Gamepad.sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
-        brut_ly = dead(st.Gamepad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+        brut |= s.brut;
+        brut_lx = mix(brut_lx, s.brut_lx), brut_ly = mix(brut_ly, s.brut_ly);
     }
-#endif
+    HostPad p1;
+    repartir(sources, p1, GetTickCount64());
+    memoire_ecrire();
+    p.buttons |= p1.buttons;
+    p.lx = mix(p.lx, p1.lx), p.ly = mix(p.ly, p1.ly), p.rx = mix(p.rx, p1.rx), p.ry = mix(p.ry, p1.ry);
+    appliquer_vibrations(lire && !menu::ouvert());   // pas de vibrations pendant que le menu en jeu est ouvert
     // Menu en jeu : il lit la manette lui-même (le clavier lui vient de la fenêtre) ; ouvert, le jeu ne reçoit rien, et
     // rien non plus juste après sa fermeture tant qu'un bouton reste appuyé (celui qui l'a fermé ne passe pas au jeu).
     menu::manette(brut, brut_lx, brut_ly);
+    {   // entrées de la manette de chaque joueur (page Manette du menu : le bouton d'un joueur se prend sur la sienne)
+        uint32_t bj[HOST_MAX_PLAYERS] = {};
+        std::lock_guard<std::mutex> lk(g_places_lk);
+        for (int i = 0; i < HOST_MAX_PLAYERS; i++)
+            for (const Source& s : sources)
+                if (!g_places[i].cle.empty() && s.cle == g_places[i].cle) bj[i] = s.brut;
+        menu::manettes_joueurs(bj);
+    }
     if (menu::masquer((p.buttons & 0xFFFF) == 0)) {
         const bool branchee = p.xinput;
         p = HostPad{};
         p.xinput = branchee;
+        std::lock_guard<std::mutex> lk(g_places_lk);   // les joueurs 2 à 4 non plus
+        for (HostPad& j : g_joueurs) j.buttons = 0, j.lx = j.ly = j.rx = j.ry = 0;
     }
     // diagnostic : RECOMP_AUTOPRESS=1 appuie sur A 100 ms toutes les 2 s (tests sans écran) ;
     // RECOMP_AUTOPRESS_UNTIL=s : seulement pendant les s premières secondes (écran titre), le jeu se
@@ -704,6 +1156,7 @@ HostPad host_poll_input() {
     if (!p.lx && !p.ly) p.lx = axis(dir(BTN_LS_LEFT, 0), dir(BTN_LS_LEFT, 2)), p.ly = axis(dir(BTN_LS_LEFT, 3), dir(BTN_LS_LEFT, 1));
     if (!p.rx && !p.ry) p.rx = axis(dir(BTN_RS_LEFT, 0), dir(BTN_RS_LEFT, 2)), p.ry = axis(dir(BTN_RS_LEFT, 3), dir(BTN_RS_LEFT, 1));
     p.buttons |= stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT);
+    g_p1_rx.store(p.rx, std::memory_order_relaxed), g_p1_ry.store(p.ry, std::memory_order_relaxed);
     return p;
 }
 

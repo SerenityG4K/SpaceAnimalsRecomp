@@ -32,10 +32,35 @@ struct HostPad {
     int32_t lx = 0, ly = 0, rx = 0, ry = 0;
     bool xinput = false;   // une manette XInput est branchée
 };
-HostPad host_poll_input();
-// Vibration envoyée par le jeu (svc_hid.cpp, nn::hid::SendVibrationValue) pour un côté de la manette (0 gauche,
-// 1 droite) : amplitudes 0..1 et fréquences (Hz) des bandes basse et haute ; appliquée par input.cpp à 60 Hz.
-void host_set_vibration(int side, float amp_low, float freq_low, float amp_high, float freq_high);
+HostPad host_poll_input();   // joueur 1 : clavier et première manette jointe (toutes si local_players = 1)
+// Co-op local (input.cpp, réglage local_players) : jusqu'à 4 joueurs, une manette chacun ; une manette rejoint, à son
+// premier appui, comme le plus petit joueur libre. Joueurs 2 à 4 (player 1 à 3) : état lu par le dernier
+// host_poll_input ; faux tant qu'aucune manette ne tient ce joueur.
+constexpr int HOST_MAX_PLAYERS = 4;
+bool host_player_input(int player, HostPad* out);
+// Stick droit d'un joueur (0 à 3) au dernier host_poll_input, ±32767, haut = +y ; faux sans manette (joueurs 2 à 4).
+// Campagne en co-op : l'artilleur vise avec, à la place du capteur souris de son Joy-Con 2 (hle_kbm.cpp).
+bool host_player_aim(int player, int32_t* rx, int32_t* ry);
+// Style de Npad présenté au jeu pour un joueur (0 à 3 ; svc_hid.cpp) : bits nn::hid::NpadStyleSet (0 : déconnecté)
+uint32_t hid_npad_style(int player);
+// Campagne en co-op (hle_kbm.cpp) : le joueur dont le Joy-Con est posé comme une souris est l'artilleur, les autres
+// pilotent ; coop_roles, à chaque lecture des manettes, passe la souris au joueur qui tient son stick droit penché
+bool coop_artilleur(int player);
+void coop_roles();
+// Joueurs connectés pour l'applet « manettes » (nn::hid::ShowControllerSupport) : le joueur 1 (le clavier le pilote
+// sans manette), puis les joueurs 2 à 4 tenus à la suite.
+int host_players_connected();
+// La manette du joueur `player` (1 à 3) le quitte (nn::hid DisconnectNpad) ; elle rejoint à son prochain appui.
+void host_player_leave(int player);
+// Le jeu échange les manettes de deux joueurs (0 à 3 ; nn::hid SwapNpadAssignment) : chacun prend la manette de l'autre.
+void host_player_swap(int a, int b);
+// Applet « manettes » (svc_hid.cpp) : comme celle de la console, elle numérote les joueurs à la suite (joueurs 1 et 4 →
+// 1 et 2) ; vrai si un joueur a changé de numéro.
+bool host_players_compact();
+// Vibration envoyée par le jeu (svc_hid.cpp, nn::hid::SendVibrationValue) pour un côté de la manette d'un joueur
+// (0 à 3 ; côté 0 gauche, 1 droite) : amplitudes 0..1 et fréquences (Hz) des bandes basse et haute ; appliquée par
+// input.cpp à 60 Hz.
+void host_set_vibration(int player, int side, float amp_low, float freq_low, float amp_high, float freq_high);
 // Souris du jeu (hle_kbm.cpp, réglage mouse_keyboard) : Raw Input enregistré à la création de la fenêtre ; messages de la
 // fenêtre qui la concernent (vrai : traité, *res est la réponse) ; boutons de la souris appuyés pendant la capture
 // (bits Settings::M_GAUCHE…, 0 hors capture), que input.cpp change en boutons de la manette.

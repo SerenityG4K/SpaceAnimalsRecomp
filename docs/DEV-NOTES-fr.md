@@ -4106,3 +4106,128 @@ partie.
   (les lignes « fps » du journal suffisent).
 - **Pas essayé** : le menu vu à l'écran avec ces adaptations, la manette (menu, launcher, questions), le mode souris
   avec le menu ouvert, le menu sous Linux au clavier ou à la manette, le .deb installé, une carte AMD, Wayland.
+
+## Co-op local : une manette par joueur, Npad No2 à No4 (2026-12-07 ; pas publié)
+
+Avant, toutes les manettes de l'hôte et le clavier étaient réunis dans le joueur 1 (Npad No1) ; le multijoueur local
+du jeu (issue n° 72 : l'écran « nombre de joueurs » tourne en boucle) ne voyait jamais de deuxième joueur. Fait comme
+kart-recomp (`host/services/gamepads_sdl.cpp`, `hid.cpp`, `overrides.cpp`), qui joue de même l'écran partagé local de
+son jeu.
+
+- **Qui est qui** (`input.cpp`, `repartir`) : une manette (SDL `sdl:<id>`, ou emplacement XInput `xinput:<n>` sans
+  SDL3.dll) rejoint à son premier appui comme le plus petit joueur libre et le garde tant qu'elle reste branchée. Le
+  joueur 1 garde la fusion de `host_poll_input()` : clavier, boutons de la souris (mode souris) et sa manette en même
+  temps ; tant qu'aucune manette ne le tient, toutes celles qui ne tiennent pas un autre joueur le pilotent tout de
+  suite (rien de perdu au premier appui, ni après le débranchement de sa manette). L'appui qui fait rejoindre les
+  joueurs 2 à 4 est retenu jusqu'au relâchement. Un appui identique à celui d'une manette jointe à moins de 50 ms est
+  la même manette vue deux fois (Steam Input) : elle ne rejoint pas. `local_players` (recomp.ini,
+  `RECOMP_LOCAL_PLAYERS`, 1 à 4, 4 par défaut) : 1 rend l'ancienne fusion.
+- **Npad** (`svc_hid.cpp`) : les joueurs 2 à 4 sont les Npad No2 à No4 tant qu'une manette les tient, en manette Pro,
+  ou en paire de Joy-Con quand le jeu n'accepte que ce style (`style_autres` ; le jeu refuse sans rien dire un autre
+  style, voir le mode souris) ; leurs numéros d'échantillon restent consécutifs à travers une déconnexion (le SDK
+  l'exige). Un joueur déconnecté : style 0, type de périphérique 0 et un dernier état sans attribut. La commande 106
+  (AcquireNpadStyleSetUpdateEventHandle) a maintenant son propre événement, signalé à chaque changement.
+- **Demandes du jeu** : `DisconnectNpad` (107) renvoie la manette de ce joueur jusqu'à son prochain appui ;
+  `SwapNpadAssignment` (125) échange les manettes de deux joueurs ; `nn::hid::ShowControllerSupport` (l'applet de
+  bibliothèque « manettes », sans service ici) est remplacée par une fonction native qui répond avec les joueurs
+  connectés (le joueur 1, puis les joueurs 2 à 4 tenus à la suite), au plus `player_count_max`, Npad No1 choisi.
+- **Vibrations** : la poignée de `SendVibrationValue` porte le Npad (octet 1 ; 0x20 portable = joueur 1) : chaque
+  joueur vibre sur sa manette. Les manettes SDL montrent leur numéro de joueur (`SDL_SetGamepadPlayerIndex`, facultative).
+- **Essai** : `verif/essai_coop.py` (étape `coop` du vérificateur) compile `verif/essai_coop.cpp`, qui inclut
+  `input.cpp` et `svc_hid.cpp` tels quels, avec de fausses manettes SDL et des bouchons du noyau : rejoindre, appui
+  retenu, doubles, vibrations, DisconnectNpad, échange, débranchement, clavier/souris et manette ensemble au joueur 1,
+  Npad No2 dans la mémoire partagée, applet « manettes », `local_players = 1`.
+- **Vu dans le jeu** (copie v131072, deux manettes Xbox One, 2026-12-07) : le co-op à 2 joueurs démarre et se joue en
+  écran partagé. Le joueur 2 est accepté comme manette Pro (FullKey), et le jeu passe par cet export pour
+  ShowControllerSupport (`controller applet …, 2 to 2 players: 2`) : l'écran « Nombre de joueurs » avance.
+- **Joueurs montrés et choisis** (demandé après le premier essai : les joueurs n'avaient aucun retour) :
+  - Dans le jeu (`menu.cpp`) : un court message en bas à gauche quand un joueur rejoint ou part, et quand une manette
+    sans joueur est branchée (`menu::annonce`, appelée par `input.cpp` sous `g_places_lk`). F1 › Contrôles a
+    « Joueurs en local » (vaut tout de suite : `repartir` libère les joueurs au-delà du nouveau nombre) et une page
+    « Joueurs » : Gauche/Droite échange deux joueurs, Entrée rend une manette (elle rejoint à son prochain
+    appui), « Tout rendre » laisse les joueurs appuyer de nouveau dans l'ordre voulu. Les voyants des manettes suivent
+    leur joueur à chaque image.
+  - Dans le launcher (`manette.cpp`, `dessin.cpp`) : la même règle pour rejoindre tant que le launcher lit les manettes,
+    la carte JOUEURS de l'accueil, et un onglet Joueurs sur la page Contrôles (nombre, échange, rendre). L'appui qui fait
+    rejoindre les joueurs 2 à 4 ne mène pas le launcher.
+  - Le launcher et le jeu partagent les joueurs par `recomp.ini` (deuxième demande : « le launcher ne connaît pas les
+    changements de place des manettes dans le jeu ») : `player1_controller` … `player4_controller`, section `[players]`,
+    une identité de manette par joueur (vide : libre). L'identité est `SDL_GetGamepadPath`, ou le nom et son rang parmi
+    les manettes de ce nom quand SDL ne donne pas de chemin ; les deux la calculent de la même façon. Les deux écrivent
+    ces clés dès qu'un joueur change de manette (`input.cpp`, `memoire_ecrire` après chaque lecture ; `manette.cpp`, par
+    `reglages_ecrire`), et le launcher les relit à la fin de la partie (`WM_JEU_FINI`, `reglages_lire`). Une manette
+    débranchée garde son joueur (`Place::ident`) et le reprend sans appui ; la rendre l'oublie. Une manette qui rejoint
+    prend le plus petit joueur sans manette gardée, sinon celui d'une manette gardée débranchée ; pendant les 3
+    premières secondes de la partie (`GARDE_MS`, le temps que SDL liste les manettes), le joueur d'une manette gardée
+    l'attend. Le joueur 1 ne l'attend pas ensuite : la première manette qui appuie le prend. `RECOMP_PLAYERS`
+    (identités séparées par `|`) passe toujours devant le fichier, pour les essais.
+  - Boutons par joueur (même demande : « pouvoir régler chaque manette, et qu'elle dise à quel joueur elle est ») :
+    `pad_…` pour le joueur 1, `p2_pad_…` à `p4_pad_…` pour les joueurs 2 à 4 (`Settings::pad_joueurs`, `pad_de`), la
+    disposition par défaut tant qu'ils n'ont rien changé. `input.cpp` les applique une fois les joueurs connus, d'après
+    les entrées par position de chaque manette (`Source::brut`, `boutons_de`). L'onglet Manette du launcher a un
+    bandeau du joueur en haut (« P2 · JOUEUR 2 · Xbox Controller », ‹ › ou un clic pour une liste) ; le dessin, ses
+    boutons appuyés et l'attente d'un appui suivent la manette de ce joueur (`EtatManettes::montree`). F1 › Contrôles ›
+    Manette a la même ligne « Joueur » en tête.
+  - Mêmes noms des deux côtés, comme le recomp de Mario Kart World (un seul fichier de réglages écrit par le launcher et
+    le menu F1, mêmes noms d'onglets et de pages) : Contrôles › Clavier, Manette, Joueurs. Les pages du jeu étaient
+    « Boutons de la manette », « Touches du clavier » et « Joueurs et manettes ».
+
+**Campagne en co-op : pilote et artilleur (2026-12-07).** Le co-op local de la campagne (« Co-op : local ») n'est pas
+un écran partagé : un joueur pilote, l'autre est artilleur, et sur la console chacun tient un Joy-Con 2 seul,
+l'artilleur visant avec son capteur souris (page d'explication du jeu). Le jeu n'accepte alors que des Joy-Con 2 seuls
+(`SetSupportedNpadStyleSet 0x6000`, styles 13 et 14), et `ShowControllerSupport` demande 2 joueurs (demande
+`02 02 00 01`). Le joueur 2 était présenté en manette Pro, refusée sans rien dire : le jeu comptait 1 joueur et
+rouvrait l'écran des manettes toutes les 3 s.
+- `svc_hid.cpp` : quand seuls les Joy-Con 2 seuls sont acceptés (ni manette Pro ni paire), les joueurs 1 et 3 sont
+  présentés en Joy-Con 2 gauche, 2 et 4 en droit (`style_seul`), leur état écrit dans les LIFO JoyLeft et JoyRight
+  (+0xa18 et +0xd68, après JoyDual) avec le type de périphérique et l'attribut « connecté » du côté. De retour aux
+  menus (manette Pro de nouveau acceptée), ils redeviennent des manettes Pro. `GetSupportedNpadStyleSet` répond aussi
+  dans ce mode, pour que le jeu demande les capteurs de mouvement.
+- `hle_kbm.cpp` : les fonctions Jcms et des capteurs de mouvement sont désormais toujours remplacées. Le joueur 1 en
+  mode souris garde la souris du PC. Un joueur présenté en Joy-Con 2 seul a un capteur souris sur ce Joy-Con, nourri
+  par le stick droit de sa manette (`host_player_aim`, courbe v·|v|, 1500 comptes par seconde à fond fois
+  `stick_aim_speed` %) ; il est posé, et le capteur de mouvement le dit couché sur la tranche, dès que ce stick a
+  servi : c'est ce qui fait passer le jeu en visée à la souris. Le stick de pilotage d'un Joy-Con tenu à
+  l'horizontale est le gauche : pas de conflit. Les autres : aucun capteur, un état nul, comme avant.
+- Réglage `stick_aim_speed` (10 à 400 %, 100 par défaut) : F1 › Contrôles › Visée de l'artilleur (vaut tout de suite)
+  et Launcher › Contrôles › Joueurs.
+- Vérifié en jeu : « 2 to 2 players: 2 » une fois, joueurs présentés en Joy-Con 2 gauche et droit, le jeu lit le
+  capteur souris du Joy-Con droit du joueur 2 et les capteurs de mouvement, carte de la galaxie atteinte avec les
+  invites des boutons des Joy-Con. Essai : 7 scénarios de plus dans `essai_coop` (43).
+
+**Campagne en co-op : disposition, rôles, retour (2026-12-07, après les essais avec l'utilisateur).**
+- *Joy-Con à l'horizontale.* Le service hid de la console écrit l'état d'un Joy-Con seul debout ; le SDK du jeu le tourne
+  d'un quart de tour pour le maintien horizontal (`SetNpadJoyHoldType` 1). Avec des boutons écrits normalement, ils
+  étaient tournés une seconde fois : croix bas faisait A, haut Y, et les deux sticks pilotaient. `svc_hid.cpp`
+  (`joycon_debout`) écrit maintenant l'état tel que le Joy-Con le donne : Joy-Con gauche, flèches bas/gauche/droite/haut
+  pour les places droite/bas/haut/gauche et le stick tourné en sens inverse (Joy-Con (x, y) = (y du jeu, −x du jeu)) ;
+  Joy-Con droit, X/A/Y/B et (−y, x). Seul le stick de ce Joy-Con est envoyé.
+- *Disposition.* Chaque bouton fait ce qu'il fait sur une manette Pro (page Contrôles du jeu), selon le rôle (sa page
+  « Co-op : contrôles ») : pilote — L et ZL incliner à gauche / tonneau (SL), R et ZR à droite (SR), X accélérer (▲), B
+  freiner (▼), Y et croix haut looping (◀), A et croix bas demi-tour (▶, A valide dans les menus), − et L3 changer de vue,
+  + pause ; artilleur — A, B, R et ZR tirer (R d'un Joy-Con droit, L d'un gauche), Y, L et ZL bombe (un bouton de face),
+  croix et clics des sticks répondre à un message, visée au stick droit.
+- *Rôles.* Le jeu fait artilleur le joueur dont le Joy-Con est posé comme une souris, et échange les rôles quand
+  l'artilleur lève le sien et que le pilote pose le sien (« Co-op : échange des rôles »). Un seul Joy-Con est posé ici :
+  celui du joueur 2 au départ (`coop_artilleur`) ; un joueur présenté en Joy-Con 2 seul qui tient son stick droit
+  penché plus qu'à mi-course 0,3 s le prend (`coop_roles`, appelée par `input_thread` à chaque tour dans ce mode). Seul
+  le capteur de l'artilleur bouge et est couché sur la tranche.
+- *Retour.* En quittant le co-op, le jeu accepte de nouveau la manette Pro et relit les manettes dans le même instant
+  (0x41d puis l'applet, le 2026-12-07 : encore en Joy-Con seuls 9 ms avant le tour suivant des entrées, gardés en
+  Joy-Con, invites des boutons comprises). `appliquer_styles` met désormais les styles des joueurs à jour dès que
+  `SetSupportedNpadStyleSet` change, et avant de répondre à l'applet. Vérifié : Un joueur après le co-op → 0x407, les
+  deux joueurs en manette Pro dans la même milliseconde, invites de la manette Pro. En revenant au menu principal sans
+  choisir de mode, le jeu n'envoie rien et n'accepte toujours que 0x6000 : il reste dans son mode de manettes du co-op,
+  comme une console avec deux Joy-Con (une manette Pro y serait refusée).
+- *Numéros des joueurs.* Des manettes mémorisées en joueurs 1 et 4 : l'applet de coopération n'en comptait qu'un, et le
+  jeu la rouvrait sans fin. Avant de répondre, `host_players_compact` (input.cpp) numérote les joueurs à la suite, comme
+  l'applet de la console (4 → 2), et attend un tour du fil des entrées pour que le Npad déplacé soit connecté. Vérifié
+  en jeu : « player 4 becomes player 2 », applet à 2 sur 2, coopération lancée.
+- *Online Battle bloqué sur « Signing in ».* La demande nifm n'était jamais acceptée (juste : hors ligne), mais le SDK
+  demandait ensuite quelle applet de la console réglerait la connexion (`IRequest` 21, GetAppletInfo) et attendait sans
+  fin l'événement « applet lançable » d'am : cette applet n'existe pas ici. 21 échoue désormais avec « pas de
+  connexion », que le SDK rend au jeu, qui revient au menu Battle Mode. Submit (4/6) signale aussi les événements de la
+  demande. Première utilisation de chaque commande nifm au journal (`[nifm]`). Local Battle après un passage en
+  coopération vérifié aussi : aucun appel réseau.
+- Essai : `essai_coop` 48 scénarios (disposition du pilote, B de l'artilleur tire, échange des rôles dans les deux sens,
+  retour immédiat, numérotation des joueurs 1,3,4 → 1,2,3).

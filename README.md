@@ -227,6 +227,52 @@ cursor; **F9** (or Alt+Tab) frees it.
 **The launcher with a controller** (since 1.2.0): D-pad or left stick to move, A to click, B to go back, Start to
 play, LB and RB to switch tabs.
 
+**Local co-op** (up to 4 players, one controller each): the first controller you press a button on is player 1, as
+before, together with the keyboard and mouse. Each other controller joins as the next player when you press a button
+on it (that press doesn't reach the game), and keeps that player. Have every player press a
+button before choosing the number of players in the game. If one controller shows up twice (Steam Input,
+DS4Windows), the copy doesn't join. `local_players = 1` in `recomp\build\full\recomp.ini` makes every controller drive
+player 1 again (or `2` or `3` to cap the players).
+
+You can also pick the players before the game starts: in the launcher, each controller joins the same way, and the
+**PLAYERS** card on the home screen shows who is who. **Controls › Players** sets the number of local players, swaps
+two players (‹ ›), or releases a controller so it can join again as another player. In the game, a short message at
+the bottom of the picture says when a player joins or leaves, or when a controller is plugged in.
+
+The launcher and the in-game menu (F1) use the same names and the same file, so a setting is found in the same place
+in both:
+
+| Launcher | In game (F1) | What it sets |
+| --- | --- | --- |
+| Controls › **Players** | Controls › **Local players**, Controls › **Players** | number of players; which controller is which player |
+| Controls › **Controller** | Controls › **Controller** | the buttons of each player's controller (pick the player at the top) |
+| Controls › **Keyboard** | Controls › **Keyboard** | the keys (player 1) |
+
+Each player's controller is saved in `recomp.ini` (`player1_controller` to `player4_controller`, section `[players]`)
+as soon as it changes, in the launcher or in the game. A controller that is unplugged keeps its player and takes it
+back, with no press, when plugged in again. Releasing a player forgets its controller. Each player has their own
+buttons: `pad_a`… for player 1, `p2_pad_a`… to `p4_pad_a`… for players 2 to 4 (the default layout until changed).
+
+**Co-op campaign** (Campaign › Co-op: Local) is not split screen: one player pilots, the other is the gunner. On the
+console each holds one Joy-Con 2 and the gunner aims with it like a mouse; here any controller works, and its buttons
+do what they do on a Pro controller (the game's Controls page). Player 2 starts as the gunner; a player who holds
+their right stick past half-way for a moment takes over the aim and the roles swap, as lowering a Joy-Con does on the
+console. Aim speed: F1 › Controls › **Gunner aim speed**, or Launcher › Controls › Players (`stick_aim_speed`, 10 to
+400 %). The controllers become regular controllers again as soon as the game leaves co-op (another mode picked);
+backing out to the main menu, the game itself keeps its co-op controller mode, Joy-Con button icons included, until a
+mode is chosen.
+
+| Controller | Pilot | Gunner |
+| --- | --- | --- |
+| Left stick / L3 | fly / change view | — / answer message |
+| LB and LT | tilt left, barrel roll (twice) | bomb |
+| RB and RT | tilt right, barrel roll (twice) | shoot (hold: charge) |
+| A / B | U-turn / brake (confirm / back in menus) | shoot |
+| X / Y | boost / somersault | — / bomb |
+| D-pad | up: somersault, down: U-turn | answer message |
+| − / + | change view / pause | — / pause |
+| Right stick | hold to take over the aim | aim |
+
 | Switch | Keyboard | Xbox controller |
 |---|---|---|
 | A | C or Enter | B |

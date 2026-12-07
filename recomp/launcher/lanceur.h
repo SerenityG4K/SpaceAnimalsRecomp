@@ -113,7 +113,16 @@ enum Zone : int {
     Z_TOUCHE0, Z_TOUCHE_FIN = Z_TOUCHE0 + NB_TOUCHES - 1,     // page Contrôles : une case par touche
     Z_ONGLET_SOURIS, Z_SOURIS_G, Z_SOURIS_D, Z_SOURIS_VIT_G, Z_SOURIS_VIT_D,   // onglet Souris : mode souris, vitesse
     Z_SOURIS_B0, Z_SOURIS_B_FIN = Z_SOURIS_B0 + 2 * NB_BOUTONS_SOURIS - 1,  // ‹ › du bouton de chaque bouton de la souris
+    // onglet Joueurs (co-op local) : joueurs en local, « tout rendre », carte des joueurs de l'accueil ; par joueur : sa
+    // ligne (rendre sa manette), ‹ › (échanger avec le joueur d'avant, d'après)
+    Z_ONGLET_JOUEURS, Z_JOUEURS_G, Z_JOUEURS_D, Z_JOUEURS_RENDRE, Z_ACCUEIL_JOUEURS, Z_VISEE_G, Z_VISEE_D,
+    Z_JOUEUR0, Z_JOUEUR_FIN = Z_JOUEUR0 + 3, Z_JOUEURG0, Z_JOUEURG_FIN = Z_JOUEURG0 + 3, Z_JOUEURD0,
+    Z_JOUEURD_FIN = Z_JOUEURD0 + 3,
+    // onglet Manette : ‹ › le joueur dont les boutons sont montrés (chacun les siens), le bandeau (ouvre la liste des
+    // joueurs), un joueur de cette liste
+    Z_PADJ_G, Z_PADJ_D, Z_PADJ_LISTE, Z_PADJ_L0, Z_PADJ_L_FIN = Z_PADJ_L0 + 3,
 };
+constexpr int NB_JOUEURS = 4;   // co-op local : joueurs au plus (local_players, comme le jeu : runtime/os/gfx.h)
 
 // tâche en cours, lancée par le launcher (même protocole de lignes « @… »)
 enum class Tache { Construction, Shaders, MiseAJour, Deplacement };
@@ -156,26 +165,44 @@ struct ReglagesJeu {   // recomp.ini du jeu
                                     0xE048, 0xE050, 0xE04B, 0xE04D, 0x11, 0x1F, 0x1E, 0x20, 0x17, 0x25, 0x24, 0x26,
                                     0, 0, 0, 0};
     bool touches_ecrites = false;   // recomp.ini contient des clés key_… (ou le joueur vient de changer une touche)
-    // entrée de la manette de chaque bouton de la Switch (pad_…) ; par défaut, la disposition par position du jeu
-    uint8_t manette[NB_PAD] = {P_EST, P_SUD, P_NORD, P_OUEST, P_EPAULE_G, P_EPAULE_D, P_GACHETTE_G, P_GACHETTE_D,
-                               P_START, P_BACK, P_STICK_G, P_STICK_D, P_HAUT, P_BAS, P_GAUCHE, P_DROITE};
-    bool manette_ecrite = false;    // recomp.ini contient des clés pad_… (ou le joueur vient de changer un bouton)
+    // entrée de la manette de chaque bouton de la Switch, pour chaque joueur (pad_… joueur 1, p2_pad_… joueurs 2 à 4,
+    // comme Settings::pad et pad_joueurs du jeu) ; par défaut, la disposition par position du jeu
+    uint8_t manette[NB_JOUEURS][NB_PAD] = {
+        {P_EST, P_SUD, P_NORD, P_OUEST, P_EPAULE_G, P_EPAULE_D, P_GACHETTE_G, P_GACHETTE_D, P_START, P_BACK, P_STICK_G,
+         P_STICK_D, P_HAUT, P_BAS, P_GAUCHE, P_DROITE},
+        {P_EST, P_SUD, P_NORD, P_OUEST, P_EPAULE_G, P_EPAULE_D, P_GACHETTE_G, P_GACHETTE_D, P_START, P_BACK, P_STICK_G,
+         P_STICK_D, P_HAUT, P_BAS, P_GAUCHE, P_DROITE},
+        {P_EST, P_SUD, P_NORD, P_OUEST, P_EPAULE_G, P_EPAULE_D, P_GACHETTE_G, P_GACHETTE_D, P_START, P_BACK, P_STICK_G,
+         P_STICK_D, P_HAUT, P_BAS, P_GAUCHE, P_DROITE},
+        {P_EST, P_SUD, P_NORD, P_OUEST, P_EPAULE_G, P_EPAULE_D, P_GACHETTE_G, P_GACHETTE_D, P_START, P_BACK, P_STICK_G,
+         P_STICK_D, P_HAUT, P_BAS, P_GAUCHE, P_DROITE}};
+    // recomp.ini contient les clés des boutons de ce joueur (ou il vient d'en changer un)
+    bool manette_ecrite[NB_JOUEURS] = {};
     // mode souris du jeu (mouse_keyboard) : la souris du PC devient le Joy-Con 2 droit posé comme une souris ; vitesse de
     // la souris en % (mouse_speed) ; bouton de la Switch de chaque bouton de la souris (mouse_left …)
     bool souris = false;
     int souris_vitesse = 100;
     int souris_boutons[NB_BOUTONS_SOURIS] = {K_R, K_ZR, K_RSTICK, -1, -1, -1, -1};
+    int joueurs = 4;   // co-op local : joueurs en local, 1 à 4 (local_players ; 1 : toutes les manettes au joueur 1)
+    int visee = 100;   // campagne en co-op : vitesse de la visée de l'artilleur au stick droit, en % (stick_aim_speed)
 };
 
 // Manettes vues par le launcher (manette.cpp, SDL3 : onglet Manette de la page Contrôles)
 struct EtatManettes {
     bool sdl = false;        // SDL3.dll chargée et prête
     int nb = 0;              // manettes branchées
-    std::wstring nom;        // nom de la première
-    int famille = 0;         // de la première : 0 inconnue, 1 Xbox, 2 PlayStation, 3 Nintendo
-    int type = -1;           // de la première : SDL_GamepadType (5 PS4, 6 PS5, 7 Pro, 8 et 9 Joy-Con seul, 10 paire…)
-    uint32_t appuyees = 0;   // entrées appuyées sur toutes les manettes (un bit par EntreePad)
-    float axes[4] = {};      // sticks de la première manette, de −1 à 1 : gauche x, y (vers le bas), droit x, y
+    // manette montrée par l'onglet Manette : celle du joueur choisi (g.pad_joueur), sinon la première
+    std::wstring nom;        // son nom
+    int famille = 0;         // 0 inconnue, 1 Xbox, 2 PlayStation, 3 Nintendo
+    int type = -1;           // SDL_GamepadType (5 PS4, 6 PS5, 7 Pro, 8 et 9 Joy-Con seul, 10 paire…)
+    uint32_t montree = 0;    // ses entrées appuyées (un bit par EntreePad) : dessin, attente d'un appui
+    float axes[4] = {};      // ses sticks, de −1 à 1 : gauche x, y (vers le bas), droit x, y
+    uint32_t appuyees = 0;   // entrées appuyées sur toutes les manettes (navigation dans le launcher)
+    // co-op local : manette de chaque joueur (vide : libre), joueurs dont la manette est gardée mais débranchée,
+    // manettes branchées sans joueur
+    std::wstring joueurs[NB_JOUEURS];
+    bool gardes[NB_JOUEURS] = {};
+    int sans_joueur = 0;
 };
 
 // Carte graphique vue par Vulkan (lanceur.cpp, cartes_lister), comme le jeu la voit
@@ -219,7 +246,9 @@ struct App {
     Page page = Page::Aucune;
     int capture = -1;   // page Contrôles : action dont on attend la nouvelle touche ; -1 : aucune
     unsigned capture_mod = 0;   // touche modificatrice appuyée pendant l'attente (donnée seule si relâchée seule)
-    int onglet_controles = 0;      // page Contrôles : onglet 0 Clavier, 1 Manette, 2 Souris
+    int onglet_controles = 0;      // page Contrôles : onglet 0 Clavier, 1 Manette, 2 Souris, 3 Joueurs
+    int pad_joueur = 0;            // onglet Manette : le joueur dont les boutons sont montrés (0 à 3)
+    bool liste_joueurs = false;    // onglet Manette : liste des joueurs ouverte sous le bandeau
     int capture_pad = -1;          // onglet Manette : bouton de la Switch qui attend un appui sur la manette ; -1 : aucun
     uint32_t pad_tenues = 0;       // entrées déjà appuyées quand l'attente a commencé (ne comptent qu'une fois relâchées)
     bool pad_nav = false;          // sélection menée par la manette (zone_survol) : cadre dessiné, souris ignorée
@@ -315,6 +344,15 @@ void manettes_lire();                 // une fois par image hors partie : SDL3 s
 void manettes_fermer();               // rend les manettes et SDL (onglet quitté, jeu lancé)
 const EtatManettes& manettes();       // dernier état lu
 std::wstring nom_entree(int entree, int famille);   // « B / ○ » (famille 0), « ○ » (PlayStation)…
+// Co-op local, avant la partie : une manette rejoint à son premier appui comme le plus petit joueur libre, comme dans le
+// jeu. La manette de chaque joueur est gardée dans recomp.ini (player1_controller…, section [players]), que le jeu lit
+// et écrit aussi : les deux montrent les mêmes joueurs. Rendre la manette d'un joueur (-1 : tous ; le joueur l'oublie),
+// échanger les manettes de deux joueurs ; lues et écrites par reglages_lire et reglages_ecrire (lanceur.cpp).
+void joueurs_liberer(int joueur);
+void joueurs_echanger(int a, int b);
+void joueur_garder(int joueur, const std::string& ident);   // reglages_lire : manette gardée (vide : libre)
+std::string joueur_ident(int joueur);                       // reglages_ecrire
+void recomp_ini_ecrire();                                   // lanceur.cpp (reglages_ecrire) : recomp.ini
 void jlog(const wchar_t* fmt, ...);   // une ligne horodatée dans lanceur.log (en anglais)
 
 }  // namespace lz

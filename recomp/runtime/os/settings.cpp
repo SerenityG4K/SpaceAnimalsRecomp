@@ -62,6 +62,9 @@ language = auto
 ; Vibrations de la manette, en % : 0 (aucune) à 100. Manettes Xbox, PlayStation 4 et 5, Pro de la Switch
 ; (SDL3), sinon Xbox seulement (XInput).
 vibration = 100
+; Co-op local : joueurs au plus, 1 à 4. Chaque manette rejoint à son premier appui comme le joueur suivant ; le clavier
+; pilote le joueur 1. 1 : toutes les manettes pilotent le joueur 1.
+local_players = 4
 
 )";
 
@@ -240,6 +243,24 @@ show_fps = false
 menu_size = medium
 )";
 
+// Apparu après la 1.2.0 (co-op local)
+// Apparu après la 1.2.0 (campagne en co-op : visée de l'artilleur au stick, hle_kbm.cpp)
+const char* const kCleVisee = R"(
+; Campagne en co-op : l'artilleur vise avec le stick droit de sa manette (sur la console, un Joy-Con 2 posé comme une
+; souris). stick_aim_speed : vitesse de cette visée, en % (10 à 400).
+; Co-op campaign: the gunner aims with their controller's right stick (on the console, a Joy-Con 2 laid down as a
+; mouse). stick_aim_speed: speed of that aim, in % (10 to 400).
+stick_aim_speed = 100
+)";
+
+const char* const kCleJoueurs = R"(
+; Co-op local : joueurs au plus, 1 à 4. Chaque manette rejoint à son premier appui comme le joueur suivant ; le clavier
+; pilote le joueur 1. 1 : toutes les manettes pilotent le joueur 1.
+; Local co-op: most players, 1 to 4. Each controller joins as the next player on its first press; the keyboard drives
+; player 1. 1: every controller drives player 1.
+local_players = 4
+)";
+
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
     return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
@@ -389,6 +410,14 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         if (parse_int(v, &n) && n >= 0 && n <= 100) g_settings.vibration = (int)n;
         else if (parse_bool(v, &b)) g_settings.vibration = b ? 100 : 0;
         else HLOG("cfg", "%s: vibration = '%s' invalid (0 to 100): ignored", src, v.c_str());
+    } else if (k == "stick_aim_speed") {
+        long n;
+        if (parse_int(v, &n) && n >= 10 && n <= 400) g_settings.stick_aim_speed = (int)n;
+        else HLOG("cfg", "%s: stick_aim_speed = '%s' invalid (10 to 400): ignored", src, v.c_str());
+    } else if (k == "local_players") {
+        long n;
+        if (parse_int(v, &n) && n >= 1 && n <= 4) g_settings.local_players = (int)n;
+        else HLOG("cfg", "%s: local_players = '%s' invalid (1 to 4): ignored", src, v.c_str());
     } else if (k == "volumetric_fog") {
         bool b;
         if (parse_bool(v, &b)) g_settings.volumetric_fog = b;
@@ -487,12 +516,19 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) (k == "texture_release" ? g_settings.texture_release : g_settings.shaders_on_demand) = b;
         else HLOG("cfg", "%s: %s = '%s' invalid (true or false): ignored", src, k.c_str(), v.c_str());
-    } else if (k.rfind("pad_", 0) == 0) {   // bouton de manette d'une action (page Contrôles du launcher, onglet Manette)
+    } else if (k.size() == 18 && k.rfind("player", 0) == 0 && k.compare(7, std::string::npos, "_controller") == 0 &&
+               k[6] >= '1' && k[6] <= '4') {   // manette du joueur 1 à 4 (co-op local ; input.cpp, launcher/manette.cpp)
+        g_settings.players[k[6] - '1'] = v;
+    } else if (k.rfind("pad_", 0) == 0 ||
+               (k.size() > 7 && k[0] == 'p' && k[1] >= '2' && k[1] <= '4' && k.compare(2, 5, "_pad_") == 0)) {
+        // bouton de manette d'une action (page Contrôles, onglet Manette) : pad_… joueur 1, p2_pad_… joueurs 2 à 4
+        const int j = k[0] == 'p' && k[1] != 'a' ? k[1] - '1' : 0;
+        const size_t debut = j ? 7 : 4;
         int i = 0, e = 0;
-        while (i < Settings::PAD_NB && k.compare(4, std::string::npos, kNomsActions[i]) != 0) i++;
+        while (i < Settings::PAD_NB && k.compare(debut, std::string::npos, kNomsActions[i]) != 0) i++;
         const std::string m = lower(v);
         while (e < Settings::P_NB && m != PAD_ENTREES[e]) e++;
-        if (i < Settings::PAD_NB && e < Settings::P_NB) g_settings.pad[i] = (uint8_t)e;
+        if (i < Settings::PAD_NB && e < Settings::P_NB) pad_de(g_settings, j)[i] = (uint8_t)e;
         else if (i >= Settings::PAD_NB) HLOG("cfg", "%s: unknown key '%s' ignored (pad_a ... pad_right)", src, k.c_str());
         else HLOG("cfg", "%s: %s = '%s' invalid (controller input such as east, south, lefttrigger; set it from the "
                          "launcher's Controls page): ignored", src, k.c_str(), v.c_str());
@@ -542,8 +578,13 @@ void load_file(const std::string& path, bool create) {
         std::string s = line;
         if (n++ == 0 && s.size() >= 3 && (uint8_t)s[0] == 0xEF && (uint8_t)s[1] == 0xBB && (uint8_t)s[2] == 0xBF)
             s = s.substr(3);   // BOM UTF-8
+        // commentaire en fin de ligne, sauf pour les manettes des joueurs (player1_controller…) : leur identité contient
+        // un « # » (« XInput#1 », « nom#rang ») et se lit entière
+        const size_t egal = s.find('=');
+        const std::string cle = egal == std::string::npos ? std::string() : lower(trim(s.substr(0, egal)));
+        const bool entiere = cle.size() == 18 && cle.rfind("player", 0) == 0 && cle.compare(7, std::string::npos, "_controller") == 0;
         size_t c = s.find_first_of(";#");
-        if (c != std::string::npos) s = s.substr(0, c);
+        if (c != std::string::npos && !(entiere && c > egal)) s = s.substr(0, c);
         s = trim(s);
         if (s.empty() || s[0] == '[') continue;   // sections : simple rangement, ignorées
         size_t eq = s.find('=');
@@ -572,6 +613,8 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("mouse_keyboard")) ajout += kCleSouris;
         if (!vues.count("staging_arena_mb")) ajout += kClePerf;
         if (!vues.count("show_fps")) ajout += kCleMenu;
+        if (!vues.count("local_players")) ajout += kCleJoueurs;
+        if (!vues.count("stick_aim_speed")) ajout += kCleVisee;
         if (!ajout.empty()) {
             if (FILE* w = fopen(path.c_str(), "ab")) {
                 fputs(ajout.c_str(), w);
@@ -717,6 +760,7 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_WINDOW")) apply("window_mode", e, "RECOMP_WINDOW");
     if (const char* e = getenv("RECOMP_LANGUAGE")) apply("language", e, "RECOMP_LANGUAGE");
     if (const char* e = getenv("RECOMP_VIBRATION")) apply("vibration", e, "RECOMP_VIBRATION");
+    if (const char* e = getenv("RECOMP_LOCAL_PLAYERS")) apply("local_players", e, "RECOMP_LOCAL_PLAYERS");
     if (const char* e = getenv("RECOMP_MEMORY_SAVER")) apply("memory_saver", e, "RECOMP_MEMORY_SAVER");
     if (getenv("RECOMP_EAGER_COMMIT")) apply("memory_saver", "false", "RECOMP_EAGER_COMMIT");   // ancien nom (essais)
     // section [performance] : les variables d'essai d'avant passent devant recomp.ini
@@ -780,9 +824,15 @@ void settings_init(int argc, char** argv) {
         int n = 0;
         for (int i = 0; i < Settings::K_NB; i++) n += s.keys[i] != defaut.keys[i];
         if (n) HLOG("cfg", "keyboard: %d key(s) changed from the default layout (recomp.ini, key_...)", n);
-        n = 0;
-        for (int i = 0; i < Settings::PAD_NB; i++) n += s.pad[i] != defaut.pad[i];
-        if (n) HLOG("cfg", "controller: %d button(s) changed from the default layout (recomp.ini, pad_...)", n);
+        for (int j = 0; j < 4; j++) {
+            n = 0;
+            for (int i = 0; i < Settings::PAD_NB; i++) n += pad_de(s, j)[i] != defaut.pad[i];
+            if (n) HLOG("cfg", "controller of player %d: %d button(s) changed from the default layout (recomp.ini, %s...)",
+                        j + 1, n, prefixe_pad(j).c_str());
+        }
+        for (int j = 0; j < 4; j++)
+            if (!s.players[j].empty()) HLOG("cfg", "player %d: controller %s (recomp.ini, player%d_controller)", j + 1,
+                                            s.players[j].c_str(), j + 1);
     }
     // memory_saver = false : tout comme en 1.0.2, les deux autres économies comprises
     if (!g_settings.memory_saver)

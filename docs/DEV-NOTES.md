@@ -4252,3 +4252,123 @@ version is described in `docs/LINUX.md`. PR #52 (HDR, ultrawide) is not part of 
   without it (the "fps" lines of the log are enough).
 - **Not tested**: the menu seen on screen with these adaptations, a controller (menu, launcher, questions), mouse
   mode with the menu open, the menu on Linux with a keyboard or a controller, the installed .deb, an AMD card, Wayland.
+
+## Local co-op: one controller per player, Npad No2 to No4 (2026-12-07; not published)
+
+Before, every host controller and the keyboard were merged into player 1 (Npad No1); the game's local multiplayer
+(issue #72: the "Number of Players" screen loops) never saw a second player. Done like kart-recomp
+(`host/services/gamepads_sdl.cpp`, `hid.cpp`, `overrides.cpp`), which plays its game's local split screen the same
+way.
+
+- **Who is who** (`input.cpp`, `repartir`): a controller (SDL `sdl:<id>`, or XInput slot `xinput:<n>` without
+  SDL3.dll) joins on its first press as the lowest free player and keeps it while connected. Player 1 keeps
+  `host_poll_input()`'s merge: keyboard, mouse buttons (mouse mode) and its controller at the same time; while no
+  controller holds player 1, every controller that holds no other player drives it at once (nothing lost on the first
+  press, nor after its controller is unplugged). The press that joins players 2 to 4 is held until released. A press
+  identical to a joined controller's within 50 ms is the same controller twice (Steam Input) and doesn't join.
+  `local_players` (recomp.ini, `RECOMP_LOCAL_PLAYERS`, 1 to 4, default 4): 1 brings back the old merge.
+- **Npads** (`svc_hid.cpp`): players 2 to 4 are Npad No2 to No4 while a controller holds them, as a Pro controller,
+  or a Joy-Con pair when the game accepts only that style (`style_autres`; the game silently refuses another style,
+  see mouse mode); their own sample numbers stay consecutive across a disconnection (the SDK requires it). A
+  disconnected player gets style 0, device type 0 and a last state without attributes. Command 106
+  (AcquireNpadStyleSetUpdateEventHandle) now has its own event, signalled on each connection change.
+- **Game requests**: `DisconnectNpad` (107) sends that player's controller away until its next press;
+  `SwapNpadAssignment` (125) swaps two players' controllers; `nn::hid::ShowControllerSupport` (the "connect
+  controllers" library applet, which has no service here) is replaced by a native function that answers with the
+  players connected (player 1, then players 2 to 4 held in a row), at most `player_count_max`, Npad No1 selected.
+- **Rumble**: `SendVibrationValue`'s handle carries the Npad (byte 1; 0x20 handheld = player 1): each player's rumble
+  goes to its own controller. SDL controllers show their player number (`SDL_SetGamepadPlayerIndex`, optional).
+- **Test**: `verif/essai_coop.py` (verifier step `coop`) compiles `verif/essai_coop.cpp`, which includes `input.cpp`
+  and `svc_hid.cpp` as they are, with fake SDL controllers and kernel stubs: joins, held press, doubles, rumble,
+  DisconnectNpad, swap, unplugging, keyboard/mouse and controller together on player 1, Npad No2 in shared memory,
+  the controller applet, `local_players = 1`.
+- **Checked in the game** (v131072 dump, two Xbox One controllers, 2026-12-07): 2-player co-op starts and plays in
+  split screen. Player 2 is accepted as a Pro controller (FullKey), and the game calls ShowControllerSupport through
+  this export (`controller applet …, 2 to 2 players: 2`), so the "Number of Players" screen moves on.
+- **Players shown and chosen** (requested after the first test: the players had no feedback):
+  - In the game (`menu.cpp`): a short message at the bottom left when a player joins or leaves, and when a controller
+    without a player is plugged in (`menu::annonce`, called by `input.cpp` under `g_places_lk`). F1 › Controls has
+    "Local players" (applies at once: `repartir` frees the players above the new count) and a "Players"
+    page: Left/Right swaps two players, Enter releases a controller (it joins again on its next press),
+    "Release all" lets the players press again in the order they want. The controller lights follow their player
+    every frame.
+  - In the launcher (`manette.cpp`, `dessin.cpp`): the same join rule while the launcher reads the controllers, the
+    PLAYERS card on the home screen, and a Players tab on the Controls page (count, swap, release). The press that
+    makes players 2-4 join doesn't drive the launcher.
+  - Launcher and game share the players through `recomp.ini` (second request: "the launcher doesn't know about
+    controller position changes in game"): `player1_controller` … `player4_controller`, section `[players]`, one
+    controller identity per player (empty: free). The identity is `SDL_GetGamepadPath`, or the name and its rank among
+    controllers of that name when SDL gives no path; both compute it the same way. Both write these keys as soon as a
+    player changes controller (`input.cpp`, `memoire_ecrire` after each poll; `manette.cpp`, through
+    `reglages_ecrire`), and the launcher reads them again when the game exits (`WM_JEU_FINI`, `reglages_lire`). A
+    controller that is unplugged keeps its player (`Place::ident`) and takes it back with no press; a release forgets
+    it. A joining controller takes the lowest player with no kept controller, otherwise one whose kept controller is
+    unplugged; for the first 3 s of the game (`GARDE_MS`, while SDL lists the controllers) a kept controller's player
+    waits for it. Player 1 doesn't wait after that: the first controller pressed takes it. `RECOMP_PLAYERS` (identities
+    separated by `|`) still overrides the file, for tests.
+  - Buttons per player (same request: "modify each controller and it should tell you which person it is"): `pad_…`
+    is player 1, `p2_pad_…` to `p4_pad_…` players 2 to 4 (`Settings::pad_joueurs`, `pad_de`), the default layout until
+    changed. `input.cpp` applies them after the players are known, from each controller's inputs by position
+    (`Source::brut`, `boutons_de`). The launcher's Controller tab has a player bar at the top ("P2 · PLAYER 2 · Xbox
+    Controller", ‹ › or a click for a list); the drawing, its pressed buttons and the "press a button" wait follow that
+    player's controller (`EtatManettes::montree`). F1 › Controls › Controller has the same "Player" line first.
+  - Same names in both, as in the Mario Kart World recomp (one settings file written by the launcher and the F1 menu,
+    same tab and page names): Controls › Keyboard, Controller, Players. The in-game pages were "Controller buttons",
+    "Keyboard keys" and "Players and controllers".
+
+**Co-op campaign: pilot and gunner (2026-12-07).** The campaign's local co-op ("Co-op: Local") is not split screen:
+one player pilots, the other is the gunner, and on the console each holds a single Joy-Con 2, the gunner aiming with
+its mouse sensor (the game's own explanation page). The game then accepts only single Joy-Con 2 controllers
+(`SetSupportedNpadStyleSet 0x6000`, styles 13 and 14), and `ShowControllerSupport` asks for 2 players (request
+`02 02 00 01`). Player 2 was shown as a Pro controller, refused without a word: the game counted 1 player and opened
+the controller screen again every 3 s.
+- `svc_hid.cpp`: when only single Joy-Con 2 are accepted (no Pro controller, no pair), players 1 and 3 are shown as
+  a left Joy-Con 2, 2 and 4 as a right one (`style_seul`), their state written to the JoyLeft and JoyRight LIFOs
+  (+0xa18 and +0xd68, after JoyDual) with the left or right device type and "connected" attribute. Back in the menus
+  (Pro controller accepted again), they become Pro controllers again. `GetSupportedNpadStyleSet` answers in this mode
+  too, so the game requests the motion sensors.
+- `hle_kbm.cpp`: the Jcms and six-axis functions are now always replaced. Player 1 in mouse mode keeps the PC mouse.
+  A player shown as a single Joy-Con 2 gets a mouse sensor on that Joy-Con, fed by their controller's right stick
+  (`host_player_aim`, curve v·|v|, 1500 counts per second at full tilt times `stick_aim_speed` %); it is laid down,
+  and the motion sensor says it lies on its side, from the first time that stick moves: that is what puts the game
+  into mouse aiming. The steering stick of a Joy-Con held sideways is the left one: no conflict. Everyone else: no
+  sensor, an empty state, as before.
+- Setting `stick_aim_speed` (10 to 400 %, default 100): F1 › Controls › Gunner aim speed (applies at once) and
+  Launcher › Controls › Players.
+- Checked in game: "2 to 2 players: 2" once, players shown as a left and a right Joy-Con 2, the game reads player 2's
+  right Joy-Con mouse sensor and the motion sensors, galaxy map reached with Joy-Con button prompts. Test: 7 more
+  scenarios in `essai_coop` (43).
+
+**Co-op campaign: layout, roles, switching back (2026-12-07, after testing with the user).**
+- *Sideways Joy-Con.* The console's hid service writes a single Joy-Con's state upright; the game's SDK turns it a
+  quarter turn for the sideways hold (`SetNpadJoyHoldType` 1). Writing normal buttons, they were turned again: D-pad
+  down did A, up did Y, and both sticks steered. `svc_hid.cpp` (`joycon_debout`) now writes the state as the Joy-Con
+  gives it: left Joy-Con, down/left/right/up arrows for the right/bottom/top/left positions and the stick turned
+  back (Joy-Con (x, y) = (game y, −game x)); right Joy-Con, X/A/Y/B and (−y, x). Only that Joy-Con's stick is sent.
+- *Layout.* Each button does what it does on a Pro controller (the game's Controls page), by role (its "Co-op:
+  Controls" page): pilot — L and ZL tilt left / barrel roll (SL), R and ZR right (SR), X boost (▲), B brake (▼), Y and
+  D-pad up somersault (◀), A and D-pad down U-turn (▶, A confirms in menus), − and L3 change view, + pause; gunner —
+  A, B, R and ZR shoot (R of a right Joy-Con, L of a left one), Y, L and ZL bomb (a face button), D-pad and stick
+  clicks answer a message, aim on the right stick.
+- *Roles.* The game makes gunner the player whose Joy-Con is laid down as a mouse and swaps roles when the gunner lifts
+  theirs and the pilot lays theirs down ("Co-op: Swapping Roles"). One Joy-Con is laid down here: player 2's at first
+  (`coop_artilleur`); a player shown as a single Joy-Con 2 who holds their right stick past half-way for 0.3 s takes it
+  (`coop_roles`, called by `input_thread` every frame in this mode). Only the gunner's sensor moves and lies on its side.
+- *Switching back.* Leaving co-op, the game accepts Pro controllers again and reads the controllers in the same
+  instant (0x41d then the applet, 2026-12-07: still single Joy-Con 9 ms before the next input frame, kept as Joy-Con,
+  button prompts included). `appliquer_styles` now sets the players' styles as soon as `SetSupportedNpadStyleSet`
+  changes, and before answering the applet. Checked: Single Player after co-op → 0x407, both players Pro controllers in
+  the same millisecond, Pro button prompts. Backing out to the main menu without choosing a mode, the game sends
+  nothing and keeps accepting only 0x6000: it stays in its co-op controller mode, as a console with two Joy-Con would
+  (showing a Pro controller there would be refused).
+- *Player numbers.* Controllers remembered as players 1 and 4 made the co-op applet count one player, and the game
+  reopened it forever. Before answering, `host_players_compact` (input.cpp) renumbers the players in order, as the
+  console applet does (4 → 2), and waits one input-thread pass so the moved Npad is connected. Checked in game:
+  "player 4 becomes player 2", applet answered 2 of 2, co-op started.
+- *Online Battle hung on "Signing in".* The nifm request was never accepted (correct, offline), but then the SDK asked
+  which console applet would fix the connection (`IRequest` 21, GetAppletInfo) and waited forever on am's "applet
+  launchable" event: that applet does not exist here. 21 now fails with "no connection", so the SDK hands that to the game,
+  which drops back to the Battle Mode menu. Submit (4/6) also signals the request's events now. First use of each nifm
+  command is logged (`[nifm]`). Local Battle after a co-op visit was checked too: no network call.
+- Test: `essai_coop` 48 scenarios (pilot mapping, gunner B shoots, role swap both ways, immediate switch back,
+  renumbering players 1,3,4 → 1,2,3).
