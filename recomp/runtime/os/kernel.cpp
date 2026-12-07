@@ -14,15 +14,19 @@
 #include <windows.h>
 #else
 #include "plat_linux.h"
+#ifndef __APPLE__
 #include <linux/futex.h>
 #include <sys/syscall.h>
+#endif
 #endif
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
 #include <cstring>
 #include <deque>
 #include <map>
@@ -52,7 +56,11 @@ struct KThread : KObject {
 #else
     pthread_t host{};
     bool host_ok = false;
+#ifdef __APPLE__
+    std::condition_variable cv;   // réveil d'attente noyau (Darwin n'a pas les futex Linux)
+#else
     std::atomic<uint32_t> wake_seq{0};   // mot du futex de réveil (incrémenté par wake)
+#endif
 #endif
     bool started = false, exited = false;
     // attente : événement Win32 (réveil) + minuteur haute résolution (délais précis à ~0,5 ms,
@@ -201,10 +209,11 @@ KObject* get_any(uint32_t h) {
     return it == g_handles.end() ? nullptr : it->second.obj.get();
 }
 
-uint32_t atomic_load32(uint64_t a) { return __atomic_load_n((uint32_t*)a, __ATOMIC_SEQ_CST); }
-void atomic_store32(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t*)a, v, __ATOMIC_SEQ_CST); }
+uint32_t atomic_load32(uint64_t a) { return __atomic_load_n(guest_ptr<uint32_t>(a), __ATOMIC_SEQ_CST); }
+uint64_t atomic_load64(uint64_t a) { return __atomic_load_n(guest_ptr<uint64_t>(a), __ATOMIC_SEQ_CST); }
+void atomic_store32(uint64_t a, uint32_t v) { __atomic_store_n(guest_ptr<uint32_t>(a), v, __ATOMIC_SEQ_CST); }
 bool cas32(uint64_t a, uint32_t& expect, uint32_t v) {
-    return __atomic_compare_exchange_n((uint32_t*)a, &expect, v, false, __ATOMIC_SEQ_CST,
+    return __atomic_compare_exchange_n(guest_ptr<uint32_t>(a), &expect, v, false, __ATOMIC_SEQ_CST,
                                        __ATOMIC_SEQ_CST);
 }
 
@@ -264,7 +273,11 @@ bool block(std::unique_lock<std::mutex>& lk, KThread* t, int64_t timeout_ns) {
         LARGE_INTEGER t0, t1;
         QueryPerformanceCounter(&t0);
         for (;;) {
+#if defined(__aarch64__) || defined(__arm64__)
+            for (int i = 0; i < 16; i++) YieldProcessor();
+#else
             for (int i = 0; i < 16; i++) _mm_pause();
+#endif
             if (t->woken.load(std::memory_order_acquire)) break;
             QueryPerformanceCounter(&t1);
             if (t1.QuadPart - t0.QuadPart >= actif) break;
@@ -272,7 +285,20 @@ bool block(std::unique_lock<std::mutex>& lk, KThread* t, int64_t timeout_ns) {
         lk.lock();
         if (t->woken) return true;
     }
-#ifndef _WIN32
+#if defined(__APPLE__)
+    // Darwin : pas de futex public. Le verrou noyau est déjà le point de séquencement de woken ;
+    // une condition_variable standard suffit donc, avec re-test de l'état après chaque réveil.
+    while (!t->woken) {
+        if (timeout_ns < 0) {
+            t->cv.wait(lk);
+        } else {
+            int64_t rem = std::chrono::duration_cast<std::chrono::nanoseconds>(dl - std::chrono::steady_clock::now()).count();
+            if (rem <= 0) return false;
+            t->cv.wait_for(lk, std::chrono::nanoseconds(rem));
+        }
+    }
+    return true;
+#elif !defined(_WIN32)
     // Linux : futex sur t->wake_seq. Le mot est lu sous le verrou, avant de le rendre : un réveil arrivé entre-temps
     // l'a changé et futex_wait revient aussitôt (EAGAIN). Délai relatif recalculé à chaque tour.
     while (!t->woken) {
@@ -323,6 +349,8 @@ void wake(KThread* t, uint32_t result, int32_t index = -1) {
     t->where = 0;
 #ifdef _WIN32
     if (t->wake_ev) SetEvent(t->wake_ev);
+#elif defined(__APPLE__)
+    t->cv.notify_all();
 #else
     t->wake_seq.fetch_add(1, std::memory_order_release);
     syscall(SYS_futex, (uint32_t*)&t->wake_seq, FUTEX_WAKE_PRIVATE, 1, nullptr, nullptr, 0);
@@ -421,7 +449,7 @@ std::shared_ptr<KThread> make_thread(uint64_t entry, uint64_t arg, uint64_t sp, 
         mem_set(g_next_tlr, 0x1000, MS_THREADLOCAL, MP_RW);
     }
     t->tlr = g_next_tlr;
-    memset((void*)t->tlr, 0, 0x200);
+    memset(guest_ptr<void>(t->tlr), 0, 0x200);
     g_next_tlr += 0x200;
     t->ctx = (CPUState*)_aligned_malloc(sizeof(CPUState), 64);
     memset(t->ctx, 0, sizeof(CPUState));
@@ -546,6 +574,14 @@ int run_main_thread(uint64_t entry, uint64_t a0, uint64_t a1, uint64_t a2, uint6
     }
 #ifdef _WIN32
     WaitForSingleObject(t->host, INFINITE);
+#elif defined(__APPLE__)
+    // Darwin n'a pas pthread_tryjoin_np : la boucle SDL observe la sortie logique du thread invité,
+    // puis le pthread est joint une fois pour libérer ses ressources.
+    gfx_boucle_principale([](void* p) {
+        std::lock_guard<std::mutex> lk(g_k);
+        return ((KThread*)p)->exited;
+    }, t);
+    if (t->host_ok) pthread_join(t->host, nullptr);
 #else
     // fil principal : fenêtre et événements de SDL (present.cpp) jusqu'à la fin du thread principal du jeu
     gfx_boucle_principale([](void* p) { return pthread_tryjoin_np(*(pthread_t*)p, nullptr) == 0; }, &t->host);
@@ -623,9 +659,9 @@ void svc_dispatch(CPUState* ctx, uint32_t imm, uint64_t pc) {
         uint64_t a0 = X(0), a1 = X(1), a2 = X(2), a3 = X(3), lr = ctx->x[30];
         std::string chain;   // appelants via la chaîne des cadres (x29)
         for (uint64_t fp = ctx->x[29], i = 0; i < 5 && fp && mem_valid(fp, 16); i++) {
-            uint64_t ra = *(uint64_t*)(fp + 8);
+            uint64_t ra = *guest_ptr<const uint64_t>(fp + 8);
             chain += " ← " + symbolize(ra);
-            fp = *(uint64_t*)fp;
+            fp = *guest_ptr<const uint64_t>(fp);
         }
         auto t0 = std::chrono::steady_clock::now();
         svc_dispatch_impl(ctx, imm, pc);
@@ -693,7 +729,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
         std::lock_guard<std::mutex> lk(g_k);
         if (!mem_check(dst, size, MS_FREE)) { RET(kr::InvalidCurrentMemory); return; }
         if (!mem_commit(dst, size)) { RET(kr::OutOfMemory); return; }
-        memcpy((void*)dst, (void*)src, size);
+        memcpy(guest_ptr<void>(dst), guest_ptr<const void>(src), size);
         bool stack = dst >= STACK_BASE && dst < STACK_BASE + STACK_SIZE;
         mem_set(dst, size, stack ? MS_STACK : MS_ALIAS, MP_RW);
         mem_set_attr(src, size, MA_LOCKED, MA_LOCKED);
@@ -707,7 +743,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
     case 0x05: {  // UnmapMemory(dst, src, size)
         uint64_t dst = X(0), src = X(1), size = X(2);
         std::lock_guard<std::mutex> lk(g_k);
-        memcpy((void*)src, (void*)dst, size);
+        memcpy(guest_ptr<void>(src), guest_ptr<const void>(dst), size);
         mem_decommit(dst, size);
         mem_set(dst, size, MS_FREE, MP_NONE);
         mem_set_attr(src, size, MA_LOCKED, 0);
@@ -718,7 +754,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
     }
     case 0x06: {  // QueryMemory(MemoryInfo* x0, addr x2) → w1 = PageInfo
         MemInfo mi = mem_query(X(2));
-        memcpy((void*)X(0), &mi, sizeof mi);
+        memcpy(guest_ptr<void>(X(0)), &mi, sizeof mi);
         X(1) = 0;
         RET(0);
         return;
@@ -846,7 +882,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
         if (!sm) { RET(kr::InvalidHandle); return; }
         uint64_t addr = X(1), size = X(2);
         if (!mem_commit(addr, size)) { RET(kr::InvalidCurrentMemory); return; }
-        memcpy((void*)addr, sm->backing.data(), std::min<uint64_t>(size, sm->backing.size()));
+        memcpy(guest_ptr<void>(addr), sm->backing.data(), std::min<uint64_t>(size, sm->backing.size()));
         mem_set(addr, size, MS_SHARED, W(3) & 3);
         sm->mapped = addr;
         RET(0);
@@ -857,7 +893,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
         KSharedMemory* sm = get<KSharedMemory>(W(0));
         if (!sm) { RET(kr::InvalidHandle); return; }
         uint64_t addr = X(1), size = X(2);
-        memcpy(sm->backing.data(), (void*)addr, std::min<uint64_t>(size, sm->backing.size()));
+        memcpy(sm->backing.data(), guest_ptr<const void>(addr), std::min<uint64_t>(size, sm->backing.size()));
         mem_decommit(addr, size);
         mem_set(addr, size, MS_FREE, MP_NONE);
         sm->mapped = 0;
@@ -891,7 +927,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
         std::vector<KObject*> objs;
         for (int i = 0; i < n; i++) {
             uint32_t h;
-            memcpy(&h, (void*)(hp + 4 * i), 4);
+            memcpy(&h, guest_ptr<const void>(hp + 4 * i), 4);
             KObject* o = get_any(h);
             if (!o) {
                 static std::set<uint32_t> bad;
@@ -1014,7 +1050,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
     }
     case 0x1F: {  // ConnectToNamedPort(name x1) → w1
         char name[13] = {};
-        memcpy(name, (void*)X(1), 12);
+        memcpy(name, guest_ptr<const void>(X(1)), 12);
         uint32_t h = ipc_connect_named_port(name);
         if (!h) { RET(kr::NotFound); return; }
         X(1) = h;
@@ -1045,7 +1081,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
         panic("svcBreak: the guest stopped (reason 0x%x)", reason);
     }
     case 0x27: {  // OutputDebugString(str, size)
-        std::string s((const char*)X(0), (size_t)X(1));
+        std::string s(guest_ptr<const char>(X(0)), (size_t)X(1));
         while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
         HLOG("guest", "%s", s.c_str());
         RET(0);
@@ -1106,7 +1142,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
             if ((int32_t)uv != value) { RET(kr::InvalidState); return; }
             break;
         case 3: {  // WaitIfEqual64
-            uint64_t v64 = __atomic_load_n((uint64_t*)addr, __ATOMIC_SEQ_CST);
+            uint64_t v64 = atomic_load64(addr);
             if (v64 != X(2)) { RET(kr::InvalidState); return; }
             break;
         }
@@ -1225,7 +1261,7 @@ uint32_t kernel_create_shared_memory(uint64_t size, std::shared_ptr<KObject>* ou
 uint8_t* kernel_shmem_ptr(KObject* o) {
     auto* sm = dynamic_cast<KSharedMemory*>(o);
     if (!sm) return nullptr;
-    return sm->mapped ? (uint8_t*)sm->mapped : sm->backing.data();
+    return sm->mapped ? guest_ptr<uint8_t>(sm->mapped) : sm->backing.data();
 }
 
 void (*g_dump_host_thread)(void* handle, uint64_t id) = nullptr;
@@ -1266,8 +1302,8 @@ void kernel_dump_threads() {
             for (uint64_t fp = t->ctx->x[29], i = 0; i < 10 && fp && mem_valid(fp, 16); i++) {
                 char b[32];
                 snprintf(b, sizeof b, " [fp %llx]", (unsigned long long)fp);
-                chain += " ← " + symbolize(*(uint64_t*)(fp + 8)) + b;
-                fp = *(uint64_t*)fp;
+                chain += " ← " + symbolize(*guest_ptr<const uint64_t>(fp + 8)) + b;
+                fp = *guest_ptr<const uint64_t>(fp);
             }
             HLOG("dump", "      callers:%s", chain.c_str());
         }
@@ -1283,7 +1319,7 @@ void kernel_dump_threads() {
             HLOG("dump", "      address 0x%llx (value 0x%x)", (unsigned long long)t->where_key,
                  atomic_load32(t->where_key));
         if ((t->where == 1 || t->where == 3) && mem_valid(t->where_key - 0x18, 0x30)) {   // objet englobant
-            const uint32_t* w = (const uint32_t*)(t->where_key - 0x18);
+            const uint32_t* w = guest_ptr<const uint32_t>(t->where_key - 0x18);
             HLOG("dump", "      object -0x18: %08x %08x %08x %08x %08x %08x | %08x %08x %08x %08x %08x %08x", w[0], w[1],
                  w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11]);
         }
@@ -1295,7 +1331,7 @@ void kernel_dump_threads() {
         if (t->last_svc == 0x18 && t->last_args[1]) {   // WaitSynchronization : objets attendus
             for (int i = 0; i < (int)(uint32_t)t->last_args[2] && i < 8; i++) {
                 uint32_t h;
-                memcpy(&h, (void*)(t->last_args[1] + 4 * i), 4);
+                memcpy(&h, guest_ptr<const void>(t->last_args[1] + 4 * i), 4);
                 KObject* o = get_any(h);
                 HLOG("dump", "      handle 0x%x: %s %s%s", h, o ? o->kind() : "?", o ? o->tag.c_str() : "",
                      o && o->is_signaled() ? " (signaled)" : "");
@@ -1309,7 +1345,7 @@ void kernel_dump_threads() {
             uint64_t a = strtoull(q, (char**)&q, 0), n = 64;
             if (*q == ':') n = strtoull(q + 1, (char**)&q, 0);
             for (uint64_t o = 0; o < n && mem_valid(a + o, 16); o += 16) {
-                const uint32_t* w = (const uint32_t*)(a + o);
+                const uint32_t* w = guest_ptr<const uint32_t>(a + o);
                 HLOG("dump", "  mem %llx: %08x %08x %08x %08x", (unsigned long long)(a + o), w[0], w[1], w[2], w[3]);
             }
             if (*q == ',') q++;

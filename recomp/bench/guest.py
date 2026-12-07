@@ -15,7 +15,7 @@ ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, ROOT)
 
 from a64.module import IMPORT_THUNK_BASE  # noqa: E402
-
+import plateforme  # noqa: E402
 # Régions fixes du banc (identiques côté Unicorn et côté DLL)
 STACK_BASE, STACK_SIZE = 0x0000007E00000000, 0x100000
 SCRATCH_BASE, SCRATCH_SIZE = 0x0000007E10000000, 0x100000
@@ -79,23 +79,35 @@ def round_up(x, a):
 
 
 class HostMem:
-    """Régions allouées à leur adresse invitée dans ce processus (adresse invité == hôte)."""
+    """Régions canoniques invitées vues par la DLL recompilée.
+
+    L'API reste en adresses invitées ; sous Darwin, la projection hôte est translatée de
+    RECOMP_MEM_OFFSET, comme dans le runtime complet. Unicorn continue quant à lui d'utiliser
+    les adresses canoniques.
+    """
+
+    OFFSET = plateforme.RECOMP_MEM_OFFSET_DARWIN if sys.platform == "darwin" else 0
 
     def __init__(self):
         self.regions = []
 
+    @classmethod
+    def host_addr(cls, addr):
+        return addr + cls.OFFSET
+
     def map(self, addr, size):
         size = round_up(size, 0x10000)
-        p = host_alloc(addr, size)
-        if p != addr:
-            raise OSError(f"projection invitée 0x{addr:x} impossible")
+        hote = self.host_addr(addr)
+        p = host_alloc(hote, size)
+        if p != hote:
+            raise OSError(f"projection invitée 0x{addr:x} impossible à l'adresse hôte 0x{hote:x}")
         self.regions.append((addr, size))
 
     def write(self, addr, data):
-        ctypes.memmove(addr, bytes(data), len(data))
+        ctypes.memmove(self.host_addr(addr), bytes(data), len(data))
 
     def read(self, addr, n):
-        return ctypes.string_at(addr, n)
+        return ctypes.string_at(self.host_addr(addr), n)
 
 
 class State:

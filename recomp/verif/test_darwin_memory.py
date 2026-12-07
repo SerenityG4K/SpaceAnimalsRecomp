@@ -61,7 +61,7 @@ static int regions() {
     };
     for (const Region& r : regs) {
         erreurs += check(mem_commit(r.base, 0x1000), r.nom);
-        volatile uint64_t* p = (volatile uint64_t*)GPTR(r.base);
+        volatile uint64_t* p = (volatile uint64_t*)guest_ptr<uint64_t>(r.base);
         const uint64_t marker = 0x5a00000000000000ull ^ r.base;
         *p = marker;
         erreurs += check(*p == marker, r.nom);
@@ -75,7 +75,7 @@ static int zero_recommit() {
     mem_init();
     const uint64_t a = HEAP_BASE + 0x1000;
     erreurs += check(mem_commit(a, 0x1000), "commit zero-recommit range");
-    volatile uint64_t* p = (volatile uint64_t*)GPTR(a);
+    volatile uint64_t* p = (volatile uint64_t*)guest_ptr<uint64_t>(a);
     *p = 0x1122334455667788ull;
     mem_decommit(a, 0x1000);
     erreurs += check(!mem_valid(a, 0x1000), "decommitted range invalid");
@@ -90,8 +90,8 @@ static int adjacent_host_page() {
     const uint64_t a = HEAP_BASE + 0x1000;
     const uint64_t b = a + 0x1000;
     erreurs += check(mem_commit(a, 0x2000), "commit adjacent guest pages");
-    volatile uint64_t* pa = (volatile uint64_t*)GPTR(a);
-    volatile uint64_t* pb = (volatile uint64_t*)GPTR(b);
+    volatile uint64_t* pa = (volatile uint64_t*)guest_ptr<uint64_t>(a);
+    volatile uint64_t* pb = (volatile uint64_t*)guest_ptr<uint64_t>(b);
     *pa = 0xaaaaaaaa55555555ull;
     *pb = 0xbbbbbbbb66666666ull;
     mem_decommit(a, 0x1000);
@@ -109,7 +109,7 @@ static int pinned_decommit() {
     mem_init();
     const uint64_t a = HEAP_BASE + 0x8000;
     erreurs += check(mem_commit(a, 0x1000), "commit pinned range");
-    volatile uint64_t* p = (volatile uint64_t*)GPTR(a);
+    volatile uint64_t* p = (volatile uint64_t*)guest_ptr<uint64_t>(a);
     *p = 0x777788889999aaaaull;
     mem_epingler(a, 0x1000);
     mem_decommit(a, 0x1000);

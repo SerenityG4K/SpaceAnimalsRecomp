@@ -25,6 +25,7 @@ CIBLE_LINUX = "x86_64-linux-gnu.2.31"
 # deux objets construits avec la même ligne de drapeaux aient la même cible (RECOMP_MACOS_CPU l'impose autrement).
 CIBLE_DARWIN_ARCH = "arm64"
 CIBLE_DARWIN_CPU = os.environ.get("RECOMP_MACOS_CPU", "apple-m2")
+RECOMP_MEM_OFFSET_DARWIN = 0x1000000000
 
 
 def dossiers_outils():
@@ -82,7 +83,7 @@ def cible_darwin(cxx):
     flags = ["-arch", CIBLE_DARWIN_ARCH, "-mcpu=" + CIBLE_DARWIN_CPU,
              "-mmacosx-version-min=" + version_cible_macos(),
              "-D_XOPEN_SOURCE=700", "-D_DARWIN_C_SOURCE",
-             "-DRECOMP_MEM_OFFSET=0x1000000000"]
+             f"-DRECOMP_MEM_OFFSET={RECOMP_MEM_OFFSET_DARWIN:#x}"]
     sdk = sdk_macos()
     if sdk:
         flags += ["-isysroot", sdk]
