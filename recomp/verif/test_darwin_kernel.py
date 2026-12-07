@@ -417,6 +417,15 @@ static int wait_address_wake() {
     return erreurs ? 1 : 0;
 }
 
+static int memory_available() {
+    int erreurs = 0;
+    const double libre = memoire_validable_libre_go();
+    std::fprintf(stdout, "available commit: %.3f GB\n", libre);
+    erreurs += check(libre > 0.0, "Darwin reports nonzero available memory");
+    erreurs += check(libre < 1024.0, "Darwin available memory remains physically plausible");
+    return erreurs ? 1 : 0;
+}
+
 int main(int argc, char** argv) {
     if (argc != 2) return 64;
     setenv("RECOMP_SPIN_US", "0", 1);   // force la voie condition_variable Darwin, sans attente active
@@ -429,6 +438,7 @@ int main(int argc, char** argv) {
     if (mode == "wait-restart") return wait_restart();
     if (mode == "wait-for-address") return wait_for_address();
     if (mode == "wait-address-wake") return wait_address_wake();
+    if (mode == "memory-available") return memory_available();
     return 64;
 }
 '''
@@ -514,6 +524,9 @@ class DarwinKernelTest(unittest.TestCase):
 
     def test_wait_for_address_signal_to_address_wakes_blocked_thread(self):
         self.run_probe("wait-address-wake")
+
+    def test_memory_available_uses_darwin_vm_statistics_not_proc_meminfo(self):
+        self.run_probe("memory-available")
 
 
 if __name__ == "__main__":

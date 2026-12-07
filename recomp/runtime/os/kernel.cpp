@@ -122,6 +122,18 @@ double memoire_validable_libre_go() {
     MEMORYSTATUSEX m{};
     m.dwLength = sizeof m;
     return GlobalMemoryStatusEx(&m) ? m.ullAvailPageFile / 1073741824.0 : 0.0;   // Go binaires, comme la RAM
+#elif defined(__APPLE__)
+    // macOS n'a pas /proc/meminfo ni une limite de « commit » directement comparable à Windows : l'approximation
+    // est la mémoire récupérable (libre + inactive + purgeable, déjà en octets dans la compatibilité sysinfo de
+    // plat_linux.h) plus le fichier d'échange encore libre (vm.swapusage, en octets). Sans cette branche, la voie
+    // Linux retournait toujours 0 et le jeu se croyait à court de mémoire dès le démarrage.
+    struct sysinfo si{};
+    sysinfo(&si);
+    unsigned long long dispo = si.freeram;
+    struct xsw_usage su{};
+    size_t n = sizeof su;
+    if (!sysctlbyname("vm.swapusage", &su, &n, nullptr, 0)) dispo += su.xsu_avail;
+    return dispo / 1073741824.0;
 #else
     // Linux : mémoire disponible + fichier d'échange libre (/proc/meminfo, en Ko)
     FILE* f = fopen("/proc/meminfo", "r");
