@@ -161,6 +161,7 @@ def main():
         os.remove(part)
     cmd = ["g++", "-o", part, "@" + rsp, "-static", "-static-libgcc", "-static-libstdc++",
            "-latomic", "-lwinmm", "-lgdi32", "-luser32", "-lole32",
+           "-lws2_32",                                 # réseau réel ouvert par un greffon (svc_bsd.cpp)
            "-lmfplat", "-lmfreadwrite", "-lmfuuid",   # extraits vidéo (record.cpp)
            "-Wl,--disable-high-entropy-va"]
     if plateforme.LINUX:

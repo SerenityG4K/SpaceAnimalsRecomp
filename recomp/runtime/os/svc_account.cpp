@@ -1,5 +1,6 @@
 // Services HLE : comptes (un utilisateur local unique, présélectionné), réseau (nifm : jamais
 // connecté) et sockets (bsd : refus). Démarrage hors ligne uniquement.
+#include "plugin.h"
 #include "svc_util.h"
 
 #include <atomic>
@@ -78,14 +79,21 @@ std::shared_ptr<Service> make_acc(const char* n) {
     });
 }
 
+// Réseau ouvert par un greffon (net_enable(SAR_NET_NIFM_UP) : plugin.cpp) : nifm dit le réseau connecté, avec l'adresse
+// IPv4 de l'hôte. Sinon, comme toujours : jamais connecté.
+bool nifm_connecte() { return (plugin_reseau() & RESEAU_NIFM) != 0; }
+
 std::shared_ptr<Service> make_nifm_request() {
     auto ev1 = std::make_shared<Event>(), ev2 = std::make_shared<Event>();
     return svc("nifm:IRequest", [ev1, ev2](Request& r) {
         switch (r.cmd) {
-        case 0: r.push<int32_t>(1); return true;                 // GetRequestState : Free (non accepté)
-        case 1: r.result = NIFM_NOT_CONNECTED; return true;      // GetResult
+        case 0: r.push<int32_t>(nifm_connecte() ? 3 : 1); return true;   // GetRequestState : Accepted, sinon Free
+        case 1: if (!nifm_connecte()) r.result = NIFM_NOT_CONNECTED; return true;   // GetResult
         case 2: r.out_copy.push_back(ev1->copy()); r.out_copy.push_back(ev2->copy()); return true;
-        case 3: case 4: case 6: case 8: case 11: case 12: case 13: case 14: case 15: case 16:
+        case 4:                                                  // Submit : l'état change tout de suite
+            if (nifm_connecte()) kernel_signal(ev1->obj.get(), true);
+            return true;
+        case 3: case 6: case 8: case 11: case 12: case 13: case 14: case 15: case 16:
         case 17: case 18: case 19: case 20: case 21: case 22: case 23:
             return true;
         }
@@ -95,16 +103,37 @@ std::shared_ptr<Service> make_nifm_request() {
 
 std::shared_ptr<Service> make_nifm_general() {
     return svc("nifm:IGeneralService", [](Request& r) {
+        const bool up = nifm_connecte();
         switch (r.cmd) {
         case 1: r.out.assign(16, 0); r.out[0] = 1; return true;  // GetClientId
         case 4: r.out_objects.push_back(make_nifm_request()); return true;   // CreateRequest
-        case 5: case 12: case 15: case 18: r.result = NIFM_NOT_CONNECTED; return true;
-        case 21: case 22: r.push<uint8_t>(0); return true;      // IsAny…RequestAccepted
+        case 12:                                                  // GetCurrentIpAddress
+            if (!up) { r.result = NIFM_NOT_CONNECTED; return true; }
+            r.push<uint32_t>(reseau_adresse_ipv4());
+            return true;
+        case 15: {                                                // GetCurrentIpConfigInfo : adresse, masque, passerelle, DNS
+            if (!up) { r.result = NIFM_NOT_CONNECTED; return true; }
+            const uint32_t ip = reseau_adresse_ipv4(), masque = 0x00ffffff;   // 255.255.255.0 (octets dans l'ordre du réseau)
+            const uint32_t passerelle = (ip & masque) | 0x01000000u, dns = passerelle;
+            r.push<uint8_t>(1);                                   // IpAddressSetting : automatique
+            r.push(ip); r.push(masque); r.push(passerelle);
+            r.push<uint8_t>(1);                                   // DnsSetting : automatique
+            r.push(dns); r.push(dns);
+            return true;
+        }
+        case 18:                                                  // GetInternetConnectionStatus : filaire, connecté
+            if (!up) { r.result = NIFM_NOT_CONNECTED; return true; }
+            r.push<uint8_t>(2); r.push<uint8_t>(3); r.push<uint8_t>(4);
+            return true;
+        case 5:                                                   // GetCurrentNetworkProfile (B : profil) : vide
+            if (!up) { r.result = NIFM_NOT_CONNECTED; return true; }
+            if (auto b = r.out_buf(); b.addr) memset((void*)b.addr, 0, b.size);
+            return true;
+        case 21: case 22: r.push<uint8_t>(up ? 1 : 0); return true;   // IsAny…RequestAccepted
         }
         return false;
     });
 }
-
 struct Registrar {
     Registrar() {
         for (const char* n : {"acc:u0", "acc:u1", "acc:su", "acc:aa"})

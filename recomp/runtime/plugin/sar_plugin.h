@@ -5,11 +5,17 @@
 // keep the same names, shapes and rules, so its code mostly compiles unchanged against this header with a few
 // #defines (MkwCpu -> SarCpu, ...). Differences from mkw-recomp are marked "SAR:".
 //
-// A plugin is a shared library (.dll on Windows, .so on Linux) in mods/<mod>/plugin/ of the game folder, next to
-// mods/<mod>/mod.json. The runtime loads it at start when the player has the mod enabled (recomp.ini `mods=`,
-// `--mod <name>`, RECOMP_MODS, or the launcher's Mods page), before the game code is loaded, and calls its exported
-// sar_plugin_init. Everything the plugin may use of the runtime is in the table it gets there; the table only grows,
-// so a plugin built against version N keeps loading on later runtimes.
+// A plugin is a shared library (.dll on Windows, .so on Linux) in mods/<mod>/plugin/ of the game folder (the folder
+// with lanceur.exe and recomp/). The runtime loads it at start when the player has the mod enabled (recomp.ini
+// `mods = a, b`, `--mod <name>`, RECOMP_MODS=a,b), and calls its exported sar_plugin_init. Everything the plugin may use
+// of the runtime is in the table it gets there; the table only grows, so a plugin built against version N keeps
+// loading on later runtimes.
+//
+// SAR: when. The guest modules are already loaded and the runtime's own replacements (HLE) registered when
+// sar_plugin_init runs, and no guest code has run yet (mkw-recomp calls its init before the game code loads): so
+// guest_modules() is non-zero there, and module_base, guest_symbol, stock and override_symbol all work in it. Then
+// every plugin's on_game_loaded callbacks run, then the overrides take effect, then the game starts. A refused plugin
+// is unloaded and its overrides dropped.
 //
 // Threads: guest code runs on guest threads, which are plain host threads (SAR: there is no virtual-core lock, so a
 // plugin may block inside an override; core_away / core_back exist for mkw-recomp sources and cost nothing). A
@@ -66,9 +72,9 @@ enum {   // SarPad.buttons bits
 typedef struct SarPad {
     uint32_t size;           // sizeof(SarPad) of the runtime
     int player;              // 0: player 1 (with the keyboard), 1-7: the others
-    uint64_t buttons;        // 1 << SAR_PAD_*
+    uint64_t buttons;        // 1 << SAR_PAD_*; the bits above SAR_PAD_DOWN are the Npad's own (stick directions...)
     int32_t lx, ly, rx, ry;  // the sticks, -32767..32767, up and right positive
-    int guide;               // the Guide (Xbox, PS, Home) button held; player 1 only
+    int guide;               // reserved: always 0 in this version (the Guide button opens the runtime's menu)
 } SarPad;
 typedef void (*SarPadFn)(SarPad *pad, void *user);
 
@@ -79,8 +85,9 @@ typedef void (*SarFunctionFn)(const char *module, uint64_t addr, int hooked, voi
 
 // SAR: what net_enable turns on (docs/PLUGIN-ABI.md, "Network").
 enum {
-    SAR_NET_OUTBOUND = 1,    // bsd:u / bsd:s connect, sendto, recvfrom and name lookups reach the real network
-                             // (default: loopback only, every other destination unreachable)
+    SAR_NET_OUTBOUND = 1,    // bsd:u / bsd:s sockets (TCP and UDP) and name lookups reach the real network through
+                             // the host's sockets (default: loopback TCP inside the game only, everything else
+                             // unreachable)
     SAR_NET_NIFM_UP = 2,     // nifm: the network is available and connected, IPv4 configuration from the host
 };
 
@@ -91,31 +98,33 @@ typedef struct SarPluginApi {
     // ---- who and where
     const char *port_version;   // SpaceAnimalsRecomp's version (recomp/VERSION), "1.2.0"
     const char *game_version;   // the game's display version, "2.0.0": pick your address table by it
-    const char *game_id;        // main's build id (hex, from its NSO header): a new build may move addresses
+    const char *game_id;        // SHA-256 of main as the copy's index gives it (hex): another build may move addresses
     const char *mod_dir;        // this plugin's mod folder (mods/<mod>), for its own files and libraries
     const char *mod_name;
 
     // ---- any time
     void (*log)(const char *fmt, ...);            // a line in recomp_run.log, tagged with the mod
-    const char *(*cfg_get)(const char *name);     // a RECOMP_* setting (environment, then recomp.ini); NULL if unset
-    int (*guest_modules)(void);                   // guest modules loaded so far: non-zero once overrides by name are late
+    // a RECOMP_* setting (environment, then recomp.ini: RECOMP_SHOW_FPS reads show_fps); NULL if unset. Also
+    // "RECOMP_LOG_PATH" (absolute path of this run's recomp_run.log) and "RECOMP_SAVE_DIR" (the save folder), for a
+    // mod's bug report
+    const char *(*cfg_get)(const char *name);
+    int (*guest_modules)(void);                   // guest modules loaded (SAR: already non-zero in sar_plugin_init)
     uint64_t (*guest_symbol)(const char *name);   // a guest module's exported definition (global scope), 0 if none
-    uint64_t (*module_base)(const char *name);    // "main", "subsdk0".."subsdk3", "sdk": load address, 0 before load
+    uint64_t (*module_base)(const char *name);    // "main", "subsdk0".."subsdk3", "sdk": load address, 0 if none
 
-    // ---- only from sar_plugin_init (before the game code loads); 1 done, 0 refused (logged)
+    // ---- from sar_plugin_init or on_game_loaded's callback (before any guest code runs); 1 done, 0 refused (logged)
     // Every reference to name (an nn:: SDK function or any other export of any module) runs fn instead: the PLT
     // calls from other modules always, direct calls inside the defining module when name is hooked (see the top).
     // No limit on how many. Two plugins on one name chain: the one loaded later runs first, and its call_original
     // reaches the earlier one, then the runtime's own replacement, then the game's code.
     int (*override_symbol)(const char *name, SarGuestFn fn);
     // The runtime's own replacement of name (its HLE), NULL if it has none: a plugin chains to it by calling it with
-    // the same SarCpu.
+    // the same SarCpu (call_original reaches it too, through the chain).
     SarGuestFn (*stock)(const char *name);
-    // cb(user) runs once the game code is loaded and before any guest code runs: module_base, guest_symbol,
-    // guest_exports and function_starts answer there, and override_address is still allowed.
+    // cb(user) runs after every plugin's sar_plugin_init and before any guest code runs; override_symbol and
+    // override_address are still allowed there (a plugin written for mkw-recomp installs its address overrides here).
     void (*on_game_loaded)(void (*cb)(void *user), void *user);
 
-    // ---- from sar_plugin_init or on_game_loaded's callback; 1 done, 0 refused (logged)
     // Calls that reach guest address addr run fn instead, with c->pc == addr and the caller in c->x[30]: indirect
     // calls always, direct calls when addr is hooked (is_hooked). addr must be a function start the recompiler emitted
     // (function_starts); any other address is refused. Chains as override_symbol does.
@@ -146,11 +155,11 @@ typedef struct SarPluginApi {
     // before the process ends; it should return within about two seconds. 1 done.
     int (*on_exit)(void (*cb)(void *user), void *user);
     void (*quit)(void);   // ends the game as the window's close button does (caches written, on_exit callbacks)
-    // The game's clock in 60 Hz ticks (presented frames counted at the virtual screen's rate) and the host's
-    // monotonic clock in nanoseconds, read together.
+    // The frames the game has presented so far (nvnQueuePresentTexture; at the virtual screen's rate, recomp.ini
+    // refresh_rate, 60 Hz by default) and the host's monotonic clock in nanoseconds, read together.
     void (*game_clock)(uint64_t *game_ticks, uint64_t *mono_ns);
 
-    // ---- SAR: hooks, symbols and functions (on_game_loaded's callback or later)
+    // ---- SAR: hooks, symbols and functions (from sar_plugin_init on)
     // 1 when direct calls to addr go through the dispatch (recomp/hooks.txt or a mod's hooks.txt at build time), so an
     // override sees every call; 0 when only indirect calls reach an override.
     int (*is_hooked)(uint64_t addr);
@@ -172,13 +181,13 @@ typedef struct SarPluginApi {
 
     // ---- SAR: the network, any time; returns the flags now on
     // Turns on (on = 1) or off the runtime's real network for the game: SAR_NET_* flags. Off by default; the player's
-    // recomp.ini network = off refuses it (0 returned and logged).
+    // recomp.ini `network = off` refuses it (0 returned and logged). Sockets opened while it was off stay as they are.
     uint32_t (*net_enable)(uint32_t flags, int on);
 
     // ---- SAR: the session lock, any time; returns the previous state
-    // While locked: the virtual screen's rate stays at 60 Hz (the refresh setting is greyed in the menu with the mod's
-    // name), RECOMP_KEY_SCRIPT and RECOMP_INPUT_RECORD stop feeding the pad. For an online match where every peer must
-    // step at the same rate.
+    // While locked (an online match, where every peer must step at the console's rate): RECOMP_KEY_SCRIPT and
+    // RECOMP_INPUT_RECORD stop feeding and recording the pad. The virtual screen's rate (refresh_rate) is read at start
+    // only: locking with a rate other than 60 Hz logs a warning, and the plugin should ask the player to restart at 60.
     int (*session_lock)(int locked);
 
     // ---- named extensions, any time: the table of extension name at version, NULL if this runtime has none.

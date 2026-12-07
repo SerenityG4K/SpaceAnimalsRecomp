@@ -130,7 +130,12 @@ struct Settings {
     // 2 moyen, 3 grand : sur un téléviseur, de loin).
     bool show_fps = false;
     int menu_size = 2;
-    std::string file;                // fichier de réglages utilisé
+    // Mods à greffon natif activés (plugin.cpp, docs/PLUGIN-ABI.md) : noms de dossiers de mods/, séparés par des
+    // virgules ; RECOMP_MODS et --mod <nom> s'y ajoutent. Vide : aucun greffon chargé.
+    std::string mods;
+    // network = off : aucun greffon n'ouvre le réseau réel au jeu (net_enable refusé) ; le jeu reste hors ligne
+    bool network = true;
+    std::string file;               // fichier de réglages utilisé
 };
 
 // Écriture de recomp.ini, la même dans le jeu (settings.cpp, settings_ecrire.cpp) et dans le launcher (lanceur.cpp, qui

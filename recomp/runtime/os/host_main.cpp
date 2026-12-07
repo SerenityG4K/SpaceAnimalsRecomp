@@ -6,6 +6,7 @@
 #endif
 #include "hos.h"
 #include "settings.h"
+#include "plugin.h"
 #include "vk_render.h"
 
 #ifdef _WIN32
@@ -883,6 +884,7 @@ int main(int argc, char** argv) {
         manifest = d + PSEP "manifest.txt";
     }
     g_logfile = fopen(logpath.c_str(), "w");
+    plugin_chemin_journal(logpath.c_str());
     journal_systeme();           // version, Windows, processeur, mémoire : en tête de chaque journal (rapport de bug)
 #ifdef _WIN32
     HLOG("main", "Windows display scaling of the main screen: %u %% (%s)", GetDpiForSystem() * 100 / 96, g_dpi_mode);
@@ -953,6 +955,8 @@ int main(int argc, char** argv) {
     uint64_t f2 = register_native("rtld:marquer_initialisé", native_nop);
     uint64_t f3 = register_native("rtld:init_modules", native_init_modules);
     uint64_t f4 = register_native("rtld:fini_modules", native_fini_modules);
+    // greffons des mods activés (plugin.cpp) : après les remplacements du runtime, avant le tri définitif du dispatch
+    plugin_charger(argc, argv);
     rt_dispatch_finalize();
     build_host_map();
     for (auto& m : g_modules) {

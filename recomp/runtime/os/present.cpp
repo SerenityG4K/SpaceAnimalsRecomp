@@ -5,6 +5,7 @@
 #ifdef _WIN32
 #include "gfx.h"
 #include "menu.h"
+#include "plugin.h"
 #include "settings.h"
 
 #define NOMINMAX
@@ -164,6 +165,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CLOSE:
         HLOG("gfx", "window closed: process exiting");
+        plugin_fin();         // on_exit des greffons (2 s au plus)
         vkr::save_caches();   // pipelines créés pendant la partie
         fflush(nullptr);
         kbm_release();
@@ -360,6 +362,7 @@ void gfx_present(const float rgba[4], uint64_t frame) {
 // utilisateur. La surface Vulkan est créée par SDL (gfx_vk_surface), sur le fil du rendu.
 #include "gfx.h"
 #include "menu.h"
+#include "plugin.h"
 #include "scancodes.h"
 #include "settings.h"
 #include "plat_linux.h"
@@ -670,6 +673,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 HLOG("gfx", "window closed: process exiting");
+                plugin_fin();         // on_exit des greffons (2 s au plus)
                 vkr::save_caches();   // pipelines créés pendant la partie
                 fflush(nullptr);
                 _exit(0);

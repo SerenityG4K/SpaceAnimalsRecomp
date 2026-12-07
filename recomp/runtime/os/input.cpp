@@ -24,6 +24,7 @@
 // (SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS) ; un Joy-Con seul se tient à l'horizontale, comme une petite manette.
 #include "gfx.h"
 #include "menu.h"
+#include "plugin.h"
 #include "settings.h"
 
 #ifdef _WIN32
@@ -695,9 +696,11 @@ HostPad host_poll_input() {
     static const uint64_t t_first = GetTickCount64();
     bool pressing = autopress || (press_until >= 0 && GetTickCount64() - t_first < (uint64_t)press_until * 1000);
     const uint64_t ms = GetTickCount64() - t_first;
-    input_record(ms, p.buttons | stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT));
-    if (pressing && (GetTickCount64() % 2000) < 100) p.buttons |= BTN_A;
-    const uint64_t script = key_script_buttons(ms);
+    // partie en ligne d'un greffon (plugin.cpp, session_lock) : ni script, ni enregistrement, ni appui automatique
+    const bool session = plugin_session_verrouillee();
+    if (!session) input_record(ms, p.buttons | stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT));
+    if (pressing && !session && (GetTickCount64() % 2000) < 100) p.buttons |= BTN_A;
+    const uint64_t script = session ? 0 : key_script_buttons(ms);
     p.buttons |= script & ~((BTN_LS_LEFT | BTN_RS_LEFT) * 0xF);
     // directions de stick du script : stick penché à fond, sauf si le joueur le penche déjà
     auto dir = [&](uint64_t base, int i) { return (script & base << i) != 0; };

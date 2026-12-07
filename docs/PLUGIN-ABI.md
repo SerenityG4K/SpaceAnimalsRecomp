@@ -26,9 +26,18 @@ It stays generic: the runtime names no game service and ships nothing of any mod
     ...                 the mod's own files (api->mod_dir)
 ```
 
-A mod is enabled by recomp.ini `mods=starfoxmp,...`, `--mod starfoxmp` (repeatable), `RECOMP_MODS`, or the
-launcher's Mods page, which writes recomp.ini. Settings per mod: `%APPDATA%\SpaceAnimalsRecomp\mod-settings\<mod>.ini`
-(`~/.local/share/SpaceAnimalsRecomp/mod-settings/` on Linux), outside `mods/` so an update keeps them.
+A mod is enabled by recomp.ini `mods = starfoxmp, ...` (section `[game]`), `--mod starfoxmp` (repeatable) or
+`RECOMP_MODS=starfoxmp,...`; the three add up. A later launcher Mods page will write recomp.ini. Version 1 of the
+runtime does not read mod.json yet: it loads every library in `mods/<mod>/plugin/` that exports `sar_plugin_init`
+(others are logged and ignored). Settings per mod: `mod-settings/<mod>.ini` next to the save folder
+(`%APPDATA%\SpaceAnimalsRecomp\mod-settings\` on Windows), outside `mods/` so an update keeps them. Libraries are
+loaded in place: Windows keeps a loaded DLL from being overwritten (renaming it works), so a mod's updater replaces
+it once the game process has exited (`on_exit` runs just before).
+
+Other switches: `RECOMP_MODS_DIR=<dir>` (mods somewhere else, for development), `RECOMP_NO_MODS=1` (start the game
+with no plugin whatever recomp.ini says), `RECOMP_DUMP_SYMBOLS=<file>` (below). The shader survey of a build runs with
+a hidden window and never loads plugins. With no mod enabled the loader returns at once: players without mods pay
+nothing.
 
 ## Build-time hooks (what differs from mkw-recomp)
 
@@ -53,28 +62,33 @@ plugin design extends it:
    tick, its error dialog). The mod lists them in `mods/<mod>/hooks.txt`, same format as recomp/hooks.txt:
    `<module> <exported symbol>` or `<module> 0x<offset>`.
 3. **Build.** `fullbuild.py hooked_addrs(m)` reads recomp/hooks.txt **and the hooks.txt of every mod installed in
-   mods/** (installed, not enabled: enabling or disabling a mod never needs a rebuild). It writes the final set to
-   `build/full/hooks_built.txt`, which the runtime reads for `is_hooked`. Only the batches containing a caller of a
-   new hooked function change text, so the launcher's incremental rebuild redoes only those (lots.txt keeps the batch
+   mods/** (installed, not enabled: enabling or disabling a mod never needs a rebuild). It writes the final set per
+   module to `build/full/<module>/hooks_built.txt`, which the runtime reads for `is_hooked`. A bad line in a mod's
+   hooks.txt is logged and skipped: a mod never breaks the build. Only the batches containing a caller of a new
+   hooked function change text, so the launcher's incremental rebuild redoes only those (lots.txt keeps the batch
    boundaries fixed).
-4. **Launcher.** When a mod's hooks.txt differs from what `hooks_built.txt` was built with, the Mods page says "this
-   mod needs a rebuild" and offers REBUILD NOW (the update flow's prompt). The runtime still starts: the plugin sees
-   `is_hooked(addr) == 0` and can tell the player.
+4. **Launcher.** `preparer.py` counts `mods/*/hooks.txt` among the recompiler's inputs, so installing a mod with a
+   hooks file triggers the incremental rebuild at the next launch. On an older build the runtime still starts: the
+   plugin sees `is_hooked(addr) == 0`, and the log names every overridden function that is not hooked.
 5. **Cost.** A hooked function costs one dispatch lookup per call (the 16 384-entry cache answers first), mod enabled
    or not. Hooks files should stay short; a per-frame function is fine, an inner-loop helper is not.
 
 ## Overrides and chaining
 
-- `override_symbol(name, fn)` resolves name in the global scope (main, subsdk*, sdk: the loader's `g_global`) or,
-  for a name defined in several modules, every definition. It is recorded during `sar_plugin_init` and applied after
-  the runtime's own HLE replacements (`gfx_init`, `hle_os_init`, ...), so `stock(name)` returns the runtime's.
+- **When.** `sar_plugin_init` runs after the guest modules are loaded and the runtime's HLE replacements are
+  registered (`gfx_init`, `hle_os_init`, ...), so `guest_modules()`, `guest_symbol`, `module_base` and `stock` already
+  answer in init. Then every plugin's `on_game_loaded` callbacks run, then the overrides are applied.
+- `override_symbol(name, fn)` takes every module's export of that name (main, subsdk*, sdk). `stock(name)` returns
+  the runtime's HLE replacement when there is one, NULL when the game's own code is underneath (`call_original`
+  reaches either).
 - `override_address(addr, fn)` takes any function start the recompiler emitted (`rt_lookup(addr)` non-null before
   overrides; `function_starts` lists them). Anything else is refused, never fatal.
 - **Chain.** Per overridden address the runtime keeps `[game's f_addr or HLE] <- plugin A <- plugin B`. The dispatch
-  entry is a runtime trampoline for that address; it sets a thread-local "chain position" and calls the top link.
-  `call_original(c)` calls the next link down with the same `SarCpu`. Trampolines are a fixed array of
-  `template<int N> void tramp(CPUState*)` (4096 slots), each knowing its address by index: no code generation at run
-  time, no W^X issue.
+  entry is a runtime trampoline for that address; it records the chain position for that `SarCpu` (not per host
+  thread: guest fibers switch CPU states on one thread) and calls the top link. `call_original(c)` calls the next link
+  down with the same `SarCpu`; several plugins, or several libraries of one mod, chain on one address. Trampolines are
+  a fixed array of `template<int N> void tramp(CPUState*)` (1024 addresses), each knowing its address by index: no
+  code generation at run time, no W^X issue. At most 16 plugin libraries are loaded.
 - All overrides go into the dispatch table **before** `rt_dispatch_finalize()` (host_main.cpp). After it, the table is
   read lock-free by guest threads, so later overrides are refused. This is why `override_address` is allowed only in
   `sar_plugin_init` and `on_game_loaded`, as in mkw-recomp.
@@ -93,15 +107,19 @@ plugin design extends it:
 
 ## Network
 
-Today `svc_bsd.cpp` is offline by design: sockets exist, loopback TCP works, any other destination is unreachable,
-and nifm reports no network. A networking mod can live with that by overriding nn::socket::* entirely (MKWMP's way on
-mkw-recomp), but the cleaner path is in the runtime:
+Without a plugin `svc_bsd.cpp` stays offline by design: sockets exist, loopback TCP between the game's own sockets
+works, any other destination is unreachable, and nifm reports no network. A plugin opens the network at run time:
 
-- `net_enable(SAR_NET_OUTBOUND, 1)`: bsd:u / bsd:s forward socket, connect, send/recv, sendto/recvfrom, poll,
-  getaddrinfo to the host's sockets (Winsock / POSIX), keeping the eventfd and loopback behavior. Errno mapping to
-  the FreeBSD values already used there.
-- `net_enable(SAR_NET_NIFM_UP, 1)`: nifm reports a connected network with the host's IPv4 configuration.
-- recomp.ini `network = off` (player's choice) overrides any mod.
+- `net_enable(SAR_NET_OUTBOUND, 1)`: a game socket gets a host socket (Winsock / POSIX) the first time it leaves the
+  game: a TCP connect to an address where no game socket listens (127.0.0.1 included, so a local server outside the
+  game works), a UDP bind or sendto. Send/recv, sendto/recvfrom, poll (host sockets and the game's eventfds in one
+  call), non-blocking mode (fcntl, FIONBIO), SO_ERROR, getsockname/getpeername, shutdown and the common socket options
+  follow; errors map to the FreeBSD errno values. TCP listen stays the in-game loopback. sfdnsres GetAddrInfoRequest
+  (6) and its WithOptions form (12) resolve through the host. IPv4 only.
+- `net_enable(SAR_NET_NIFM_UP, 1)`: nifm reports a connected network (requests accepted, wired, the host's outbound
+  IPv4 address with a /24 mask).
+- recomp.ini `network = off` (`[game]`, the player's choice; on by default) refuses `net_enable`: the call returns 0
+  and the plugin can tell the player.
 
 nn::account, nn::friends, nn::nsd, nn::ssl stay offline in the runtime: the mod decides what they answer through
 overrides (a signed-in account, its lobby's address, its CA), exactly as MKWMP does.
@@ -112,8 +130,9 @@ overrides (a signed-in account, its lobby's address, its CA), exactly as MKWMP d
 change or replace each pad (replays, a remote player as a local controller in a future co-op mode). Only player 1 is
 pushed today; players 2-8 follow "several controllers at once" on the roadmap and get the same filter.
 
-`session_lock(1)` pins the virtual screen at 60 Hz, greys the refresh setting in the menu and stops
-RECOMP_KEY_SCRIPT / RECOMP_INPUT_RECORD (mkw-recomp's `hacks_lock`): online peers must step at the console's rate.
+`session_lock(1)` stops RECOMP_KEY_SCRIPT, RECOMP_INPUT_RECORD and autopress while held (mkw-recomp's `hacks_lock`)
+and logs a warning when the virtual screen is not at 60 Hz: online peers must step at the console's rate, and the
+refresh rate changes only at the next launch, so the mod should tell the player.
 
 ## UI (extension "ui", after version 1)
 
@@ -136,25 +155,24 @@ launcher. Drawing goes into `menu_vk.cpp`'s frame, under the menu. As an extensi
 | `input_filter` | same |
 | overlay, settings tab, mod page | extension "ui" (next) |
 | sockets reaching the internet | `net_enable` (runtime), or override nn::socket |
-| symbol import for Ghidra | `guest_exports`, `function_starts`; `recomp_main --dump-symbols <file>` writes both as text |
+| symbol import for Ghidra | `guest_exports`, `function_starts`; `RECOMP_DUMP_SYMBOLS=<file>` writes both as text at startup |
 
-## Implementation plan
+## Status
 
-Phase 1, the loader and the blockers (version 1 without UI):
+Version 1, this document's first implementation:
 
-1. `runtime/plugin/plugin.cpp` (+ `plugin.h`): parse mods/ and mod.json, `LoadLibraryW` / `dlopen(RTLD_LOCAL)`,
-   `sar_plugin_init` guarded (a fault declines the plugin), refusal box through the existing panic/message path,
-   the API table, override records, the chain trampolines, `hooks_built.txt` reading.
-2. `host_main.cpp`: `plugin_load_all()` after `settings_init`, before `load_modules`; after the HLE inits and before
-   `rt_dispatch_finalize()`: `plugin_game_loaded()` (callbacks, then overrides applied). `on_exit` from the window
-   close / quit path.
-3. `fullbuild.py hooked_addrs`: read mods/*/hooks.txt; write `build/full/hooks_built.txt`. `preparer.py` adds those
-   files to the recompiler's inputs so a change triggers the rebuild.
-4. `settings.cpp`: `mods=`, `--mod`, `RECOMP_MODS`, `network=`.
-5. `svc_hid.cpp`: the input filter. `hle_gfx.cpp nvnQueuePresentTexture`: `on_guest_frame`.
-6. `--dump-symbols`, `--probe-plugin` (loads a test plugin, checks override/chain/call on a known sdk export).
-7. Test plugin `tools/plugin/probe_plugin.c` and a CI build against the header alone (`-Werror`, no runtime symbols).
+- `runtime/os/plugin.cpp` (+ `plugin.h`): mod discovery, library loading (`LoadLibraryEx` / `dlopen(RTLD_LOCAL)`),
+  the API table, override records, the chain trampolines, `hooks_built.txt`, per-mod log and settings, refusal
+  notices (a plugin that declines is named in a notice at the top of the screen for 15 s, and in the log).
+- `host_main.cpp`: plugins load after the HLE inits, before `rt_dispatch_finalize()`. `on_exit` runs from the window
+  close, the menu's Quit and the guest's ExitProcess: once, 2 s at most.
+- `fullbuild.py`, `preparer.py`: mods' hooks.txt, `hooks_built.txt`.
+- `settings.cpp`: `mods =`, `network =`. `svc_hid.cpp`: the input filter. `hle_gfx.cpp`: `on_guest_frame`.
+  `input.cpp`: the session lock. `svc_bsd.cpp`, `svc_account.cpp` (nifm): `net_enable`.
+- `cfg_get("RECOMP_LOG_PATH")`, `cfg_get("RECOMP_SAVE_DIR")` for a mod's bug report.
+- `tools/plugin/probe_plugin.c`: a test plugin that touches every entry and logs what it sees (build lines at its top).
 
-Phase 2: `svc_bsd.cpp` outbound mode and nifm (net_enable), session_lock. Phase 3: extension "ui", the launcher's
-Mods page (enable, options, rebuild prompt). The game-specific work (NPLN redirection, which addresses to hook) is the
-mod's, in its own repository.
+Next, in separate changes: extension "ui" (overlay, popups, tooltips, toasts, a settings page per mod in the in-game
+menu), the launcher's Mods page (install from a zip, enable, options, the rebuild prompt), and a second instance on
+one PC for local multiplayer tests. The game-specific work (NPLN redirection, which addresses to hook) is the mod's,
+in its own repository.
