@@ -217,6 +217,9 @@ void rename_native(uint64_t addr, const std::string& name);
 // remplace une fonction exportée (appels via PLT / pointeurs) par une fonction native
 bool override_export(const char* sym, RecompFn fn);
 void gfx_init();      // hle_gfx.cpp : remplacements graphiques (avant rt_dispatch_finalize)
+// host_main.cpp : --instance N / RECOMP_INSTANCE (1 sans elle), et le titre de la fenêtre qui va avec (« [N] »)
+int instance_jeu();
+const char* titre_fenetre();
 std::string save_dir_path();   // svc_fs.cpp : dossier des sauvegardes du joueur (%APPDATA%\SpaceAnimalsRecomp\save)
 void hle_os_init();   // hle_os.cpp : fibres nn::os
 void hle_audio_init();

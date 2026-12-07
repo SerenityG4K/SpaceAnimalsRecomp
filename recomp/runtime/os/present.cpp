@@ -26,6 +26,14 @@ namespace vkr {
 void save_caches();   // vk_render.cpp : écrit pipelines.cache
 }
 namespace {
+// titre de la fenêtre (« [N] » d'une --instance) pour CreateWindowW
+std::wstring titre_large() {
+    const char* t = titre_fenetre();
+    const int n = MultiByteToWideChar(CP_UTF8, 0, t, -1, nullptr, 0);
+    std::wstring w(n > 0 ? n - 1 : 0, L'\0');
+    if (n > 1) MultiByteToWideChar(CP_UTF8, 0, t, -1, w.data(), n);
+    return w;
+}
 
 std::once_flag g_once;
 HWND g_hwnd = nullptr;
@@ -208,7 +216,7 @@ void window_thread() {
     }
     RECT r{0, 0, g_w, g_h};
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW, FALSE, 0, GetDpiForSystem());
-    g_hwnd = CreateWindowW(L"recomp_main", L"StarFox Remake [recompiled]", WS_OVERLAPPEDWINDOW,
+    g_hwnd = CreateWindowW(L"recomp_main", titre_large().c_str(), WS_OVERLAPPEDWINDOW,
                            CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left, r.bottom - r.top, nullptr,
                            nullptr, inst, nullptr);
     // RECOMP_WINDOW_HIDDEN=1 : la fenêtre existe (Vulkan y présente ses images) mais n'est jamais montrée, ni dans la
@@ -245,7 +253,7 @@ void* gfx_window_handle() { return g_hwnd; }
 
 void gfx_status(const char* text) {
     char title[160];
-    snprintf(title, sizeof title, "StarFox Remake [recompiled]  -  %s", text);
+    snprintf(title, sizeof title, "%s  -  %s", titre_fenetre(), text);
     if (g_hwnd) SetWindowTextA(g_hwnd, title);
 }
 
@@ -271,7 +279,7 @@ void gfx_count_frame(uint64_t frame) {
         static int n = 0;
         if (++n % 10 == 0) HLOG("gfx", "%.1f fps (frame %llu, Vulkan)", g_fps, (unsigned long long)frame);
         char title[96];
-        snprintf(title, sizeof title, "StarFox Remake [recompiled]  -  %.0f fps", g_fps);
+        snprintf(title, sizeof title, "%s  -  %.0f fps", titre_fenetre(), g_fps);
         if (g_hwnd) SetWindowTextA(g_hwnd, title);
     }
 }
@@ -596,7 +604,7 @@ void creer_fenetre() {   // fil principal
             }
         }
     }
-    SDL_Window* w = SDL_CreateWindow("StarFox Remake [recompiled]", g_w, g_h, f);
+    SDL_Window* w = SDL_CreateWindow(titre_fenetre(), g_w, g_h, f);
     if (!w) {
         HLOG("gfx", "SDL_CreateWindow failed: %s", SDL_GetError());
         return;
@@ -750,7 +758,7 @@ void gfx_window_pixels(int* w, int* h) {
 
 void gfx_status(const char* text) {
     char title[160];
-    snprintf(title, sizeof title, "StarFox Remake [recompiled]  -  %s", text);
+    snprintf(title, sizeof title, "%s  -  %s", titre_fenetre(), text);
     {
         std::lock_guard<std::mutex> lk(g_lk);
         g_titre = title;
@@ -793,7 +801,7 @@ void gfx_count_frame(uint64_t frame) {
             static int n = 0;
             if (++n % 10 == 0) HLOG("gfx", "%.1f fps (frame %llu, Vulkan)", g_fps, (unsigned long long)frame);
             char t[96];
-            snprintf(t, sizeof t, "StarFox Remake [recompiled]  -  %.0f fps", g_fps);
+            snprintf(t, sizeof t, "%s  -  %.0f fps", titre_fenetre(), g_fps);
             g_titre = t;
             g_titre_neuf = titre = true;
         }

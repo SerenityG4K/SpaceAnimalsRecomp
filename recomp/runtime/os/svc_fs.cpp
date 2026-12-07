@@ -398,6 +398,12 @@ const fs::path& save_root() {
                  compter_fichiers(ancien));
             return ancien;
         }
+        if (instance_jeu() > 1) {   // --instance N : un dossier à elle, jamais repris de l'ancien emplacement
+            const fs::path p = fs::path(appdata) / "SpaceAnimalsRecomp" / ("instance-" + std::to_string(instance_jeu())) / "save";
+            fs::create_directories(p, ec);
+            HLOG("fs", "saves: %s (instance %d, %zu file(s))", p.u8string().c_str(), instance_jeu(), compter_fichiers(p));
+            return p;
+        }
         const fs::path nouveau = fs::path(appdata) / "SpaceAnimalsRecomp" / "save";
         const size_t n_ancien = fs::is_directory(ancien, ec) ? compter_fichiers(ancien) : 0;
         size_t n_nouveau = fs::is_directory(nouveau, ec) ? compter_fichiers(nouveau) : 0;

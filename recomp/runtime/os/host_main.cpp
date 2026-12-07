@@ -822,6 +822,38 @@ bool version_du_jeu_a_jour() {
     return false;
 }
 
+// --instance N ou RECOMP_INSTANCE=N (N de 2 à 9) : une autre copie du jeu sur le même PC, pour essayer le jeu en
+// ligne à deux (un greffon réseau). Ses propres sauvegardes et réglages de mods (%APPDATA%\SpaceAnimalsRecomp\instance-N,
+// svc_fs.cpp), son journal (recomp_run_N.log) et « [N] » au titre de la fenêtre. recomp.ini reste commun. 1 ou rien :
+// comme avant. RECOMP_INSTANCE est posé pour la suite (greffons : cfg_get, processus enfants).
+namespace hos {
+int g_instance = 1;
+void instance_init(int argc, char** argv) {
+    const char* v = getenv("RECOMP_INSTANCE");
+    for (int i = 1; i + 1 < argc; i++)
+        if (!strcmp(argv[i], "--instance")) v = argv[i + 1];
+    if (!v || !*v) return;
+    const int n = atoi(v);
+    if (n < 1 || n > 9) {
+        fprintf(stderr, "--instance %s: 1 to 9 expected, ignored\n", v);
+        return;
+    }
+    g_instance = n;
+    const std::string s = std::to_string(n);
+#ifdef _WIN32
+    _putenv_s("RECOMP_INSTANCE", s.c_str());
+#else
+    setenv("RECOMP_INSTANCE", s.c_str(), 1);
+#endif
+}
+int instance_jeu() { return g_instance; }
+const char* titre_fenetre() {
+    static const std::string t =
+        std::string("StarFox Remake [recompiled]") + (g_instance > 1 ? " [" + std::to_string(g_instance) + "]" : "");
+    return t.c_str();
+}
+}  // namespace hos
+
 int main(int argc, char** argv) {
 #ifndef _WIN32
     // Nombres toujours avec un point : sur un système non anglais (fr_FR…), SDL passe un moment la locale du processus
@@ -851,6 +883,8 @@ int main(int argc, char** argv) {
         else if (a == "--trace-nvn") g_trace_nvn = true;
         else if (a == "--profile" && i + 1 < argc) profile_at = atof(argv[++i]);
     }
+    instance_init(argc, argv);
+    if (g_instance > 1 && logpath == "recomp_run.log") logpath = "recomp_run_" + std::to_string(g_instance) + ".log";
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--save-dir")) {   // dossier des sauvegardes, sans lancer le jeu (launcher, vérifications)
             printf("%s\n", save_dir_path().c_str());
