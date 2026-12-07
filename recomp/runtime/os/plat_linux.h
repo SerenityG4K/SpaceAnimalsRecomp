@@ -11,7 +11,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#include <malloc/malloc.h>
+#else
 #include <malloc.h>
+#endif
 #include <pthread.h>
 #include <string>
 #include <sched.h>
@@ -26,11 +31,26 @@
 #include <dirent.h>
 #include <fnmatch.h>
 
+#ifndef MAP_STACK
+#define MAP_STACK 0
+#endif
+
 #ifndef MAX_PATH
 #define MAX_PATH 4096
 #endif
 #ifndef INFINITE
 #define INFINITE 0xFFFFFFFFu
+#endif
+#ifdef __APPLE__
+#ifndef MAP_NORESERVE
+#define MAP_NORESERVE 0
+#endif
+#define st_mtim st_mtimespec
+inline uint64_t gettid() {
+    uint64_t t = 0;
+    pthread_threadid_np(nullptr, &t);
+    return t;
+}
 #endif
 
 // ---------------------------------------------------------------- temps
@@ -56,15 +76,21 @@ inline int QueryPerformanceFrequency(LARGE_INTEGER* f) {
     f->QuadPart = 1000000000ll;
     return 1;
 }
-// Sommeil précis (CLOCK_MONOTONIC absolu : pas de dérive si un signal interrompt l'attente)
+// Sommeil précis (CLOCK_MONOTONIC absolu : pas de dérive si un signal interrompt l'attente). macOS n'a pas
+// clock_nanosleep(TIMER_ABSTIME) ; la boucle calcule le reste sur l'horloge monotone avant chaque nanosleep.
 inline void plat_sleep_ns(int64_t ns) {
     if (ns <= 0) return;
     timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     const uint64_t fin = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec + (uint64_t)ns;
-    ts.tv_sec = (time_t)(fin / 1000000000ull);
-    ts.tv_nsec = (long)(fin % 1000000000ull);
-    while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, nullptr) == EINTR) {}
+    for (;;) {
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        const uint64_t cur = (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+        if (cur >= fin) break;
+        const uint64_t reste = fin - cur;
+        timespec req{(time_t)(reste / 1000000000ull), (long)(reste % 1000000000ull)}, rem{};
+        while (nanosleep(&req, &rem) == EINTR) req = rem;
+    }
 }
 inline void Sleep(uint32_t ms) {
     if (ms == INFINITE)
@@ -76,7 +102,11 @@ inline void Sleep(uint32_t ms) {
     plat_sleep_ns((int64_t)ms * 1000000ll);
 }
 inline int SwitchToThread() { return sched_yield() == 0; }
+#if defined(__aarch64__) || defined(__arm64__)
+#define YieldProcessor() __asm__ volatile("yield" ::: "memory")
+#else
 #define YieldProcessor() __builtin_ia32_pause()
+#endif
 
 // ---------------------------------------------------------------- verrous SRW (lecteurs / rédacteur)
 typedef pthread_rwlock_t SRWLOCK;
@@ -93,7 +123,11 @@ inline void* _aligned_malloc(size_t n, size_t a) {
     return posix_memalign(&p, a < sizeof(void*) ? sizeof(void*) : a, n ? n : 1) ? nullptr : p;
 }
 inline void _aligned_free(void* p) { free(p); }
+#ifdef __APPLE__
+inline size_t _msize(void* p) { return malloc_size(p); }
+#else
 inline size_t _msize(void* p) { return malloc_usable_size(p); }
+#endif
 inline int _stricmp(const char* a, const char* b) { return strcasecmp(a, b); }
 inline int _strnicmp(const char* a, const char* b, size_t n) { return strncasecmp(a, b, n); }
 inline int _putenv_s(const char* n, const char* v) { return setenv(n, v, 1); }
@@ -109,8 +143,15 @@ inline unsigned long GetCurrentProcessId() { return (unsigned long)getpid(); }
 // Dossier de l'exécutable, avec le séparateur final (équivalent de GetModuleFileName + coupe au dernier « \ »)
 inline std::string plat_exe_path() {
     char b[MAX_PATH] = {};
+#ifdef __APPLE__
+    uint32_t t = sizeof b;
+    if (_NSGetExecutablePath(b, &t) != 0) return std::string();
+    char r[MAX_PATH] = {};
+    return realpath(b, r) ? std::string(r) : std::string(b);
+#else
     const ssize_t n = readlink("/proc/self/exe", b, sizeof b - 1);
     return n > 0 ? std::string(b, (size_t)n) : std::string();
+#endif
 }
 // GetModuleFileNameA(nullptr, …) : seul usage du runtime, le chemin de l'exécutable
 inline unsigned GetModuleFileNameA(void*, char* b, unsigned n) {
@@ -294,7 +335,12 @@ inline HANDLE GetCurrentProcess() { return (HANDLE)(intptr_t)-1; }
 #define THREAD_PRIORITY_BELOW_NORMAL (-1)
 inline HANDLE GetCurrentThread() { return (HANDLE)(intptr_t)-2; }
 inline BOOL SetThreadPriority(HANDLE, int prio) {   // fil courant seulement (seul usage)
+#ifdef __APPLE__
+    // macOS : classe de qualité de service du fil (pas de nice par fil)
+    return pthread_set_qos_class_self_np(prio < 0 ? QOS_CLASS_UTILITY : QOS_CLASS_USER_INITIATED, 0) == 0;
+#else
     return setpriority(PRIO_PROCESS, (id_t)gettid(), prio < 0 ? 5 : 0) == 0;
+#endif
 }
 // Protection de pages (suivi des sommets RECOMP_VB_VRAM) : mprotect, ancienne protection non relue
 #define PAGE_READONLY 0x02u

@@ -11,6 +11,10 @@
 #include <psapi.h>
 #else
 #include "plat_linux.h"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <shared_mutex>
 #endif
 
@@ -24,6 +28,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#ifndef RECOMP_MEM_OFFSET
+#define RECOMP_MEM_OFFSET 0
+#endif
 
 namespace hos {
 namespace {
@@ -1503,6 +1511,23 @@ std::map<uint64_t, uint64_t> g_engage;   // début → fin des plages engagées 
 std::mutex g_epingle_mx;
 std::map<std::pair<uint64_t, uint64_t>, int> g_epingles;
 
+// Adresses canoniques invitées → adresses hôte. Sous macOS, [AS_BASE, AS_END) est déplacée de
+// RECOMP_MEM_OFFSET (GPTR dans cpu.h) ; les métadonnées Horizon ci-dessus restent en adresses invitées.
+inline uint64_t hote_adresse(uint64_t a) { return a + (uint64_t)RECOMP_MEM_OFFSET; }
+inline void* hote_pointeur(uint64_t a) { return (void*)(uintptr_t)hote_adresse(a); }
+inline uint64_t hote_page_taille() {
+    static const uint64_t n = (uint64_t)sysconf(_SC_PAGESIZE);
+    return n;
+}
+inline uint64_t hote_page_bas(uint64_t a) {
+    const uint64_t m = hote_page_taille() - 1;
+    return a & ~m;
+}
+inline uint64_t hote_page_haut(uint64_t a) {
+    const uint64_t m = hote_page_taille() - 1;
+    return (a + m) & ~m;
+}
+
 void engage_ajouter(uint64_t a, uint64_t b) {   // verrou exclusif tenu
     auto it = g_engage.upper_bound(a);
     if (it != g_engage.begin() && std::prev(it)->second >= a) {
@@ -1531,17 +1556,39 @@ void engage_retirer(uint64_t a, uint64_t b) {   // verrou exclusif tenu
         if (e > b) it = g_engage.emplace(b, e).first, ++it;
     }
 }
+
+bool engage_chevauche(uint64_t a, uint64_t b) {   // verrou partagé ou exclusif tenu
+    auto it = g_engage.upper_bound(a);
+    if (it != g_engage.begin() && std::prev(it)->second > a) return true;
+    return it != g_engage.end() && it->first < b;
+}
 }  // namespace
 
 void mem_init() {
-    void* p = mmap((void*)AS_BASE, AS_END - AS_BASE, PROT_NONE,
+#ifdef __APPLE__
+    // macOS n'a pas MAP_FIXED_NOREPLACE. mach_vm_map(VM_FLAGS_FIXED) refuse de remplacer une
+    // projection occupée ; la fenêtre hôte est la fenêtre invitée translatée par RECOMP_MEM_OFFSET.
+    const uint64_t base_hote = hote_adresse(AS_BASE);
+    mach_vm_address_t p = (mach_vm_address_t)base_hote;
+    const kern_return_t kr = mach_vm_map(mach_task_self(), &p, (mach_vm_size_t)(AS_END - AS_BASE), 0,
+                                         VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, FALSE,
+                                         VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS || p != (mach_vm_address_t)base_hote) {
+        if (kr == KERN_SUCCESS && p != (mach_vm_address_t)base_hote)
+            mach_vm_deallocate(mach_task_self(), p, (mach_vm_size_t)(AS_END - AS_BASE));
+        panic("cannot reserve the guest address space [0x%llx, 0x%llx) at host 0x%llx (mach error %d)",
+              (unsigned long long)AS_BASE, (unsigned long long)AS_END, (unsigned long long)base_hote, (int)kr);
+    }
+#else
+    void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != (void*)AS_BASE) {
+    if (p != hote_pointeur(AS_BASE)) {
         const int err = errno;
         if (p != MAP_FAILED) munmap(p, AS_END - AS_BASE);   // noyau trop ancien (sans MAP_FIXED_NOREPLACE) : ailleurs
         panic("cannot reserve the guest address space [0x%llx, 0x%llx) (error %d: %s)", (unsigned long long)AS_BASE,
               (unsigned long long)AS_END, err, strerror(err));
     }
+#endif
     g_regs.clear();
     g_regs[AS_BASE] = Reg{AS_END, MS_FREE, MP_NONE, 0};
 }
@@ -1549,7 +1596,10 @@ void mem_init() {
 bool mem_commit(uint64_t addr, uint64_t size) {
     if (!size) return true;
     const uint64_t a = addr & ~0xfffull, b = (addr + size + 0xfff) & ~0xfffull;
-    if (mprotect((void*)a, b - a, PROT_READ | PROT_WRITE)) {
+    // Les permissions se règlent à la page hôte (16 Ko sur Apple Silicon) ; g_engage garde la
+    // granularité canonique de 4 Ko pour mem_valid et les services Horizon.
+    const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+    if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
         HLOG("mem", "commit failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
         return false;
     }
@@ -1613,32 +1663,69 @@ static const bool g_unmap_pinned_old = [] {
 void mem_decommit(uint64_t addr, uint64_t size) {
     if (size) {
         const uint64_t a = addr & ~0xfffull, b = (addr + size + 0xfff) & ~0xfffull;
-        std::vector<std::pair<uint64_t, uint64_t>> pins;   // parties importées de [a, b), triées, alignées sur la page
+#ifdef __APPLE__
+        // Une page hôte de 16 Ko peut contenir quatre pages invitées de 4 Ko. La projection n'est
+        // rendue sans accès que si aucune page invitée engagée ou épinglée n'en utilise encore une
+        // partie ; sinon seule la plage demandée est mise à zéro, en laissant les voisines intactes.
+        const uint64_t page = hote_page_taille();
+        const uint64_t decal = (uint64_t)RECOMP_MEM_OFFSET;
+        const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+        const uint64_t ga = ha - decal, gb = hb - decal;
+#else
+        const uint64_t ga = a, gb = b;
+#endif
+        std::vector<std::pair<uint64_t, uint64_t>> pins;   // parties importées de la projection concernée
         if (!g_unmap_pinned_old) {
             std::lock_guard<std::mutex> lk(g_epingle_mx);
             for (auto& [k, n] : g_epingles) {
-                const uint64_t s = std::max<uint64_t>(a, k.first & ~0xfffull);
-                const uint64_t e = std::min<uint64_t>(b, (k.second + 0xfff) & ~0xfffull);
+                const uint64_t s = std::max<uint64_t>(ga, k.first & ~0xfffull);
+                const uint64_t e = std::min<uint64_t>(gb, (k.second + 0xfff) & ~0xfffull);
                 if (s < e) pins.emplace_back(s, e);
             }
         }
         std::sort(pins.begin(), pins.end());
         std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+#ifdef __APPLE__
+        engage_retirer(a, b);
+        for (uint64_t hp = ha; hp < hb; hp += page) {
+            const uint64_t gs = hp - decal, ge = gs + page;
+            bool vivant = engage_chevauche(gs, ge);
+            for (auto& [s, e] : pins)
+                if (s < ge && gs < e) {
+                    vivant = true;
+                    break;
+                }
+            const uint64_t z0 = std::max<uint64_t>(hp, hote_adresse(a));
+            const uint64_t z1 = std::min<uint64_t>(hp + page, hote_adresse(b));
+            if (z0 >= z1) continue;
+            if (vivant) {
+                memset((void*)(uintptr_t)z0, 0, (size_t)(z1 - z0));
+            } else {
+                void* r = mmap((void*)(uintptr_t)hp, (size_t)page, PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                if (r != (void*)(uintptr_t)hp)
+                    HLOG("mem", "decommit remap failed at host 0x%llx (error %d)", (unsigned long long)hp, errno);
+            }
+        }
+#else
         uint64_t c = a;
         auto rendre = [](uint64_t s, uint64_t e) {
             // nouvelle projection anonyme sans accès à la même place : la RAM des pages est rendue, elles se reliront
             // à zéro
-            if (s < e) mmap((void*)s, e - s, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            if (s < e)
+                mmap((void*)(uintptr_t)hote_adresse(s), e - s, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
         };
         for (auto& [s, e] : pins) {
             if (e <= c) continue;
             rendre(c, s);
             const uint64_t d = std::max(s, c);
-            madvise((void*)d, e - d, MADV_DONTNEED);
+            madvise((void*)(uintptr_t)hote_adresse(d), e - d, MADV_DONTNEED);
             c = e;
         }
         rendre(c, b);
         engage_retirer(a, b);
+#endif
     }
     g_mem_gen++;
 }

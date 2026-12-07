@@ -80,7 +80,9 @@ def cible_darwin(cxx):
     """Drapeaux de cible du compilateur macOS : arm64, CPU Apple silicon, SDK et version de déploiement explicites.
     Même interface que cible_linux ; ici la cible ne dépend pas du chemin de clang++."""
     flags = ["-arch", CIBLE_DARWIN_ARCH, "-mcpu=" + CIBLE_DARWIN_CPU,
-             "-mmacosx-version-min=" + version_cible_macos()]
+             "-mmacosx-version-min=" + version_cible_macos(),
+             "-D_XOPEN_SOURCE=700", "-D_DARWIN_C_SOURCE",
+             "-DRECOMP_MEM_OFFSET=0x1000000000"]
     sdk = sdk_macos()
     if sdk:
         flags += ["-isysroot", sdk]
