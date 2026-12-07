@@ -136,7 +136,8 @@ void finalize_fiber(CPUState* ctx) {
 
 void switch_fiber(CPUState* ctx) {
     ensure_thread_fiber(ctx);
-    HFiber* t = lookup(ctx->x[0]);
+    // 0 : le contexte d'origine du thread (ce que GetCurrentFiber rend hors de toute fibre ; nn::async y revient)
+    HFiber* t = ctx->x[0] ? lookup(ctx->x[0]) : t_thread_fiber;
     if (!t) panic("SwitchToFiber to an unknown fiber 0x%llx (caller %s)",
                   (unsigned long long)ctx->x[0], symbolize(ctx->x[30]).c_str());
     if (t == t_current) return;
