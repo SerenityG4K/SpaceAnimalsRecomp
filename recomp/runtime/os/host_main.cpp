@@ -215,14 +215,14 @@ void print_guest_state() {
         uint64_t a = (base & ~7ull) - 0x20;
         if (!mem_valid(a, 0x60)) continue;
         for (int i = 0; i < 0x60; i += 0x20) {
-            uint64_t* q = (uint64_t*)(a + i);
+            uint64_t* q = guest_ptr<uint64_t>(a + i);
             HLOG("crash", "  [0x%llx] %016llx %016llx %016llx %016llx", (unsigned long long)(a + i),
                  (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
                  (unsigned long long)q[3]);
         }
     }
     if (uint64_t g = find_export("__stack_chk_guard"))
-        HLOG("crash", "  __stack_chk_guard = %016llx", (unsigned long long)*(uint64_t*)g);
+        HLOG("crash", "  __stack_chk_guard = %016llx", (unsigned long long)*guest_ptr<uint64_t>(g));
 }
 
 std::atomic<int> g_crashing{0};
@@ -943,7 +943,7 @@ int main(int argc, char** argv) {
     mem_set(RTLD_DATA, 0x1000, MS_CODEDATA, MP_RW);
     if (uint64_t p = find_export("_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE")) {
         uint64_t slot = RTLD_DATA;
-        memcpy((void*)p, &slot, 8);
+        memcpy(guest_ptr<void>(p), &slot, 8);
     }
     gfx_init();
     hle_os_init();

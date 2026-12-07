@@ -156,7 +156,7 @@ void current_fiber(CPUState* ctx) {
 std::unordered_map<uint64_t, HFiber*> g_eng;   // poignée (sp suspendu) → contexte suspendu
 
 void write_frame(CPUState* c, uint64_t h) {
-    uint64_t* q = (uint64_t*)h;
+    uint64_t* q = guest_ptr<uint64_t>(h);
     q[0] = c->x[29];
     q[1] = c->x[30];
     for (int i = 0; i < 8; i++) q[2 + i] = c->v[15 - i].u64[0];        // d15..d8
@@ -164,7 +164,7 @@ void write_frame(CPUState* c, uint64_t h) {
 }
 
 void read_frame(CPUState* c, uint64_t h) {
-    const uint64_t* q = (const uint64_t*)h;
+    const uint64_t* q = guest_ptr<const uint64_t>(h);
     c->x[29] = q[0];
     c->x[30] = q[1];
     for (int i = 0; i < 8; i++) c->v[15 - i] = V128{}, c->v[15 - i].u64[0] = q[2 + i];
@@ -187,12 +187,12 @@ void eng_jump(CPUState* ctx) {
     HFiber* cur = t_current;
     uint64_t h = (ctx->sp - 0xa0) & ~15ull;
     write_frame(ctx, h);                       // même empreinte mémoire que l'original
-    uint64_t th = *(uint64_t*)target_slot;
+    uint64_t th = *guest_ptr<uint64_t>(target_slot);
     HFiber* t = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lk);
         g_eng[h] = cur;
-        *(uint64_t*)save_slot = h;
+        *guest_ptr<uint64_t>(save_slot) = h;
         auto it = g_eng.find(th);
         if (it != g_eng.end()) {
             t = it->second;
