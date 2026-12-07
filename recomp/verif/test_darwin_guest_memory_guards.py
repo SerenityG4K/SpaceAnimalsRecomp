@@ -1,0 +1,475 @@
+#!/usr/bin/env python3
+"""Static Darwin guest-memory boundary drift guards.
+
+Run from the repository root:
+    python3 -m unittest recomp/verif/test_darwin_guest_memory_guards.py
+
+Motivation: on Darwin the canonical guest range [0x7000000000,0x8000000000) is not
+the host range.  Every dereference of a canonical guest address in native runtime
+code must pass through guest_ptr (which applies RECOMP_MEM_OFFSET).  These tests
+scan production source, not prose, so reintroducing the old direct casts fails
+before the runtime crashes in a much harder-to-diagnose boot path.
+"""
+
+import sys
+import unittest
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional, Tuple
+
+HERE = Path(__file__).resolve()
+ROOT = HERE.parents[2]
+RUNTIME = ROOT / "recomp" / "runtime"
+
+WHY = (
+    "canonical guest addresses are not host pointers on Darwin; use guest_ptr<T>(addr) "
+    "so RECOMP_MEM_OFFSET is applied. A raw cast compiles cleanly and then corrupts or "
+    "crashes memory far from the bad access."
+)
+
+
+def strip_cpp_comments_and_strings(text: str) -> str:
+    """Blank C++ comments and string/character literals while preserving offsets."""
+    out = list(text)
+    n = len(text)
+
+    def blank(start: int, end: int) -> None:
+        end = min(end, n)
+        for i in range(start, end):
+            if out[i] not in "\r\n":
+                out[i] = " "
+
+    i = 0
+    while i < n:
+        if text.startswith("//", i):
+            end = text.find("\n", i + 2)
+            if end < 0:
+                end = n
+            blank(i, end)
+            i = end
+            continue
+        if text.startswith("/*", i):
+            close = text.find("*/", i + 2)
+            end = n if close < 0 else close + 2
+            blank(i, end)
+            i = end
+            continue
+        if text.startswith('R"', i):
+            open_paren = text.find("(", i + 2)
+            if 0 <= open_paren and open_paren - (i + 2) <= 16:
+                delimiter = text[i + 2:open_paren]
+                terminator = ")" + delimiter + '"'
+                close = text.find(terminator, open_paren + 1)
+                end = n if close < 0 else close + len(terminator)
+                blank(i, end)
+                i = end
+                continue
+        if text[i] in ('"', "'"):
+            quote = text[i]
+            j = i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            blank(i, j)
+            i = j
+            continue
+        i += 1
+    return "".join(out)
+
+
+def compact(text: str) -> str:
+    """Remove whitespace so formatting-only changes do not alter mechanism checks."""
+    return "".join(text.split())
+
+
+def braced_scope(text: str, marker: str, label: str) -> str:
+    """Return the first brace-balanced body following marker in comment-stripped text."""
+    start = text.find(marker)
+    if start < 0:
+        raise AssertionError(f"{label}: scope marker not found: {marker}")
+    open_brace = text.find("{", start)
+    if open_brace < 0:
+        raise AssertionError(f"{label}: no opening brace after scope marker: {marker}")
+    depth = 0
+    for i in range(open_brace, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace:i + 1]
+    raise AssertionError(f"{label}: unbalanced braces after scope marker: {marker}")
+
+
+@dataclass(frozen=True)
+class BoundaryRule:
+    label: str
+    relpath: str
+    marker: Optional[str]
+    positive: Tuple[str, ...]
+    forbidden: Tuple[str, ...]
+
+
+def rule(label, relpath, marker, positive, forbidden=()):
+    if isinstance(positive, str):
+        positive = (positive,)
+    if isinstance(forbidden, str):
+        forbidden = (forbidden,)
+    return BoundaryRule(label, relpath, marker, tuple(positive), tuple(forbidden))
+
+
+LOADER = "os/loader.cpp"
+KERNEL = "os/kernel.cpp"
+IPC = "os/ipc.cpp"
+HLE_OS = "os/hle_os.cpp"
+HOST_MAIN = "os/host_main.cpp"
+
+RULES = [
+    # Loader: module bytes, MOD0/bss, relocations, and symbol strings all live in guest memory.
+    rule(
+        "loader structured reads use translated memory",
+        LOADER,
+        "T rd(uint64_t a)",
+        "memcpy(&v, guest_ptr<const void>(a), sizeof v)",
+        ("memcpy(&v, (const void*)a, sizeof v)", "memcpy(&v, (void*)a, sizeof v)"),
+    ),
+    rule(
+        "loader relocation writes use translated memory",
+        LOADER,
+        "void wr64(uint64_t a, uint64_t v)",
+        "memcpy(guest_ptr<void>(a), &v, 8)",
+        "memcpy((void*)a, &v, 8)",
+    ),
+    rule(
+        "loader relocation symbol names use translated memory",
+        LOADER,
+        "void relocate(size_t mi)",
+        "const char* name = guest_ptr<const char>(B + d.strtab + s.name);",
+        "const char* name = (const char*)(B + d.strtab + s.name);",
+    ),
+    rule(
+        "loader module image read uses translated memory",
+        LOADER,
+        "void load_modules(const std::string& manifest)",
+        "fread(guest_ptr<void>(m.base), 1, m.size, fp)",
+        "fread((void*)m.base, 1, m.size, fp)",
+    ),
+    rule(
+        "loader MOD0 check uses translated memory",
+        LOADER,
+        "void load_modules(const std::string& manifest)",
+        "memcmp(guest_ptr<const void>(m.base + mod0),",
+        "memcmp((void*)(m.base + mod0),",
+    ),
+    rule(
+        "loader bss clear uses translated memory",
+        LOADER,
+        "void load_modules(const std::string& manifest)",
+        "memset(guest_ptr<void>(m.base + m.bss_off), 0, m.bss_end - m.bss_off)",
+        "memset((void*)(m.base + m.bss_off), 0, m.bss_end - m.bss_off)",
+    ),
+    rule(
+        "loader export symbol names use translated memory",
+        LOADER,
+        "void load_modules(const std::string& manifest)",
+        "const char* name = guest_ptr<const char>(m.base + d.strtab + s.name);",
+        "const char* name = (const char*)(m.base + d.strtab + s.name);",
+    ),
+
+    # Kernel atomics and TLS/thread setup.
+    rule(
+        "kernel atomic_load32 uses translated memory",
+        KERNEL,
+        "uint32_t atomic_load32(uint64_t a)",
+        "__atomic_load_n(guest_ptr<uint32_t>(a), __ATOMIC_SEQ_CST)",
+        "__atomic_load_n((uint32_t*)a, __ATOMIC_SEQ_CST)",
+    ),
+    rule(
+        "kernel atomic_load64 uses translated memory",
+        KERNEL,
+        "uint64_t atomic_load64(uint64_t a)",
+        "__atomic_load_n(guest_ptr<uint64_t>(a), __ATOMIC_SEQ_CST)",
+        "__atomic_load_n((uint64_t*)a, __ATOMIC_SEQ_CST)",
+    ),
+    rule(
+        "kernel atomic_store32 uses translated memory",
+        KERNEL,
+        "void atomic_store32(uint64_t a, uint32_t v)",
+        "__atomic_store_n(guest_ptr<uint32_t>(a), v, __ATOMIC_SEQ_CST)",
+        "__atomic_store_n((uint32_t*)a, v, __ATOMIC_SEQ_CST)",
+    ),
+    rule(
+        "kernel cas32 uses translated memory",
+        KERNEL,
+        "bool cas32(uint64_t a, uint32_t& expect, uint32_t v)",
+        "__atomic_compare_exchange_n(guest_ptr<uint32_t>(a), &expect, v, false, __ATOMIC_SEQ_CST",
+        "__atomic_compare_exchange_n((uint32_t*)a, &expect, v, false, __ATOMIC_SEQ_CST",
+    ),
+    rule(
+        "kernel thread-local register block is cleared through translated memory",
+        KERNEL,
+        "std::shared_ptr<KThread> make_thread(uint64_t entry, uint64_t arg, uint64_t sp, int prio, int core)",
+        "memset(guest_ptr<void>(t->tlr), 0, 0x200)",
+        "memset((void*)t->tlr, 0, 0x200)",
+    ),
+
+    # Kernel diagnostics and SVC data copies.
+    rule(
+        "kernel timed svc frame chain uses translated memory",
+        KERNEL,
+        "void svc_dispatch(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        (
+            "*guest_ptr<const uint64_t>(fp + 8)",
+            "*guest_ptr<const uint64_t>(fp)",
+        ),
+        ("*(uint64_t*)(fp + 8)", "*(uint64_t*)fp"),
+    ),
+    rule(
+        "kernel svc MapMemory copies through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(guest_ptr<void>(dst), guest_ptr<const void>(src), size)",
+        "memcpy((void*)dst, (void*)src, size)",
+    ),
+    rule(
+        "kernel svc UnmapMemory copies through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(guest_ptr<void>(src), guest_ptr<const void>(dst), size)",
+        "memcpy((void*)src, (void*)dst, size)",
+    ),
+    rule(
+        "kernel svc QueryMemory writes through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(guest_ptr<void>(X(0)), &mi, sizeof mi)",
+        "memcpy((void*)X(0), &mi, sizeof mi)",
+    ),
+    rule(
+        "kernel svc MapSharedMemory writes through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(guest_ptr<void>(addr), sm->backing.data(), std::min<uint64_t>(size, sm->backing.size()))",
+        "memcpy((void*)addr, sm->backing.data(), std::min<uint64_t>(size, sm->backing.size()))",
+    ),
+    rule(
+        "kernel svc UnmapSharedMemory reads through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(sm->backing.data(), guest_ptr<const void>(addr), std::min<uint64_t>(size, sm->backing.size()))",
+        "memcpy(sm->backing.data(), (void*)addr, std::min<uint64_t>(size, sm->backing.size()))",
+    ),
+    rule(
+        "kernel WaitSynchronization handles are read through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(&h, guest_ptr<const void>(hp + 4 * i), 4)",
+        "memcpy(&h, (void*)(hp + 4 * i), 4)",
+    ),
+    rule(
+        "kernel ConnectToNamedPort reads the guest string through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "memcpy(name, guest_ptr<const void>(X(1)), 12)",
+        "memcpy(name, (void*)X(1), 12)",
+    ),
+    rule(
+        "kernel OutputDebugString reads through translated memory",
+        KERNEL,
+        "static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {",
+        "std::string s(guest_ptr<const char>(X(0)), (size_t)X(1));",
+        "std::string s((const char*)X(0), (size_t)X(1));",
+    ),
+    rule(
+        "kernel shared-memory mapping returns translated memory",
+        KERNEL,
+        "uint8_t* kernel_shmem_ptr(KObject* o)",
+        "return sm->mapped ? guest_ptr<uint8_t>(sm->mapped) : sm->backing.data();",
+        "return sm->mapped ? (uint8_t*)sm->mapped : sm->backing.data();",
+    ),
+    rule(
+        "kernel dump frame chain uses translated memory",
+        KERNEL,
+        "void kernel_dump_threads()",
+        (
+            "*guest_ptr<const uint64_t>(fp + 8)",
+            "*guest_ptr<const uint64_t>(fp)",
+        ),
+        ("*(uint64_t*)(fp + 8)", "*(uint64_t*)fp"),
+    ),
+    rule(
+        "kernel dump waits use translated memory",
+        KERNEL,
+        "void kernel_dump_threads()",
+        (
+            "guest_ptr<const uint32_t>(t->where_key - 0x18)",
+            "memcpy(&h, guest_ptr<const void>(t->last_args[1] + 4 * i), 4)",
+        ),
+        (
+            "(const uint32_t*)(t->where_key - 0x18)",
+            "memcpy(&h, (void*)(t->last_args[1] + 4 * i), 4)",
+        ),
+    ),
+    rule(
+        "kernel RECOMP_PEEK memory dump uses translated memory",
+        KERNEL,
+        "void kernel_dump_threads()",
+        "guest_ptr<const uint32_t>(a + o)",
+        "(const uint32_t*)(a + o)",
+    ),
+
+    # IPC HIPC/CMIF/TIPC decode and reply writes.
+    rule(
+        "IPC rd32 uses translated memory",
+        IPC,
+        "uint32_t rd32(uint64_t a)",
+        "memcpy(&v, guest_ptr<void>(a), 4)",
+        "memcpy(&v, (void*)a, 4)",
+    ),
+    rule(
+        "IPC process-id copy uses translated memory",
+        IPC,
+        "void parse(uint64_t buf, Parsed& p, Request& r)",
+        "memcpy(&r.pid, guest_ptr<void>(q), 8)",
+        "memcpy(&r.pid, (void*)q, 8)",
+    ),
+    rule(
+        "IPC response header write uses translated memory",
+        IPC,
+        "void write_reply(uint64_t buf, uint64_t bufsize, const Request& r, bool tipc, bool domain,",
+        "memcpy(guest_ptr<void>(buf), w.data(), w.size() * 4)",
+        "memcpy((void*)buf, w.data(), w.size() * 4)",
+    ),
+    rule(
+        "IPC response payload write uses translated memory",
+        IPC,
+        "void write_reply(uint64_t buf, uint64_t bufsize, const Request& r, bool tipc, bool domain,",
+        "memcpy(guest_ptr<void>(buf + w.size() * 4), raw.data(), raw.size())",
+        "memcpy((void*)(buf + w.size() * 4), raw.data(), raw.size())",
+    ),
+    rule(
+        "IPC TIPC input pointer uses translated memory",
+        IPC,
+        "uint32_t ipc_send_sync_request(CPUState* ctx, uint32_t handle, uint64_t buf, uint64_t size)",
+        "r.in = guest_ptr<const uint8_t>(p.data);",
+        "r.in = (const uint8_t*)p.data;",
+    ),
+    rule(
+        "IPC CMIF domain header uses translated memory",
+        IPC,
+        "uint32_t ipc_send_sync_request(CPUState* ctx, uint32_t handle, uint64_t buf, uint64_t size)",
+        "memcpy(b, guest_ptr<void>(raw), 16)",
+        "memcpy(b, (void*)raw, 16)",
+    ),
+    rule(
+        "IPC CMIF input pointer uses translated memory",
+        IPC,
+        "uint32_t ipc_send_sync_request(CPUState* ctx, uint32_t handle, uint64_t buf, uint64_t size)",
+        "r.in = guest_ptr<const uint8_t>(hdr + 16);",
+        "r.in = (const uint8_t*)(hdr + 16);",
+    ),
+
+    # nn::os coroutine frame memory and jump slots.
+    rule(
+        "nn::os coroutine frame writes use translated memory",
+        HLE_OS,
+        "void write_frame(CPUState* c, uint64_t h)",
+        "uint64_t* q = guest_ptr<uint64_t>(h);",
+        "uint64_t* q = (uint64_t*)h;",
+    ),
+    rule(
+        "nn::os coroutine frame reads use translated memory",
+        HLE_OS,
+        "void read_frame(CPUState* c, uint64_t h)",
+        "const uint64_t* q = guest_ptr<const uint64_t>(h);",
+        "const uint64_t* q = (const uint64_t*)h;",
+    ),
+    rule(
+        "nn::os coroutine target slot is read through translated memory",
+        HLE_OS,
+        "void eng_jump(CPUState* ctx)",
+        "uint64_t th = *guest_ptr<uint64_t>(target_slot);",
+        "uint64_t th = *(uint64_t*)target_slot;",
+    ),
+    rule(
+        "nn::os coroutine save slot is written through translated memory",
+        HLE_OS,
+        "void eng_jump(CPUState* ctx)",
+        "*guest_ptr<uint64_t>(save_slot) = h;",
+        "*(uint64_t*)save_slot = h;",
+    ),
+
+    # Host crash diagnostics and rtld private data.
+    rule(
+        "host crash stack dump uses translated memory",
+        HOST_MAIN,
+        "void print_guest_state()",
+        "uint64_t* q = guest_ptr<uint64_t>(a + i);",
+        "uint64_t* q = (uint64_t*)(a + i);",
+    ),
+    rule(
+        "host crash stack guard read uses translated memory",
+        HOST_MAIN,
+        "void print_guest_state()",
+        "*guest_ptr<uint64_t>(g)",
+        "*(uint64_t*)g",
+    ),
+    rule(
+        "host rtld lookup slot is written through translated memory",
+        HOST_MAIN,
+        "int main(int argc, char** argv) {",
+        "memcpy(guest_ptr<void>(p), &slot, 8);",
+        "memcpy((void*)p, &slot, 8);",
+    ),
+]
+
+
+@unittest.skipUnless(sys.platform == "darwin", "Darwin guest-memory layout guard")
+class DarwinGuestMemoryGuardTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.sources = {}
+        for relpath in {r.relpath for r in RULES}:
+            path = RUNTIME / relpath
+            cls.sources[relpath] = strip_cpp_comments_and_strings(path.read_text(encoding="utf-8"))
+
+    def test_comment_and_string_literals_do_not_satisfy_or_trigger_the_scan(self):
+        sample = r'''
+        // memcpy((void*)dst, (void*)src, size);
+        /* const char* name = (const char*)(B + d.strtab + s.name); */
+        const char* prose = "memcpy((void*)buf, w.data(), w.size() * 4)";
+        '''
+        stripped = compact(strip_cpp_comments_and_strings(sample))
+        self.assertNotIn(compact("memcpy((void*)dst, (void*)src, size)"), stripped)
+        self.assertNotIn(compact("const char* name = (const char*)(B + d.strtab + s.name);"), stripped)
+        self.assertNotIn(compact("memcpy((void*)buf, w.data(), w.size() * 4)"), stripped)
+
+    def test_native_runtime_guest_memory_boundaries_use_guest_ptr(self):
+        failures = []
+        for item in RULES:
+            source = self.sources[item.relpath]
+            scope = braced_scope(source, item.marker, item.label) if item.marker else source
+            got = compact(scope)
+            for expected in item.positive:
+                if compact(expected) not in got:
+                    failures.append(
+                        f"{item.label}: missing positive boundary mechanism `{expected}` in "
+                        f"recomp/runtime/{item.relpath}. {WHY}"
+                    )
+            for bad in item.forbidden:
+                if compact(bad) in got:
+                    failures.append(
+                        f"{item.label}: forbidden raw canonical dereference `{bad}` returned in "
+                        f"recomp/runtime/{item.relpath}. {WHY}"
+                    )
+        if failures:
+            self.fail("\n\n".join(failures))
+
+
+if __name__ == "__main__":
+    unittest.main()
