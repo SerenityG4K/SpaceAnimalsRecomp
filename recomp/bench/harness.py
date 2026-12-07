@@ -40,7 +40,15 @@ from guest import (THUNK_SIZE, SCRATCH_BASE, SCRATCH_SIZE, SENTINEL, STACK_BASE,
 RESULTS = os.path.join(HERE, "results")
 MD = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 ST_NAMES = {0: "ok", 1: "trap", 2: "unimpl", 3: "limit", 4: "badtarget", 5: "badret", 6: "undef",
-            "fault": "fault"}
+            7: "fault", "fault": "fault"}
+
+def bench_library_path(name):
+    ext = ".dylib" if sys.platform == "darwin" else ".dll"
+    return os.path.join(ROOT, "build", f"{name}_bench{ext}")
+
+def fuzz_library_path(name):
+    ext = ".dylib" if sys.platform == "darwin" else ".dll"
+    return os.path.join(ROOT, "build", f"fuzz_{name}{ext}")
 
 
 def disasm(word, pc):
@@ -244,7 +252,7 @@ def build_module_dll(name, base=None, log=print, sample=0, max_closure=0):
         out = os.path.join(ROOT, "out", name)
         files = rc.write(out)
     rc.roots = roots
-    dll = os.path.join(ROOT, "build", f"{name}_bench.dll")
+    dll = bench_library_path(name)
     t0 = time.time()
     build.build([f for f in files], dll, os.path.join(ROOT, "build", "obj", f"{name}_bench"),
                 opt="-O1", defs=build.BENCH_DEFS, log=log)
@@ -402,7 +410,7 @@ def cmd_fuzz(args):
     print(f"{args.module}: {len(insns)} mots d'instruction distincts à tester")
     src = os.path.join(ROOT, "out", f"fuzz_{args.module}", "fuzz.cpp")
     gen_fuzz_cpp(insns, src, args.mutate)
-    dll = os.path.join(ROOT, "build", f"fuzz_{args.module}.dll")
+    dll = fuzz_library_path(args.module)
     t0 = time.time()
     build.build([src], dll, os.path.join(ROOT, "build", "obj", f"fuzz_{args.module}"), opt="-O1",
                 defs=["-DRECOMP_BENCH"])

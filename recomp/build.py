@@ -15,9 +15,11 @@ RUNTIME = os.path.join(HERE, "runtime")
 sys.path.insert(0, HERE)
 import plateforme  # noqa: E402
 
-BASE_FLAGS = ["-std=c++17", "-fno-strict-aliasing", "-ffp-contract=off", "-mcx16", "-march=x86-64-v3",
+BASE_FLAGS = ["-std=c++17", "-fno-strict-aliasing", "-ffp-contract=off",
               "-fwrapv", "-I" + RUNTIME, "-Wno-unused-label", "-Wno-unused-variable",
               "-Wno-unused-but-set-variable"]
+if not plateforme.DARWIN:   # x86-64 v3 des hôtes Windows/Linux ; Apple silicon a NEON/CRC dans la cible arm64
+    BASE_FLAGS += ["-mcx16", "-march=x86-64-v3"]
 BENCH_DEFS = ["-DRECOMP_BENCH", "-DRECOMP_TRACE", "-DRECOMP_CHECK_RET"]
 
 
@@ -41,6 +43,10 @@ def compilateur_genere():
     compilateur (clang++ ou g++). Le runtime et l'édition de liens restent à g++ (link.py) : même ABI (mingw, UCRT).
     Les drapeaux propres à clang changent l'empreinte des objets : passer d'un compilateur à l'autre recompile tout.
     """
+    if plateforme.DARWIN:   # macOS : clang++ d'Apple, cible arm64 explicite (plateforme.py)
+        choix = plateforme.clang_cxx_darwin()
+        return choix, "clang", [*plateforme.cible_darwin(choix), "-include", os.path.join(RUNTIME, "clang_compat.h"),
+                                "-w"]
     if plateforme.LINUX:   # Linux : zig (clang) fourni, glibc 2.31 (plateforme.py)
         choix = plateforme.zig_cxx()
         # -g0 : zig c++ émet des informations de débogage DWARF même sans -g (3,8 Go sur les 4,9 de recomp_main ;
@@ -60,6 +66,15 @@ def compilateur_genere():
     return choix, nom, ["--target=x86_64-w64-windows-gnu", "-include", os.path.join(RUNTIME, "clang_compat.h"), "-w"]
 
 
+def cible_hote(cxx):
+    """Drapeaux de cible de la plateforme courante ([] sous Windows, où la cible est dans les drapeaux clang/gcc)."""
+    if plateforme.LINUX:
+        return plateforme.cible_linux(cxx)
+    if plateforme.DARWIN:
+        return plateforme.cible_darwin(cxx)
+    return []
+
+
 def drapeaux_genere(opt=None):
     """(compilateur, nom, drapeaux) du code généré à l'optimisation -O<opt> (défaut : -O2 ; RECOMP_OPT=n l'impose).
 
@@ -73,10 +88,48 @@ def drapeaux_genere(opt=None):
     return cxx, nom, BASE_FLAGS + ["-O" + str(opt)] + propres
 
 
+_ENV_COMPILATEUR = {}
+
+
+def environnement_compilation(cxx, flags=()):
+    """Empreinte de l'environnement du compilateur, en octets, pour invalider les objets du cache.
+
+    Les drapeaux ne suffisent pas : deux Xcode/clang++ peuvent accepter exactement la même ligne et produire des objets
+    différents. L'identité retient le chemin résolu, la version affichée, le fichier du pilote et, sous macOS, le SDK.
+    """
+    cle = (os.path.realpath(str(cxx)), tuple(flags))
+    if cle in _ENV_COMPILATEUR:
+        return _ENV_COMPILATEUR[cle]
+    try:
+        r = subprocess.run([str(cxx), "--version"], capture_output=True, text=True, timeout=5)
+        version = (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.SubprocessError):
+        version = ""
+    chemin = shutil.which(str(cxx)) or str(cxx)
+    reel = os.path.realpath(chemin)
+    try:
+        st = os.stat(reel)
+        fichier = f"{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        fichier = "absent"
+    champs = [reel, fichier, version, "\0".join(flags)]
+    if plateforme.DARWIN:
+        champs += [plateforme.sdk_macos(), plateforme.sdk_macos_version(), plateforme.version_cible_macos(),
+                   plateforme.CIBLE_DARWIN_ARCH, plateforme.CIBLE_DARWIN_CPU]
+    empreinte = hashlib.sha256("\0".join(champs).encode("utf-8", errors="replace")).hexdigest().encode("ascii")
+    _ENV_COMPILATEUR[cle] = empreinte
+    return empreinte
+
+
+def lire_octets(chemin):
+    with open(chemin, "rb") as f:
+        return f.read()
+
+
 def headers_digest(flags=()):
     """En-têtes du code généré, plus clang_compat.h quand clang l'inclut (drapeaux du compilateur)."""
     hs = GEN_HEADERS + (("clang_compat.h",) if any(f.endswith("clang_compat.h") for f in flags) else ())
-    return b"".join(open(os.path.join(RUNTIME, h), "rb").read() for h in hs)
+    return b"".join(lire_octets(os.path.join(RUNTIME, h)) for h in hs)
 
 
 def cles_objet(flags, data, extra=b""):
@@ -98,11 +151,13 @@ def objet_a_jour(obj, cles):
     stamp = obj + ".key"
     if not (os.path.exists(obj) and os.path.exists(stamp)):
         return False
-    vue = open(stamp).read()
+    with open(stamp, encoding="utf-8") as f:
+        vue = f.read()
     if vue == cles[0]:
         return True
     if vue == cles[1]:
-        open(stamp, "w").write(cles[0])
+        with open(stamp, "w", encoding="utf-8") as f:
+            f.write(cles[0])
         return True
     return False
 
@@ -112,9 +167,9 @@ def compile_one(cxx, src, obj, flags):
     osdir = os.path.join(RUNTIME, "os")
     if os.path.dirname(os.path.abspath(src)) == osdir:
         # couche hôte (runtime/os) : dépend aussi de ses propres en-têtes
-        extra = b"".join(open(os.path.join(osdir, h), "rb").read()
+        extra = b"".join(lire_octets(os.path.join(osdir, h))
                          for h in sorted(os.listdir(osdir)) if h.endswith(".h"))
-    cles = cles_objet(flags, open(src, "rb").read(), extra)
+    cles = cles_objet(flags, lire_octets(src), extra + environnement_compilation(cxx, flags))
     key = cles[0]
     stamp = obj + ".key"
     if objet_a_jour(obj, cles):
@@ -122,7 +177,8 @@ def compile_one(cxx, src, obj, flags):
     r = subprocess.run([cxx, *flags, "-c", src, "-o", obj], capture_output=True, text=True)
     if r.returncode:
         return obj, r.stderr
-    open(stamp, "w").write(key)
+    with open(stamp, "w", encoding="utf-8") as f:
+        f.write(key)
     return obj, None
 
 
@@ -130,10 +186,10 @@ def build(srcs, out, objdir, opt="-O2", defs=(), jobs=None, kind="dll", extra_li
     # code généré : le compilateur des lots du jeu (clang s'il est fourni, RECOMP_CXX) ; runtime : g++, comme dans
     # l'exécutable du jeu (link.py)
     cxx, nom, propres = compilateur_genere()
-    gxx = cxx if plateforme.LINUX else (shutil.which("g++") or cxx)
+    gxx = cxx if plateforme.LINUX or plateforme.DARWIN else (shutil.which("g++") or cxx)
     os.makedirs(objdir, exist_ok=True)
     flags = BASE_FLAGS + [opt] + list(defs) + propres
-    rt_flags = BASE_FLAGS + [opt] + list(defs) + (plateforme.cible_linux(cxx) if plateforme.LINUX else [])
+    rt_flags = BASE_FLAGS + [opt] + list(defs) + cible_hote(cxx)
     runtime = [os.path.join(RUNTIME, "runtime.cpp"), os.path.join(RUNTIME, "fp.cpp")]
     srcs = list(srcs) + runtime
     jobs = jobs or os.cpu_count()
@@ -158,8 +214,10 @@ def build(srcs, out, objdir, opt="-O2", defs=(), jobs=None, kind="dll", extra_li
             *extra_link]
     if plateforme.LINUX:
         link = [cxx, *plateforme.cible_linux(cxx), "-o", out, *objs, "-lpthread", "-ldl", *extra_link]
+    if plateforme.DARWIN:
+        link = [cxx, *plateforme.cible_darwin(cxx), "-o", out, *objs, *extra_link]
     if kind == "dll":
-        link.insert(1, "-shared")
+        link.insert(1, "-dynamiclib" if plateforme.DARWIN else "-shared")
     r = subprocess.run(link, capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError("link: " + r.stderr[:4000])
@@ -176,7 +234,7 @@ def main():
     p.add_argument("-j", type=int, default=None)
     a = p.parse_args()
     srcs = sorted(os.path.join(a.srcdir, f) for f in os.listdir(a.srcdir) if f.endswith(".cpp"))
-    kind = "objs" if a.out == "objs" else ("dll" if a.out.endswith(".dll") else "exe")
+    kind = "objs" if a.out == "objs" else ("dll" if a.out.endswith((".dll", ".dylib", ".so")) else "exe")
     objdir = os.path.join(HERE, "build", "obj", os.path.basename(os.path.normpath(a.srcdir)) +
                           ("_bench" if a.bench else "") + f"_O{a.O}")
     import time

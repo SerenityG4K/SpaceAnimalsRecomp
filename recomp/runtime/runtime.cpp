@@ -12,11 +12,19 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(RECOMP_BENCH) && !defined(_WIN32)
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
 #ifdef __SSE4_2__
 #include <nmmintrin.h>   // crc32 (crc32_update)
 #endif
+#endif
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>   // crc32c matériel AArch64 (crc32_update)
 #endif
 
 namespace {
@@ -38,8 +46,47 @@ struct RecompStop {
     std::string msg;
 };
 enum { ST_OK = 0, ST_TRAP = 1, ST_UNIMPL = 2, ST_LIMIT = 3, ST_BADTARGET = 4, ST_BADRET = 5,
-       ST_UNDEF = 6 };
+       ST_UNDEF = 6, ST_FAULT = 7 };
 std::string g_last_error;
+
+#ifndef _WIN32
+// ctypes ne convertit les violations d'accès en OSError que par SEH sous Windows. Sous Darwin/Linux,
+// un SIGSEGV/SIGBUS dans le code invité tuerait le processus Python : le banc arme donc une reprise
+// POSIX limitée à l'appel recompilé, avec pile de signal séparée (la pile hôte peut être valide mais
+// le déroutement doit rester indépendant de l'état du code interrompu).
+sigjmp_buf g_fault_env;
+volatile sig_atomic_t g_fault_armed = 0;
+volatile sig_atomic_t g_fault_signo = 0;
+volatile uintptr_t g_fault_addr = 0;
+alignas(16) unsigned char g_fault_stack[SIGSTKSZ];
+
+void fault_handler(int sig, siginfo_t* info, void*) {
+    if (g_fault_armed) {
+        g_fault_signo = sig;
+        g_fault_addr = (uintptr_t)(info ? info->si_addr : nullptr);
+        g_fault_armed = 0;
+        siglongjmp(g_fault_env, 1);
+    }
+    _exit(128 + sig);   // faute hors du banc : conserver un arrêt immédiat, sans récursion
+}
+
+bool fault_gate_available() {
+    static bool init = false;
+    static bool ok = false;
+    if (init) return ok;
+    init = true;
+    stack_t ss{};
+    ss.ss_sp = g_fault_stack;
+    ss.ss_size = sizeof g_fault_stack;
+    if (sigaltstack(&ss, nullptr) != 0) return false;
+    struct sigaction sa{};
+    sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = fault_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    ok = sigaction(SIGSEGV, &sa, nullptr) == 0 && sigaction(SIGBUS, &sa, nullptr) == 0;
+    return ok;
+}
+#endif
 #endif
 
 }  // namespace
@@ -250,6 +297,14 @@ void rt_set_fpcr(CPUState* ctx, uint32_t v) {
     m |= rc[(v >> 22) & 3];
     if (v & (1u << 24)) m |= (1u << 15) | (1u << 6);
     _mm_setcsr(m);
+#elif defined(__aarch64__)
+    // Invité et hôte sont AArch64 : recopier les bits de contrôle sans passer par une traduction x86. Les bits 0-21
+    // (exceptions, compteurs, champs obsolètes) restent à l'état du fil hôte ; AHP (26) n'est pas recopié, comme simd.h.
+    constexpr uint64_t controles = (3ull << 22) | (1ull << 24) | (1ull << 25);   // RMode, FZ, DN
+    uint64_t m;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(m));
+    m = (m & ~controles) | ((uint64_t)v & controles);
+    __asm__ volatile("msr fpcr, %0" :: "r"(m) : "memory");
 #endif
 }
 
@@ -377,7 +432,7 @@ constexpr CrcTables crc_tables(uint32_t poly) {
     return r;
 }
 constexpr CrcTables kCrc32 = crc_tables(0xEDB88320u);
-#ifndef __SSE4_2__
+#if !defined(__SSE4_2__) && !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
 constexpr CrcTables kCrc32c = crc_tables(0x82F63B78u);
 #endif
 
@@ -398,7 +453,17 @@ inline uint32_t crc_tab(const CrcTables& T, uint32_t crc, uint64_t data, int byt
 
 uint32_t crc32_update(uint32_t crc, uint64_t data, int bytes, bool castagnoli) {
     if (!castagnoli) return crc_tab(kCrc32, crc, data, bytes);
-#ifdef __SSE4_2__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    switch (bytes) {
+    case 1: return __crc32cb(crc, (uint8_t)data);
+    case 2: return __crc32ch(crc, (uint16_t)data);
+    case 4: return __crc32cw(crc, (uint32_t)data);
+    case 8: return __crc32cd(crc, data);
+    default:
+        for (int i = 0; i < bytes; i++) crc = __crc32cb(crc, (uint8_t)(data >> (8 * i)));
+        return crc;
+    }
+#elif defined(__SSE4_2__)
     switch (bytes) {
     case 1: return _mm_crc32_u8(crc, (uint8_t)data);
     case 2: return _mm_crc32_u16(crc, (uint16_t)data);
@@ -530,13 +595,33 @@ RECOMP_EXPORT int recomp_call(CPUState* ctx, uint64_t addr) {
 #ifdef RECOMP_CHECK_RET
     g_shadow.push_back(ctx->x[30]);
 #endif
+#ifndef _WIN32
+    if (!fault_gate_available()) {
+        g_last_error = "porte de faute POSIX indisponible";
+        return ST_FAULT;
+    }
+    g_fault_signo = 0;
+    g_fault_addr = 0;
+    g_fault_armed = 1;
+    if (sigsetjmp(g_fault_env, 1) != 0) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "fault signal %d at 0x%llx", (int)g_fault_signo,
+                 (unsigned long long)g_fault_addr);
+        g_last_error = buf;
+        return ST_FAULT;
+    }
+#endif
+    int result = ST_OK;
     try {
         fn(ctx);
     } catch (const RecompStop& s) {
         g_last_error = s.msg;
         ctx->pc = s.pc;
-        return s.code;
+        result = s.code;
     }
-    return ST_OK;
+#ifndef _WIN32
+    g_fault_armed = 0;
+#endif
+    return result;
 }
 #endif  // RECOMP_BENCH
