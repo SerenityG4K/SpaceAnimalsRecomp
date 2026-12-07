@@ -9,7 +9,10 @@
 // socket de l'hôte (Winsock, POSIX) au premier usage qui sort du jeu : connect TCP vers une adresse où aucune socket
 // du jeu n'écoute (127.0.0.1 compris : un serveur local hors du jeu), bind / sendto UDP. L'écoute TCP reste la boucle
 // locale du jeu. Les appels bloquants se font sans tenir le verrou des sockets. sfdnsres résout par l'hôte (IPv4).
-// errno de style FreeBSD (le module système bsd en dérive).
+// errno numérotés comme Linux : le SDK de la Switch 2 range l'errno rendu par le service tel quel dans celui de la
+// bibliothèque C (nn::socket::detail::Recv, SendMMsg… : « *__errno_location() = errno » ; GetLastError le relit), et le
+// code du jeu (gRPC) le compare aux valeurs de Linux (EAGAIN 11) ; le SDK lui-même y écrit 90 (EMSGSIZE) et 95
+// (EOPNOTSUPP). Les familles d'adresses et sockaddr restent ceux de FreeBSD (AF_INET6 28, octet sin_len).
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -44,11 +47,13 @@
 namespace hos {
 namespace {
 
-enum : int32_t { E_INTR = 4, E_NOENT = 2, E_BADF = 9, E_INVAL = 22, E_PIPE = 32, E_AGAIN = 35, E_INPROGRESS = 36,
-                 E_ALREADY = 37, E_MSGSIZE = 40, E_NOTSUP = 45, E_ADDRINUSE = 48, E_ADDRNOTAVAIL = 49,
-                 E_NETDOWN = 50, E_NETUNREACH = 51, E_CONNABORTED = 53, E_CONNRESET = 54, E_NOBUFS = 55,
-                 E_ISCONN = 56, E_NOTCONN = 57, E_SHUTDOWN = 58, E_TIMEDOUT = 60, E_CONNREFUSED = 61,
-                 E_HOSTUNREACH = 65 };
+enum : int32_t { E_INTR = 4, E_NOENT = 2, E_BADF = 9, E_INVAL = 22, E_PIPE = 32, E_AGAIN = 11, E_INPROGRESS = 115,
+                 E_ALREADY = 114, E_MSGSIZE = 90, E_NOTSUP = 95, E_AFNOSUPPORT = 97, E_ADDRINUSE = 98,
+                 E_ADDRNOTAVAIL = 99, E_NETDOWN = 100, E_NETUNREACH = 101, E_CONNABORTED = 103, E_CONNRESET = 104,
+                 E_NOBUFS = 105, E_ISCONN = 106, E_NOTCONN = 107, E_SHUTDOWN = 108, E_TIMEDOUT = 110,
+                 E_CONNREFUSED = 111, E_HOSTUNREACH = 113 };
+constexpr int32_t AF_INET6_JEU = 28;           // AF_INET6 de FreeBSD, celui du jeu
+constexpr int32_t O_NONBLOCK_JEU = 0x800;      // O_NONBLOCK passé par le jeu à Fcntl (4 : celui de FreeBSD, accepté aussi)
 
 #ifdef _WIN32
 using HSock = SOCKET;
@@ -62,8 +67,8 @@ int derniere_erreur() { return errno; }
 void fermer(HSock s) { close(s); }
 #endif
 
-// erreur de l'hôte → errno FreeBSD
-int32_t errno_bsd(int e) {
+// erreur de l'hôte → errno du jeu (numérotation Linux)
+int32_t errno_jeu(int e) {
 #ifdef _WIN32
     switch (e) {
     case WSAEWOULDBLOCK: return E_AGAIN;
@@ -133,6 +138,7 @@ struct Fd {
     bool failed_connect = false;
     int32_t type = 1;               // 1 SOCK_STREAM, 2 SOCK_DGRAM (Socket : a1)
     bool nonblock = false;          // Fcntl O_NONBLOCK, Ioctl FIONBIO
+    int32_t fl = 0;                 // drapeaux de Fcntl F_SETFL, rendus tels quels par F_GETFL
     // boucle locale TCP
     uint8_t addr[16] = {};          // sockaddr_in lié (len, famille, port BE, adresse)
     bool bound = false, listening = false, connected = false, peer_closed = false;
@@ -207,7 +213,18 @@ void mode_non_bloquant(HSock h, bool nb) {
 
 // option du jeu (niveau, nom FreeBSD) → option de l'hôte ; faux : ignorée (succès rendu au jeu)
 bool option_hote(int32_t niveau, int32_t nom, int* hn, int* ho) {
-    if (niveau == 0xffff) {   // SOL_SOCKET
+    if (niveau == 1) {   // SOL_SOCKET de Linux (au cas où le jeu le passe) : SO_REUSEADDR 2, SO_BROADCAST 6, SO_SNDBUF 7,
+        *hn = SOL_SOCKET;   // SO_RCVBUF 8, SO_KEEPALIVE 9
+        switch (nom) {
+        case 2: *ho = SO_REUSEADDR; return true;
+        case 6: *ho = SO_BROADCAST; return true;
+        case 7: *ho = SO_SNDBUF; return true;
+        case 8: *ho = SO_RCVBUF; return true;
+        case 9: *ho = SO_KEEPALIVE; return true;
+        }
+        return false;
+    }
+    if (niveau == 0xffff) {   // SOL_SOCKET de FreeBSD
         *hn = SOL_SOCKET;
         switch (nom) {
         case 0x4: *ho = SO_REUSEADDR; return true;
@@ -305,14 +322,19 @@ int32_t resoudre(const std::string& noeud, const std::string& service, int32_t t
         be32(*out, 16);
         out->push_back(0);
         out->push_back(2);   // famille, 16 bits gros-boutiste
+        // port et adresse : le SDK lit chacun comme un entier gros-boutiste et le range tel quel (petit-boutiste) dans le
+        // sockaddr du jeu ; il faut donc leurs octets à l'envers de l'ordre réseau (127.0.0.1:8905 arrivait en
+        // 1.0.0.127:51490 avec l'ordre réseau)
         const uint8_t* port = (const uint8_t*)&s->sin_port;
         const uint8_t* ip = (const uint8_t*)&s->sin_addr;
-        out->insert(out->end(), port, port + 2);
-        out->insert(out->end(), ip, ip + 4);
+        out->push_back(port[1]);
+        out->push_back(port[0]);
+        for (int k = 3; k >= 0; k--) out->push_back(ip[k]);
         out->insert(out->end(), 8, 0);
         out->push_back(0);   // pas de nom canonique
         if (n++ == 0)
-            HLOG("bsd", "getaddrinfo(%s) → %u.%u.%u.%u (host)", noeud.c_str(), ip[0], ip[1], ip[2], ip[3]);
+            HLOG("bsd", "getaddrinfo(%s) → %u.%u.%u.%u:%u (host)", noeud.c_str(), ip[0], ip[1], ip[2], ip[3],
+                 (unsigned)((port[0] << 8) | port[1]));
     }
     freeaddrinfo(res);
     be32(*out, 0);
@@ -357,6 +379,240 @@ bool handle_dns(Request& r) {
     return true;
 }
 
+// ---------------------------------------------------------------- SendMMsg (30) / RecvMMsg (29)
+// sendmsg / recvmsg du SDK passent par là, un message à la fois (nn::socket::detail::SendMsg : SendMMsg de 1). Le SDK
+// sérialise les mmsghdr dans un tampon (nn::socket::detail, sdk 0x714018a640) : un octet 8, puis par message u32
+// namelen, le nom, u32 iovlen, par morceau u64 longueur et les données, u32 controllen, le contrôle, u32 flags, u32
+// msg_len. SendMMsg y met les données ; RecvMMsg n'y met que les longueurs (la place est réservée) et relit tout après
+// l'appel (0x714018a8a0) : données, namelen, controllen, flags et msg_len, que le service écrit en place.
+struct Morceau {
+    uint8_t* donnees;
+    uint64_t lg;
+};
+struct Message {
+    uint8_t* nom = nullptr;
+    uint32_t* namelen = nullptr;
+    std::vector<Morceau> iov;
+    uint32_t* controllen = nullptr;
+    uint32_t* flags = nullptr;
+    uint32_t* msg_len = nullptr;
+};
+// les messages du tampon ; faux s'il est mal formé
+bool lire_messages(uint8_t* p, uint64_t taille, uint32_t n, std::vector<Message>* out) {
+    uint64_t o = 1;   // l'octet 8 du début
+    auto place = [&](uint64_t k) { return o + k <= taille; };
+    for (uint32_t i = 0; i < n; i++) {
+        Message m;
+        if (!place(4)) return false;
+        m.namelen = (uint32_t*)(p + o);
+        o += 4;
+        if (!place(*m.namelen)) return false;
+        m.nom = p + o;
+        o += *m.namelen;
+        if (!place(4)) return false;
+        uint32_t niov;
+        memcpy(&niov, p + o, 4);
+        o += 4;
+        if (niov > 1024) return false;
+        for (uint32_t k = 0; k < niov; k++) {
+            if (!place(8)) return false;
+            uint64_t lg;
+            memcpy(&lg, p + o, 8);
+            o += 8;
+            if (!place(lg)) return false;
+            m.iov.push_back({p + o, lg});
+            o += lg;
+        }
+        if (!place(4)) return false;
+        m.controllen = (uint32_t*)(p + o);
+        o += 4;
+        if (!place(*m.controllen)) return false;
+        o += *m.controllen;
+        if (!place(8)) return false;
+        m.flags = (uint32_t*)(p + o);
+        m.msg_len = (uint32_t*)(p + o + 4);
+        o += 8;
+        out->push_back(std::move(m));
+    }
+    return true;
+}
+// le tampon des messages : le premier descripteur non vide (son type ne change rien ici : même mémoire)
+Request::Buf tampon_messages(const Request& r) {
+    for (const auto* v : {&r.a, &r.x, &r.w, &r.b, &r.c})
+        for (const auto& b : *v)
+            if (b.addr && b.size) return b;
+    return {};
+}
+
+// réception sur une socket de l'hôte, sans le verrou ; MSG_DONTWAIT (0x80) émulé sous Windows. -1 : errno dans *err
+int recevoir_hote(HSock h, uint8_t* d, uint64_t lg, int32_t flags, bool tout_de_suite, sockaddr_in* de, int32_t* err) {
+    int hf = (flags & 2) ? MSG_PEEK : 0;
+#ifndef _WIN32
+    if ((flags & 0x80) || tout_de_suite) hf |= MSG_DONTWAIT;
+#else
+    if ((flags & 0x80) || tout_de_suite) {
+        WSAPOLLFD q{h, POLLIN, 0};
+        if (WSAPoll(&q, 1, 0) <= 0) {
+            *err = E_AGAIN;
+            return -1;
+        }
+    }
+#endif
+    socklen_t sl = sizeof *de;
+    const int n = de ? (int)recvfrom(h, (char*)d, (int)std::min<uint64_t>(lg, 0x7fffffff), hf, (sockaddr*)de, &sl)
+                     : (int)recv(h, (char*)d, (int)std::min<uint64_t>(lg, 0x7fffffff), hf);
+    if (n < 0) *err = errno_jeu(derniere_erreur());
+    return n;
+}
+
+void send_mmsg(Request& r) {
+    const int32_t fd = r.arg<int32_t>(0);
+    const uint32_t vlen = r.arg<uint32_t>(4);
+    const auto b = tampon_messages(r);
+    std::vector<Message> ms;
+    if (!b.addr || !lire_messages((uint8_t*)b.addr, b.size, vlen, &ms)) {
+        HLOG("bsd", "SendMMsg fd %d: unreadable buffer (%u messages, %llu bytes)", fd, vlen, (unsigned long long)b.size);
+        ret(r, -1, E_INVAL);
+        return;
+    }
+    std::unique_lock<std::mutex> lk(g_lk);
+    auto it = g_fds.find(fd);
+    if (it == g_fds.end()) { ret(r, -1, E_BADF); return; }
+    Fd& f = it->second;
+    if (f.host == SANS && f.type == 2 && sortant()) hote_de(f);   // UDP vers l'extérieur, comme SendTo
+    if (f.host == SANS && f.connected) {                          // boucle locale du jeu
+        auto pit = g_fds.find(f.peer);
+        if (pit == g_fds.end()) { ret(r, -1, E_PIPE); return; }
+        for (Message& m : ms) {
+            uint32_t n = 0;
+            for (const Morceau& k : m.iov) {
+                pit->second.rx.insert(pit->second.rx.end(), k.donnees, k.donnees + k.lg);
+                n += (uint32_t)k.lg;
+            }
+            *m.msg_len = n;
+        }
+        g_cv.notify_all();
+        ret(r, (int32_t)ms.size(), 0);
+        return;
+    }
+    if (f.host == SANS) { ret(r, -1, E_NOTCONN); return; }
+    const HSock h = f.host;
+    lk.unlock();
+    int32_t faits = 0;
+    for (Message& m : ms) {
+        uint64_t n = 0;
+        int32_t err = 0;
+        bool court = false;
+        sockaddr_in vers{};
+        const bool adresse = *m.namelen >= 8;
+        if (adresse) {
+            uint8_t a[16] = {};
+            memcpy(a, m.nom, std::min<uint32_t>(*m.namelen, 16));
+            vers = vers_hote(a);
+        }
+        for (const Morceau& k : m.iov) {
+            if (!k.lg) continue;
+            const int e = adresse ? (int)sendto(h, (const char*)k.donnees, (int)k.lg, 0, (const sockaddr*)&vers, sizeof vers)
+                                  : (int)send(h, (const char*)k.donnees, (int)k.lg, 0);
+            if (e < 0) {
+                err = errno_jeu(derniere_erreur());
+                break;
+            }
+            n += (uint64_t)e;
+            if ((uint64_t)e < k.lg) {   // envoi partiel (socket non bloquante pleine) : le reste au prochain appel
+                court = true;
+                break;
+            }
+        }
+        if (err && !n) {
+            if (!faits) { ret(r, -1, err); return; }
+            break;
+        }
+        *m.msg_len = (uint32_t)n;
+        faits++;
+        if (court || err) break;
+    }
+    ret(r, faits, 0);
+}
+
+void recv_mmsg(Request& r) {
+    const int32_t fd = r.arg<int32_t>(0);
+    const uint32_t vlen = r.arg<uint32_t>(4);
+    const int32_t flags = r.arg<int32_t>(8);
+    const auto b = tampon_messages(r);
+    std::vector<Message> ms;
+    if (!b.addr || !lire_messages((uint8_t*)b.addr, b.size, vlen, &ms)) {
+        HLOG("bsd", "RecvMMsg fd %d: unreadable buffer (%u messages, %llu bytes)", fd, vlen, (unsigned long long)b.size);
+        ret(r, -1, E_INVAL);
+        return;
+    }
+    std::unique_lock<std::mutex> lk(g_lk);
+    auto it = g_fds.find(fd);
+    if (it == g_fds.end()) { ret(r, -1, E_BADF); return; }
+    Fd& f = it->second;
+    auto fin = [](Message& m, uint32_t n, uint32_t namelen) {   // ni contrôle ni drapeaux en retour
+        *m.namelen = namelen;
+        *m.controllen = 0;
+        *m.flags = 0;
+        *m.msg_len = n;
+    };
+    if (f.host == SANS) {
+        if (!f.connected) { ret(r, -1, E_NOTCONN); return; }
+        if (f.rx.empty()) { ret(r, f.peer_closed ? 0 : -1, f.peer_closed ? 0 : E_AGAIN); return; }
+        int32_t faits = 0;
+        for (Message& m : ms) {
+            if (f.rx.empty()) break;
+            uint32_t n = 0;
+            for (const Morceau& k : m.iov) {
+                const size_t c = std::min<size_t>(f.rx.size(), (size_t)k.lg);
+                std::copy(f.rx.begin(), f.rx.begin() + c, k.donnees);
+                f.rx.erase(f.rx.begin(), f.rx.begin() + c);
+                n += (uint32_t)c;
+            }
+            fin(m, n, 0);
+            faits++;
+        }
+        ret(r, faits, 0);
+        return;
+    }
+    const HSock h = f.host;
+    const bool udp = f.type == 2;
+    lk.unlock();
+    int32_t faits = 0;
+    for (Message& m : ms) {
+        uint64_t n = 0;
+        int32_t err = 0;
+        sockaddr_in de{};
+        bool vide = false;
+        for (size_t k = 0; k < m.iov.size(); k++) {
+            if (!m.iov[k].lg) continue;
+            // le premier morceau attend comme la socket (bloquante ou non) ; les suivants prennent ce qui est arrivé
+            const bool tout_de_suite = faits > 0 || n > 0;
+            const int e = recevoir_hote(h, m.iov[k].donnees, m.iov[k].lg, flags, tout_de_suite, udp ? &de : nullptr, &err);
+            if (e < 0) break;
+            if (e == 0) { vide = true; break; }   // fin du flux
+            n += (uint64_t)e;
+            if (udp || (uint64_t)e < m.iov[k].lg) break;   // un datagramme par message ; un flux : ce qui était là
+        }
+        if (err && !n) {
+            if (n == 0 && err == E_AGAIN && faits) break;
+            if (!faits) { ret(r, -1, err); return; }
+            break;
+        }
+        uint32_t namelen = 0;
+        if (udp && *m.namelen >= 16) {
+            uint8_t a[16];
+            vers_jeu(de, a);
+            memcpy(m.nom, a, 16);
+            namelen = 16;
+        }
+        fin(m, (uint32_t)n, namelen);
+        faits++;
+        if (vide || !udp) break;   // un flux : un seul message par appel
+    }
+    ret(r, faits, 0);
+}
+
 // ---------------------------------------------------------------- commandes
 void handle(Request& r) {
     static std::set<uint32_t> seen;
@@ -370,10 +626,17 @@ void handle(Request& r) {
     case 1: return;                              // StartMonitoring
     case 2: case 3: {                            // Socket / SocketExempt(domaine, type, proto)
         std::lock_guard<std::mutex> lk(g_lk);
+        if (a0 == AF_INET6_JEU && sortant()) {   // le réseau réel est IPv4 : gRPC essaie IPv6 d'abord, puis IPv4
+            static bool dit = false;
+            if (!dit) HLOG("bsd", "IPv6 socket refused (the real network is IPv4): the caller falls back to IPv4");
+            dit = true;
+            ret(r, -1, E_AFNOSUPPORT);
+            return;
+        }
         int32_t fd = g_next++;
         Fd f;
         f.type = (a1 & 0xff) == 2 ? 2 : 1;       // (SOCK_NONBLOCK / SOCK_CLOEXEC éventuels dans les bits hauts)
-        f.nonblock = (a1 & 0x20000000) != 0;     // SOCK_NONBLOCK de FreeBSD
+        f.nonblock = (a1 & (0x20000000 | O_NONBLOCK_JEU)) != 0;   // SOCK_NONBLOCK : FreeBSD, Linux
         g_fds[fd] = std::move(f);
         ret(r, fd, 0);
         return;
@@ -477,7 +740,7 @@ void handle(Request& r) {
             socklen_t lg = sizeof de;
             const int n = r.cmd == 9 ? (int)recvfrom(h, (char*)b.addr, (int)b.size, hf, (sockaddr*)&de, &lg)
                                      : (int)recv(h, (char*)b.addr, (int)b.size, hf);
-            if (n < 0) { ret(r, -1, errno_bsd(derniere_erreur())); if (r.cmd == 9) r.push<uint32_t>(0); return; }
+            if (n < 0) { ret(r, -1, errno_jeu(derniere_erreur())); if (r.cmd == 9) r.push<uint32_t>(0); return; }
             ret(r, n, 0);
             if (r.cmd == 9) {
                 auto ab = r.out_buf(1);
@@ -530,7 +793,7 @@ void handle(Request& r) {
             } else {
                 n = (int)send(h, (const char*)b.addr, (int)b.size, 0);
             }
-            if (n < 0) { ret(r, -1, errno_bsd(derniere_erreur())); return; }
+            if (n < 0) { ret(r, -1, errno_jeu(derniere_erreur())); return; }
             ret(r, n, 0);
             return;
         }
@@ -586,7 +849,7 @@ void handle(Request& r) {
             const HSock h = hote_de(f);
             if (h == SANS) { ret(r, -1, E_NOBUFS); return; }
             sockaddr_in s = vers_hote(f.addr);
-            if (bind(h, (const sockaddr*)&s, sizeof s) != 0) { ret(r, -1, errno_bsd(derniere_erreur())); return; }
+            if (bind(h, (const sockaddr*)&s, sizeof s) != 0) { ret(r, -1, errno_jeu(derniere_erreur())); return; }
             socklen_t lg = sizeof s;
             getsockname(h, (sockaddr*)&s, &lg);
             vers_jeu(s, f.addr);
@@ -632,7 +895,7 @@ void handle(Request& r) {
             lk.unlock();
             const sockaddr_in s = vers_hote(a);
             const int rc = connect(h, (const sockaddr*)&s, sizeof s);
-            int32_t e = rc ? errno_bsd(derniere_erreur()) : 0;
+            int32_t e = rc ? errno_jeu(derniere_erreur()) : 0;
 #ifdef _WIN32
             if (e == E_AGAIN) e = E_INPROGRESS;  // Winsock : WSAEWOULDBLOCK pour une connexion non bloquante
 #endif
@@ -674,7 +937,7 @@ void handle(Request& r) {
         if (it != g_fds.end() && it->second.host != SANS) {
             sockaddr_in s{};
             socklen_t lg = sizeof s;
-            if (getpeername(it->second.host, (sockaddr*)&s, &lg) != 0) { ret(r, -1, errno_bsd(derniere_erreur())); r.push<uint32_t>(0); return; }
+            if (getpeername(it->second.host, (sockaddr*)&s, &lg) != 0) { ret(r, -1, errno_jeu(derniere_erreur())); r.push<uint32_t>(0); return; }
             auto b = r.out_buf();
             uint8_t a[16];
             vers_jeu(s, a);
@@ -705,13 +968,37 @@ void handle(Request& r) {
                 memcpy((void*)b.addr, it->second.addr, 16);
             }
         }
-        if (r.cmd == 17 && a2 == 0x1007) {   // SO_ERROR : erreur de connexion différée
+        const bool so_error = (a1 == 0xffff && a2 == 0x1007) || (a1 == 1 && a2 == 4);   // FreeBSD, Linux
+        if (r.cmd == 17 && !so_error && it != g_fds.end()) {
+            // une option donnée par SetSockOpt est relue telle quelle (gRPC relit TCP_NODELAY pour vérifier, avant que
+            // la socket de l'hôte existe) ; la socket de l'hôte, si elle existe, donne sa valeur
+            int32_t v = 0;
+            bool connue = false;
+            for (auto& [k, val] : it->second.opts)
+                if (k.first == a1 && k.second == a2) v = val, connue = true;
+            int hn, ho;
+            if (h != SANS && option_hote(a1, a2, &hn, &ho)) {
+                int hv = 0;
+                socklen_t lg = sizeof hv;
+                if (getsockopt(h, hn, ho, (char*)&hv, &lg) == 0) {
+                    v = (ho == TCP_NODELAY || ho == SO_REUSEADDR || ho == SO_KEEPALIVE || ho == SO_BROADCAST) ? (hv != 0) : hv;
+                    connue = true;
+                }
+            }
+            if (connue && b.addr && b.size >= 4) {
+                memcpy((void*)b.addr, &v, 4);
+                ret(r, 0, 0);
+                r.push<uint32_t>(4);
+                return;
+            }
+        }
+        if (r.cmd == 17 && so_error) {   // SO_ERROR : erreur de connexion différée
             int32_t e = it != g_fds.end() && it->second.failed_connect ? E_NETUNREACH : 0;
             if (h != SANS) {
                 int he = 0;
                 socklen_t lg = sizeof he;
                 getsockopt(h, SOL_SOCKET, SO_ERROR, (char*)&he, &lg);
-                e = he ? errno_bsd(he) : 0;
+                e = he ? errno_jeu(he) : 0;
             }
             if (b.addr && b.size >= 4) memcpy((void*)b.addr, &e, 4);
         }
@@ -748,9 +1035,17 @@ void handle(Request& r) {
         std::lock_guard<std::mutex> lk(g_lk);
         auto it = g_fds.find(a0);
         if (it == g_fds.end()) { ret(r, 0, 0); return; }
-        if (a1 == 3) { ret(r, it->second.nonblock ? 4 : 0, 0); return; }
+        static bool dit = false;
+        if (!dit && a1 == 4) HLOG("bsd", "fcntl fd %d F_SETFL %#x", a0, (unsigned)a2);
+        dit = dit || a1 == 4;
+        if (a1 == 3) {   // F_GETFL : les drapeaux donnés, O_NONBLOCK selon l'état (FIONBIO, SOCK_NONBLOCK compris)
+            const int32_t fl = it->second.fl & ~(O_NONBLOCK_JEU | 4);
+            ret(r, fl | (it->second.nonblock ? (it->second.fl & 4 ? 4 : O_NONBLOCK_JEU) : 0), 0);
+            return;
+        }
         if (a1 == 4) {
-            it->second.nonblock = (a2 & 4) != 0;
+            it->second.fl = a2;
+            it->second.nonblock = (a2 & (O_NONBLOCK_JEU | 4)) != 0;   // le jeu passe 0x800 (Linux, libnx) ; 4 : FreeBSD
             if (it->second.host != SANS) mode_non_bloquant(it->second.host, it->second.nonblock);
         }
         ret(r, 0, 0);
@@ -764,6 +1059,16 @@ void handle(Request& r) {
         return;
     }
     case 23: ret(r, 0, 0); return;               // ShutdownAllSockets
+    case 29: case 30: {                          // RecvMMsg / SendMMsg(fd, vlen, flags[, délai]) + tampon des messages
+        static bool dit = false;
+        if (!dit)
+            HLOG("bsd", "%s: input %zu bytes, buffers A %zu X %zu B %zu C %zu W %zu", r.cmd == 30 ? "SendMMsg" : "RecvMMsg",
+                 r.in_size, r.a.size(), r.x.size(), r.b.size(), r.c.size(), r.w.size());
+        dit = true;
+        if (r.cmd == 30) send_mmsg(r);
+        else recv_mmsg(r);
+        return;
+    }
     case 7: ret(r, -1, E_NOTSUP); return;        // Sysctl
     case 26: {                                   // Close
         std::lock_guard<std::mutex> lk(g_lk);

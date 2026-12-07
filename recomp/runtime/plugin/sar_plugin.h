@@ -24,6 +24,11 @@
 // not call guest code: it hands the work to an override the game calls often, or to on_guest_frame. Guest memory can
 // be read and written from any thread.
 //
+// Memory handed to the game: a pointer a plugin passes to a game function that forwards it to a system service (an IPC
+// buffer: getaddrinfo's node and service strings, a send buffer...) must point into guest memory. A buffer descriptor
+// holds 39 bits of address, so a pointer into the plugin's own memory (its heap, its globals) arrives cut and the
+// service reads nothing. Room on the guest stack works: lower c->sp around the call, copy the data there, restore sp.
+//
 // SAR: how a hook reaches the game. The game is recompiled ahead of time: a call from one game function to another is
 // compiled as a direct host call and never looks at the dispatch table. An override only sees
 //   - indirect calls (virtual functions, function pointers, calls through the PLT: every call from main to an nn::
