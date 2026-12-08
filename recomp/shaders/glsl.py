@@ -906,7 +906,9 @@ class Emitter:
         # combinaison texture + échantillonneur marquée non uniforme : sans NonUniform sur le résultat
         # d'OpSampledImage, le pilote NVIDIA lit la poignée dans un seul fil, éventuellement inactif
         # (branche divergente) au registre quelconque → en-tête de texture invalide, faute de page GPU
-        tid, samp = self.tex_ids(m, ty, h)
+        tid, samp = self.tex_ids(m, ty, h, shadow=bool(m.get('dc')))
+        if m.get('dc'):
+            self.uses.add("texsh_" + dim)
         sampler = f"nonuniformEXT(sampler{ty}{'Shadow' if m.get('dc') else ''}({tid}, {samp}))"
         gather_off = None
         if "off" in val:
@@ -1036,18 +1038,27 @@ class Emitter:
         e = f"floatBitsToUint(textureGrad(nonuniformEXT(sampler{ty}({tid}, {samp})), {vec(coords)}, {vec(dx)}, {vec(dy)}))"
         return self.tex_out(i, e)
 
-    def tex_ids(self, m, ty, h):
+    def tex_ids(self, m, ty, h, shadow=False):
         """Texture et échantillonneur d'une lecture : poignée combinée h (texture | échantillonneur << 20)
         ou, forme 0xf60/0xf6c, paire de registres uniformes URn (texture) / URn+1 (échantillonneur).
         L'identifiant d'échantillonneur du jeu (12 bits) passe par la table de traduction smt (liaison 7) :
         le tableau SMP est compact, les emplacements attribués une fois pour toutes par vk_render.cpp."""
+        arr = f"T{ty.upper()}"
+        if shadow:
+            # comparaisons de profondeur : tableau miroir T2DSH (liaison 9 du jeu 2), retypé depth=1
+            # dans le SPIR-V par shaderc.py pour que spirv-cross le déclare depth2d — le tableau T2D
+            # reste texture2d et les lectures couleur gardent leurs quatre canaux (MoltenVK 1.4.2
+            # n'a pas de spvDepthCast ; un type depth2d partagé réduisait tout à (R,R,R,R))
+            if ty != "2D":
+                raise Unsupported("comparaison de profondeur hors 2D")
+            arr += "SH"
         if "ur" in m:
             n = m["ur"]
             ut = "0u" if n >= 63 else f"UR{n}"
             us = "0u" if n + 1 >= 63 else f"UR{n + 1}"
-            return (f"T{ty.upper()}[nonuniformEXT(min({ut} & 0xfffffu, 16383u))]",
+            return (f"{arr}[nonuniformEXT(min({ut} & 0xfffffu, 16383u))]",
                     f"SMP[nonuniformEXT(smt[{us} & 0xfffu])]")
-        return (f"T{ty.upper()}[nonuniformEXT(min({h} & 0xfffffu, 16383u))]", f"SMP[nonuniformEXT(smt[{h} >> 20])]")
+        return (f"{arr}[nonuniformEXT(min({h} & 0xfffffu, 16383u))]", f"SMP[nonuniformEXT(smt[{h} >> 20])]")
 
     IMG_DIMS = {0: ("1D", 1, "int"), 2: ("1DArray", 2, "ivec2"), 3: ("2D", 2, "ivec2"),
                 4: ("2DArray", 3, "ivec3"), 5: ("3D", 3, "ivec3")}
@@ -1580,6 +1591,11 @@ class Emitter:
                 L.append(f"layout(set = {TEX_SET}, binding = {bnd}) uniform image{ty} IMG{ty.upper()}[];")
             if "imgu_" + ty.lower() in self.uses:   # atomiques (SUATOM / SURED) : vue entière r32ui
                 L.append(f"layout(set = {TEX_SET}, binding = {bnd}, r32ui) uniform uimage{ty} IMGU{ty.upper()}[];")
+        if "texsh_2d" in self.uses:
+            # Miroir de T2D pour les lectures avec comparaison : même contenu lié (liaison 9),
+            # retypé depth=1 dans shaderc.py — voir tex_ids. Sans cela le tableau partagé était
+            # typé depth2d entier et les lectures couleur s'effondraient en (R,R,R,R).
+            L.append(f"layout(set = {TEX_SET}, binding = 9) uniform texture2D T2DSH[];")
         if used_tex:
             L.append(f"layout(set = {TEX_SET}, binding = 8) uniform sampler SMP[];")
             # Table de traduction des identifiants d'échantillonneurs du jeu vers les emplacements

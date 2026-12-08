@@ -797,6 +797,10 @@ bool create_layouts() {
         t.push_back({i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, TEX_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     }
+    // liaison 9 : miroir de la 2D (liaison 1) pour les lectures avec comparaison (T2DSH, shaderc.py) —
+    // même contenu, mais le type depth=1 du tableau le déclare depth2d dans le MSL de MoltenVK
+    t.push_back({9, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, TEX_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     // liaison 7 : table de traduction des identifiants d'échantillonneurs du jeu vers les emplacements
     // compacts (un mot par identifiant, écrite côté hôte en mémoire cohérente) ; liaison 8 : tableau compact
     t.push_back({7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
@@ -829,7 +833,7 @@ bool create_layouts() {
     pi.pSetLayouts = sets;
     VKCHK(vkCreatePipelineLayout(g.dev, &pi, nullptr, &g.layout));
     // pools de descripteurs des banques : par emplacement de soumission (new_bank_pool), jeu de textures : unique
-    VkDescriptorPoolSize tps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SAMPLED_TEXTURE_BINDINGS * TEX_MAX},
+    VkDescriptorPoolSize tps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (SAMPLED_TEXTURE_BINDINGS + 1) * TEX_MAX},
                                    {VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_COMPACT},
                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, STORAGE_TEXTURE_BINDINGS * TEX_MAX},
                                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
@@ -1101,7 +1105,7 @@ struct DarwinVkPreflight {
 
     void layout_limits(const VkPhysicalDeviceVulkan12Properties& p) {
         const auto& l = g.props.limits;
-        const uint32_t sampled = SAMPLED_TEXTURE_BINDINGS * TEX_MAX;
+        const uint32_t sampled = (SAMPLED_TEXTURE_BINDINGS + 1) * TEX_MAX;   // +1 : miroir profondeur liaison 9
         const uint32_t storage = STORAGE_TEXTURE_BINDINGS * TEX_MAX;
         // The per-pipeline count includes both layouts. A stage only pays for layouts visible to it.
         const uint32_t banks_per_stage = (BANK_STAGES[0] & BANK_STAGES[1]) ? 2 : 1;
@@ -2673,6 +2677,17 @@ bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
         VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         ws.dstSet = g.texset;
         ws.dstBinding = k;
+        ws.descriptorCount = TEX_MAX;
+        ws.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+        ws.pImageInfo = ii.data();
+        vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
+    }
+    // miroir profondeur (liaison 9) : même contenu factice que la 2D (liaison 1)
+    for (auto& x : ii) x = {VK_NULL_HANDLE, sv[1], VK_IMAGE_LAYOUT_GENERAL};
+    {
+        VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        ws.dstSet = g.texset;
+        ws.dstBinding = 9;
         ws.descriptorCount = TEX_MAX;
         ws.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
         ws.pImageInfo = ii.data();
@@ -4937,6 +4952,8 @@ Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string
                         }
                         w = key;
                         tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
+                        if (k == 1)   // miroir profondeur : le tableau T2DSH (liaison 9) voit les mêmes images 2D
+                            tex_write(9, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
                     }
         }
         return im;
