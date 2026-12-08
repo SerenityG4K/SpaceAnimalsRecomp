@@ -1566,18 +1566,17 @@ bool engage_chevauche(uint64_t a, uint64_t b) {   // verrou partagé ou exclusif
 
 void mem_init() {
 #ifdef __APPLE__
-    // macOS n'a pas MAP_FIXED_NOREPLACE. mach_vm_map(VM_FLAGS_FIXED) refuse de remplacer une
-    // projection occupée ; la fenêtre hôte est la fenêtre invitée translatée par RECOMP_MEM_OFFSET.
-    const uint64_t base_hote = hote_adresse(AS_BASE);
-    mach_vm_address_t p = (mach_vm_address_t)base_hote;
-    const kern_return_t kr = mach_vm_map(mach_task_self(), &p, (mach_vm_size_t)(AS_END - AS_BASE), 0,
-                                         VM_FLAGS_FIXED, MEMORY_OBJECT_NULL, 0, FALSE,
-                                         VM_PROT_NONE, VM_PROT_ALL, VM_INHERIT_NONE);
-    if (kr != KERN_SUCCESS || p != (mach_vm_address_t)base_hote) {
-        if (kr == KERN_SUCCESS && p != (mach_vm_address_t)base_hote)
-            mach_vm_deallocate(mach_task_self(), p, (mach_vm_size_t)(AS_END - AS_BASE));
-        panic("cannot reserve the guest address space [0x%llx, 0x%llx) at host 0x%llx (mach error %d)",
-              (unsigned long long)AS_BASE, (unsigned long long)AS_END, (unsigned long long)base_hote, (int)kr);
+    // La réserve par mmap anonyme, comme sous Linux, et non mach_vm_map : les fenêtres d'une réserve
+    // MEMORY_OBJECT_NULL ne peuvent pas être importées par Metal (newBufferWithBytesNoCopy renvoie nil,
+    // vkAllocateMemory -2), alors que la mémoire mmap anonyme s'importe. MAP_FIXED ici est sans danger :
+    // la plage est libre à cet instant (panic sinon, comme avant).
+    void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (p != hote_pointeur(AS_BASE)) {
+        const int err = errno;
+        if (p != MAP_FAILED) munmap(p, AS_END - AS_BASE);
+        panic("cannot reserve the guest address space [0x%llx, 0x%llx) (error %d: %s)", (unsigned long long)AS_BASE,
+              (unsigned long long)AS_END, err, strerror(err));
     }
 #else
     void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
@@ -1621,7 +1620,23 @@ bool mem_released_intact(uint64_t, uint64_t, uint64_t) { return false; }
 void mem_release_vivant(uint64_t, uint64_t, uint64_t, bool) {}
 void mem_restore(uint64_t, uint64_t) {}
 void mem_release_stats(RelStats* s) { memset(s, 0, sizeof *s); }
-bool mem_ensure(uint64_t, uint64_t) { return true; }
+bool mem_ensure(uint64_t addr, uint64_t size) {
+    if (!size) return true;
+    // Les pages vidées ou jamais engagées de la plage sont des trous PROT_NONE ; le pilote (Metal du moins)
+    // refuse d'importer ou de lire une plage qui en contient. Tout est réengagé d'un coup : les pages déjà
+    // accessibles ne changent pas, les trous deviennent des pages zéro — exactement ce qu'on y lirait.
+    // En dehors de l'espace invité (mémoire hôte passée au noyau ou au pilote) : rien à faire, comme avant.
+    if (addr < AS_BASE || addr + size > AS_END) return true;
+    const uint64_t a = addr & ~0xfffull, b = (addr + size + 0xfff) & ~0xfffull;
+    const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+    if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
+        HLOG("mem", "ensure failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
+        return false;
+    }
+    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+    engage_ajouter(a, b);
+    return true;
+}
 void mem_marge_init() {}
 int mem_pression() { return 0; }
 void mem_veille_init() {}

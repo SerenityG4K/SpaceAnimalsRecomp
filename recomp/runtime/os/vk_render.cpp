@@ -34,6 +34,9 @@
 #include <vulkan/vulkan.h>
 typedef void* HWND;
 #ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach/vm_region.h>
 // Only for windowless precompilation, which runs before the SDL event loop.
 HMODULE load_darwin_vulkan_for_precompile() {
     for (const char* path : {"vulkan.framework/vulkan", "libvulkan.1.dylib",
@@ -1725,7 +1728,7 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     if (!engagee) return refus("not enough PC memory", 0);
     VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     VkResult r = vkGetMemoryHostPointerPropertiesEXT(g.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
-                                                     (void*)base, &hpp);
+                                                     GPTR(base), &hpp);   // base est invitée ; la mémoire hôte est décalée
     if (r != VK_SUCCESS) return refus("host pointer", (int)r);
     VkExternalMemoryBufferCreateInfo ebi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -1739,7 +1742,7 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     if (r != VK_SUCCESS) return refus("vkCreateBuffer", (int)r);
     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-    imp.pHostPointer = (void*)base;
+    imp.pHostPointer = GPTR(base);   // adresse hôte de la fenêtre (invitée + RECOMP_MEM_OFFSET)
     VkMemoryAllocateFlagsInfo maf{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};   // adresse GPU de la fenêtre (LDG/STG)
     maf.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
     imp.pNext = &maf;
@@ -1749,6 +1752,105 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     ai.memoryTypeIndex = mem_type(hpp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     r = vkAllocateMemory(g.dev, &ai, nullptr, &pb.mem);
     if (r != VK_SUCCESS) {
+#ifdef __APPLE__
+        // Diagnostic d'isolation (RECOMP_IMPORT_DIAG=1), une fois par processus : rejouer l'import en variant un
+        // facteur à la fois, ici même, dans le contexte Vulkan exact de l'échec.
+        static bool diag_fait = false;
+        if (!diag_fait && getenv("RECOMP_IMPORT_DIAG")) {
+            diag_fait = true;
+            auto essai = [&](const char* label, bool importer, bool devaddr, uint64_t taille, const void* memoire) {
+                VkImportMemoryHostPointerInfoEXT imp2{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
+                imp2.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+                imp2.pHostPointer = const_cast<void*>(memoire);
+                VkMemoryAllocateFlagsInfo maf2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+                maf2.flags = devaddr ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
+                if (devaddr) imp2.pNext = &maf2;
+                VkMemoryAllocateInfo ai2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+                ai2.pNext = importer ? (void*)&imp2 : nullptr;
+                ai2.allocationSize = taille;
+                ai2.memoryTypeIndex = ai.memoryTypeIndex;
+                VkDeviceMemory m2{};
+                VkResult r2 = vkAllocateMemory(g.dev, &ai2, nullptr, &m2);
+                HLOG("vk", "import-diag: %s -> %d", label, (int)r2);
+                if (r2 == VK_SUCCESS) vkFreeMemory(g.dev, m2, nullptr);
+            };
+            essai("plain allocation, no import, 32MB", false, false, 32u << 20, nullptr);
+            essai("same memory, no DEVICE_ADDRESS, 32MB", true, false, 32u << 20, (void*)base);
+            essai("same memory, DEVICE_ADDRESS, 16KB only", true, true, 16u << 10, (void*)base);
+            void* frais = nullptr;
+            if (!posix_memalign(&frais, 16384, 32u << 20)) {
+                memset(frais, 0, 4096);
+                essai("fresh malloc memory, DEVICE_ADDRESS, 32MB", true, true, 32u << 20, frais);
+                free(frais);
+            }
+            essai("same memory again, DEVICE_ADDRESS, 32MB (control)", true, true, 32u << 20, (void*)base);
+            // mémoire anonyme hors de la réserve invitée, même classe qu'un mach_vm_allocate
+            void* mach = mmap(nullptr, 32u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (mach != MAP_FAILED) {
+                memset(mach, 0, 4096);
+                essai("fresh anonymous mmap memory, DEVICE_ADDRESS, 32MB", true, true, 32u << 20, mach);
+            }
+            // une fenêtre jamais engagée ailleurs dans la réserve invitée : l'historique de la fenêtre coupable
+            // (engagements, rendus, madvise) contre les drapeaux de la réservation entière
+            for (uint64_t autre = base + (512ull << 20); autre < base + (1024ull << 20); autre += 64ull << 20) {
+                if (!mprotect((void*)autre, 32u << 20, PROT_READ | PROT_WRITE)) {
+                    memset((void*)autre, 0, 4096);
+                    essai("virgin window elsewhere in the guest reservation", true, true, 32u << 20, (void*)autre);
+                    break;
+                }
+            }
+            // introspection mach_vm_region de la fenêtre coupable contre la mémoire fraîche : quelles entrées
+            // VM le pilote voit-il dans chaque cas ?
+#ifdef __APPLE__
+            auto introspecte = [&](const char* label, uint64_t debut, uint64_t taille) {
+                mach_vm_address_t addr = debut;
+                const mach_vm_address_t fin = debut + taille;
+                int n = 0, trous = 0;
+                uint64_t couvert = 0;
+                while (addr < fin && n < 64) {
+                    mach_vm_size_t sz = 0;
+                    vm_region_extended_info_data_t info;
+                    mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT;
+                    mach_port_t obj = MACH_PORT_NULL;
+                    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &sz, VM_REGION_EXTENDED_INFO,
+                                                      (vm_region_info_t)&info, &cnt, &obj);
+                    if (kr != KERN_SUCCESS) { trous++; addr += 0x1000; if (n == 0 && trous == 1) HLOG("vk", "import-diag: %s: hole at 0x%llx", label, (unsigned long long)addr - 0x1000); continue; }
+                    if (n < 10)
+                        HLOG("vk", "import-diag: %s: [0x%llx+0x%llx] prot %d share %d cowpvt %u swap %u resid %u dirty %u refcnt %u depth %u pager %d tag %d",
+                             label, (unsigned long long)addr, (unsigned long long)sz, info.protection, info.share_mode,
+                             info.pages_shared_now_private, info.pages_swapped_out, info.pages_resident, info.pages_dirtied,
+                             info.ref_count, info.shadow_depth, info.external_pager, info.user_tag);
+                    couvert += sz;
+                    addr += sz;
+                    n++;
+                }
+                HLOG("vk", "import-diag: %s: %d entries + %d holes in first bytes, covered 0x%llx/0x%llx", label, n, trous,
+                     (unsigned long long)couvert, (unsigned long long)taille);
+            };
+            introspecte("guilty window", base, 2u << 20);
+            {
+                void* frais2 = mmap(nullptr, 2u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                if (frais2 != MAP_FAILED) {
+                    introspecte("fresh mmap", (uint64_t)frais2, 2u << 20);
+                    munmap(frais2, 2u << 20);
+                }
+            }
+            // test décisif : mprotect explicite ici-même, ré-introspection, ré-import
+            {
+                errno = 0;
+                const int mp = mprotect((void*)base, 2u << 20, PROT_READ | PROT_WRITE);
+                HLOG("vk", "import-diag: explicit mprotect RW on window -> %d (errno %d)", mp, mp ? errno : 0);
+                introspecte("window after explicit mprotect", base, 2u << 20);
+                essai("same memory after explicit mprotect, DEVICE_ADDRESS, 32MB", true, true, 32u << 20, (void*)base);
+            }
+            // l'import utilise-t-il l'adresse invitée brute là où l'hôte est décalée de RECOMP_MEM_OFFSET ?
+            essai("base + RECOMP_MEM_OFFSET, DEVICE_ADDRESS, 32MB", true, true, 32u << 20,
+                  (void*)(base + (uint64_t)RECOMP_MEM_OFFSET));
+            essai("base - RECOMP_MEM_OFFSET, DEVICE_ADDRESS, 32MB", true, true, 32u << 20,
+                  (void*)(base - (uint64_t)RECOMP_MEM_OFFSET));
+#endif
+        }
+#endif
         vkDestroyBuffer(g.dev, pb.buf, nullptr);
         return refus("vkAllocateMemory", (int)r);
     }
