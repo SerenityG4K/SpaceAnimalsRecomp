@@ -138,6 +138,10 @@ SVC_ACCOUNT = "os/svc_account.cpp"
 SVC_MISC = "os/svc_misc.cpp"
 SVC_TIME = "os/svc_time.cpp"
 SVC_HID = "os/svc_hid.cpp"
+HLE_GFX = "os/hle_gfx.cpp"
+NVN_CMD = "os/nvn_cmd.cpp"
+NVN_EXEC = "os/nvn_exec.cpp"
+
 
 # C cast of an IPC buffer `.addr` straight into a host pointer type, e.g. `(void*)b.addr` or
 # `(const uint8_t*)b.addr` — the raw canonical dereference that boot-crashes on Darwin. The class
@@ -168,6 +172,21 @@ CXX_ADDR_CAST_RE = (
     + INTEGRAL_CAST_OR_UNARY_RE
     + IPC_ADDR_EXPR_RE
 )
+
+# NVN ABI inputs and recorded address operands are guest addresses; host blobs aren't.
+NVN_A_EXPR_RE = r"\bA\s*\("
+NVN_EXEC_ARG_EXPR_RE = r"(?:\bo\s*\.\s*)?\ba\s*\["
+
+
+def raw_pointer_casts(expr):
+    c_cast = r"\(\s*(?:const\s+)?[A-Za-z_][\w:\s<>]*?\s*\*\s*\)"
+    cxx_cast = r"(?:reinterpret|static|const)_cast\s*<[^;]*?\*>\s*\("
+    return tuple(cast + INTEGRAL_CAST_OR_UNARY_RE + expr for cast in (c_cast, cxx_cast))
+
+
+NVN_API_CASTS = raw_pointer_casts(NVN_A_EXPR_RE)
+NVN_EXEC_CASTS = raw_pointer_casts(NVN_EXEC_ARG_EXPR_RE)
+
 RULES = [
     # Loader: module bytes, MOD0/bss, relocations, and symbol strings all live in guest memory.
     rule(
@@ -696,6 +715,19 @@ RULES = [
         (),
         (RAW_ADDR_CAST_RE, CXX_ADDR_CAST_RE),
     ),
+    # A raw output pointer in vi_list_displays crashed before the renderer gate.
+    rule("graphics HLE never casts an API argument raw", HLE_GFX, None, (),
+         forbidden_regex=NVN_API_CASTS),
+    rule("command recording never casts an API argument raw", NVN_CMD, None, (),
+         forbidden_regex=NVN_API_CASTS),
+    rule("command execution never casts an operand raw", NVN_EXEC, None, (),
+         forbidden_regex=NVN_EXEC_CASTS),
+    rule("NVN state uses translated guest memory", NVN_CMD, "T& at(uint64_t a, size_t off)",
+         "return *P<T>(a + off);", "return *(T*)(a + off);"),
+    rule("NVN command snapshots don't cast guest addresses raw", NVN_CMD, None, (),
+         forbidden_regex=raw_pointer_casts(r"\b(?:addr|ctx->sp|p)\b")),
+    rule("NVN execution dumps don't cast guest buffers raw", NVN_EXEC, None, (),
+         forbidden_regex=raw_pointer_casts(r"\bs\.(?:vb|ubo)\s*\[")),
 ]
 
 
@@ -751,6 +783,18 @@ class DarwinGuestMemoryGuardTest(unittest.TestCase):
             self.assertIsNone(re.search(RAW_ADDR_CAST_RE, sample), sample)
             self.assertIsNone(re.search(CXX_ADDR_CAST_RE, sample), sample)
 
+    def test_nvn_cast_class_regexes_cover_evasions_without_host_blob_false_positives(self):
+        for patterns, raw, translated in (
+            (NVN_API_CASTS, ("(void*)A(0)", "reinterpret_cast<uint8_t*>((uintptr_t)A(1))"),
+             ("P<uint8_t>(A(0))", "(uint64_t)A(0)")),
+            (NVN_EXEC_CASTS, ("*(uint32_t*)(a[0] + k)", "reinterpret_cast<uint32_t*>(o.a[3])"),
+             ("P<uint32_t>(a[0] + k)", "(const uint64_t*)o.blob.data()", "(uint32_t)a[1]")),
+        ):
+            for sample in raw:
+                self.assertTrue(any(re.search(p, sample) for p in patterns), sample)
+            for sample in translated:
+                self.assertFalse(any(re.search(p, sample) for p in patterns), sample)
+
     def test_native_runtime_guest_memory_boundaries_use_guest_ptr(self):
         failures = []
         for item in RULES:
@@ -773,7 +817,7 @@ class DarwinGuestMemoryGuardTest(unittest.TestCase):
                 hit = re.search(pattern, scope)
                 if hit:
                     failures.append(
-                        f"{item.label}: raw canonical IPC buffer dereference `{hit.group(0)}` in "
+                        f"{item.label}: raw canonical guest pointer cast `{hit.group(0)}` in "
                         f"recomp/runtime/{item.relpath}. {WHY}"
                     )
         if failures:

@@ -130,7 +130,7 @@ void draw_dump(const GfxState& s, const Op& o, int nth) {
         uint64_t n = std::min<uint64_t>(s.vb[k].size, (uint64_t)s.streams[k][0] * 256);
         if (s.vb[k].addr && n && mem_valid(s.vb[k].addr, n)) {
             snprintf(p, sizeof p, "drawdump/vb%d_%d.bin", k, nth);
-            if (FILE* g = fopen(p, "wb")) fwrite((const void*)s.vb[k].addr, 1, n, g), fclose(g);
+            if (FILE* g = fopen(p, "wb")) fwrite(P<const void>(s.vb[k].addr), 1, n, g), fclose(g);
             snprintf(p, sizeof p, "drawdump/vb%d_%d", k, nth);
             vkr::gpu_peek(s.vb[k].addr, n, p);
         }
@@ -142,7 +142,7 @@ void draw_dump(const GfxState& s, const Op& o, int nth) {
                         (unsigned long long)s.ubo[stg][k].size);
                 snprintf(p, sizeof p, "drawdump/ubo%d_%d_%d.bin", stg, k, nth);
                 if (FILE* g = fopen(p, "wb"))
-                    fwrite((const void*)s.ubo[stg][k].addr, 1, std::min<uint64_t>(s.ubo[stg][k].size, 0x10000), g), fclose(g);
+                    fwrite(P<const void>(s.ubo[stg][k].addr), 1, std::min<uint64_t>(s.ubo[stg][k].size, 0x10000), g), fclose(g);
                 snprintf(p, sizeof p, "drawdump/ubo%d_%d_%d", stg, k, nth);
                 vkr::gpu_peek(s.ubo[stg][k].addr, std::min<uint64_t>(s.ubo[stg][k].size, 0x10000), p);
             }
@@ -150,7 +150,7 @@ void draw_dump(const GfxState& s, const Op& o, int nth) {
         uint64_t isz = (o.a[1] == 0 ? 1 : o.a[1] == 1 ? 2 : 4) * 256;
         if (o.a[3] && mem_valid(o.a[3], isz)) {
             snprintf(p, sizeof p, "drawdump/ib_%d.bin", nth);
-            if (FILE* g = fopen(p, "wb")) fwrite((const void*)o.a[3], 1, isz, g), fclose(g);
+            if (FILE* g = fopen(p, "wb")) fwrite(P<const void>(o.a[3]), 1, isz, g), fclose(g);
             snprintf(p, sizeof p, "drawdump/ib_%d", nth);
             vkr::gpu_peek(o.a[3], isz, p);
         }
@@ -394,12 +394,13 @@ void nvn_execute(const std::vector<Op>& ops) {
                      (unsigned long long)a[1], gpu_ns() / 1e6);
         }
             if (a[1] && mem_valid(a[1], 16)) {
-                ((uint64_t*)a[1])[0] = 0;
-                ((uint64_t*)a[1])[1] = gpu_ns();
+                auto* report = P<uint64_t>(a[1]);
+                report[0] = 0;
+                report[1] = gpu_ns();
             }
             break;
         case OpType::ReportValue:     // (adresse, valeur 32 bits)
-            if (a[0] && mem_valid(a[0], 4)) *(uint32_t*)a[0] = (uint32_t)a[1];
+            if (a[0] && mem_valid(a[0], 4)) *P<uint32_t>(a[0]) = (uint32_t)a[1];
             break;
         case OpType::CopyBufferToTexture:   // (src, dst, dstView, region, flags) ; région dans le blob
         case OpType::ClearTexture: {         // (dst, dstView, region, color, mask) ; région + couleur dans le blob
@@ -439,12 +440,13 @@ void nvn_execute(const std::vector<Op>& ops) {
             // dans l'ordre du GPU (après les calculs qui écrivent la source) ; processeur à défaut
             if (a[0] && a[1] && a[2] && mem_valid(a[0], a[2]) && mem_valid(a[1], a[2])) {
                 static const bool cpu_copy = getenv("RECOMP_CPU_BUFFER_COPY") != nullptr;   // ancien comportement
-                if (cpu_copy || !vkr::copy_buffer(a[0], a[1], a[2])) memmove((void*)a[1], (const void*)a[0], a[2]);
+                if (cpu_copy || !vkr::copy_buffer(a[0], a[1], a[2]))
+                    memmove(P<void>(a[1]), P<const void>(a[0]), a[2]);
             }
             break;
         case OpType::ClearBuffer:          // (addr, size, value u32)
             if (a[0] && a[1] && mem_valid(a[0], a[1]))
-                for (uint64_t k = 0; k + 4 <= a[1]; k += 4) *(uint32_t*)(a[0] + k) = (uint32_t)a[2];
+                for (uint64_t k = 0; k + 4 <= a[1]; k += 4) *P<uint32_t>(a[0] + k) = (uint32_t)a[2];
             break;
         case OpType::UpdateUniformBuffer: {  // (addr, size, offset, dataSize, data)
             static int nlog = 0;
@@ -452,7 +454,7 @@ void nvn_execute(const std::vector<Op>& ops) {
                 HLOG("nvn", "UpdateUniformBuffer 0x%llx (size 0x%llx) + 0x%llx: %zu bytes", (unsigned long long)a[0],
                      (unsigned long long)a[1], (unsigned long long)a[2], o.blob.size());
             if (a[0] && !o.blob.empty() && a[2] + o.blob.size() <= a[1] && mem_valid(a[0] + a[2], o.blob.size()))
-                memcpy((void*)(a[0] + a[2]), o.blob.data(), o.blob.size());
+                memcpy(P<void>(a[0] + a[2]), o.blob.data(), o.blob.size());
             break;
         }
         case OpType::CopyTextureToBuffer: {   // (src, srcView, region, dst, flags) : PAS exécutée ; notée (diagnostic)

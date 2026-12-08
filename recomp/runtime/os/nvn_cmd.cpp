@@ -57,13 +57,13 @@ std::string sha1_16(const uint8_t* d, size_t n) {
 namespace {
 
 template <class T>
-T& at(uint64_t a, size_t off) { return *(T*)(a + off); }
+T& at(uint64_t a, size_t off) { return *P<T>(a + off); }
 
 // ================================================================ objets d'état
 // blend : [0] cible, [1] srcRGB, [2] dstRGB, [3] srcA, [4] dstA, [5] eqRGB, [6] eqA, [7] avancé
 NVN(nvnBlendStateSetDefaults) {
     uint8_t d[8] = {0, NVN_BLEND_ONE, NVN_BLEND_ZERO, NVN_BLEND_ONE, NVN_BLEND_ZERO, NVN_EQ_ADD, NVN_EQ_ADD, 0};
-    memcpy((void*)A(0), d, 8);
+    memcpy(P<void>(A(0)), d, 8);
 }
 NVN(nvnBlendStateSetBlendTarget) { at<uint8_t>(A(0), 0) = (uint8_t)A(1); }
 NVN(nvnBlendStateSetBlendFunc) {   // (state, srcRGB, dstRGB, srcA, dstA)
@@ -97,7 +97,7 @@ NVN(nvnColorStateGetBlendEnable) { R(ctx, (at<uint8_t>(A(0), 0) >> (A(1) & 7)) &
 // [4] fonctions (avant | arrière << 4), [5..7] opérations (fail, zfail, zpass) avant puis arrière
 NVN(nvnDepthStencilStateSetDefaults) {
     uint8_t d[8] = {0, 1, NVN_FUNC_LESS, 0, (uint8_t)(NVN_FUNC_ALWAYS | (NVN_FUNC_ALWAYS << 4)), 0x11, 0x11, 0x11};
-    memcpy((void*)A(0), d, 8);
+    memcpy(P<void>(A(0)), d, 8);
 }
 NVN(nvnDepthStencilStateSetDepthTestEnable) { at<uint8_t>(A(0), 0) = A(1) ? 1 : 0; }
 NVN(nvnDepthStencilStateSetDepthWriteEnable) { at<uint8_t>(A(0), 1) = A(1) ? 1 : 0; }
@@ -157,7 +157,7 @@ void dump_range(const char* path, uint64_t addr, uint64_t size) {
     while (n < size && mem_valid(addr + n, std::min<uint64_t>(0x1000, size - n))) n += std::min<uint64_t>(0x1000, size - n);
     if (!n) return;
     if (FILE* f = fopen(path, "wb")) {
-        fwrite((const void*)addr, 1, n, f);
+        fwrite(P<const void>(addr), 1, n, f);
         fclose(f);
     }
 }
@@ -289,7 +289,7 @@ NVN(nvnSamplerBuilderSetWrapMode) { auto& s = g_samplerb[A(0)]; s.wrap[0] = (uin
 NVN(nvnSamplerBuilderSetLodClamp) { auto& s = g_samplerb[A(0)]; s.min_lod = ctx->v[0].f32[0], s.max_lod = ctx->v[1].f32[0]; }
 NVN(nvnSamplerBuilderSetLodBias) { g_samplerb[A(0)].lod_bias = ctx->v[0].f32[0]; }
 NVN(nvnSamplerBuilderSetCompare) { auto& s = g_samplerb[A(0)]; s.compare_mode = (uint32_t)A(1), s.compare_func = (uint32_t)A(2); }
-NVN(nvnSamplerBuilderSetBorderColor) { auto& s = g_samplerb[A(0)]; if (A(1)) memcpy(s.border, (void*)A(1), 16); }
+NVN(nvnSamplerBuilderSetBorderColor) { auto& s = g_samplerb[A(0)]; if (A(1)) memcpy(s.border, P<const void>(A(1)), 16); }
 NVN(nvnSamplerBuilderSetMaxAnisotropy) { g_samplerb[A(0)].max_aniso = ctx->v[0].f32[0]; }
 NVN(nvnSamplerBuilderSetReductionFilter) { g_samplerb[A(0)].reduction = (uint32_t)A(1); }
 NVN(nvnSamplerInitialize) {   // (sampler, builder)
@@ -407,7 +407,10 @@ Op& push(CPUState* ctx, OpType t) {
     return o;
 }
 void blob(Op& o, uint64_t addr, size_t n) {
-    if (addr && n && mem_valid(addr, n)) o.blob.assign((uint8_t*)addr, (uint8_t*)addr + n);
+    if (addr && n && mem_valid(addr, n)) {
+        const auto* data = P<const uint8_t>(addr);
+        o.blob.assign(data, data + n);
+    }
 }
 
 NVN(nvnCommandBufferInitialize) {
@@ -577,7 +580,7 @@ static void view_level_layer(uint64_t view, uint32_t* out) {
 NVN(nvnCommandBufferCopyBufferToTexture) {   // (src, dst, dstView, region, flags) : région (24 o), niveau, couche, clé
     Op& o = push(ctx, OpType::CopyBufferToTexture);
     o.blob.assign(40, 0);
-    if (A(4) && mem_valid(A(4), 24)) memcpy(o.blob.data(), (void*)A(4), 24);
+    if (A(4) && mem_valid(A(4), 24)) memcpy(o.blob.data(), P<const void>(A(4)), 24);
     view_level_layer(A(3), (uint32_t*)(o.blob.data() + 24));
     const uint64_t key = obj_key(A(2));   // l'objet texture peut être réinitialisé avant l'exécution
     memcpy(o.blob.data() + 32, &key, 8);
@@ -588,8 +591,8 @@ NVN(nvnCommandBufferCopyTextureToBuffer) { blob(push(ctx, OpType::CopyTextureToB
 NVN(nvnCommandBufferCopyTextureToTexture) {
     Op& o = push(ctx, OpType::CopyTextureToTexture);
     o.blob.assign(80, 0);
-    if (A(3) && mem_valid(A(3), 24)) memcpy(o.blob.data(), (void*)A(3), 24);
-    if (A(6) && mem_valid(A(6), 24)) memcpy(o.blob.data() + 24, (void*)A(6), 24);
+    if (A(3) && mem_valid(A(3), 24)) memcpy(o.blob.data(), P<const void>(A(3)), 24);
+    if (A(6) && mem_valid(A(6), 24)) memcpy(o.blob.data() + 24, P<const void>(A(6)), 24);
     view_level_layer(A(2), (uint32_t*)(o.blob.data() + 48));
     view_level_layer(A(5), (uint32_t*)(o.blob.data() + 56));
     const uint64_t ks = A(1) ? obj_key(A(1)) : 0, kd = A(4) ? obj_key(A(4)) : 0;
@@ -601,8 +604,8 @@ NVN(nvnCommandBufferClearBuffer) { push(ctx, OpType::ClearBuffer); }            
 NVN(nvnCommandBufferClearTexture) {   // (dst, dstView, region, color*, mask) : région (24 o), couleur (16 o), niveau, couche
     Op& o = push(ctx, OpType::ClearTexture);
     o.blob.assign(56, 0);
-    if (A(3) && mem_valid(A(3), 24)) memcpy(o.blob.data(), (void*)A(3), 24);
-    if (A(4) && mem_valid(A(4), 16)) memcpy(o.blob.data() + 24, (void*)A(4), 16);
+    if (A(3) && mem_valid(A(3), 24)) memcpy(o.blob.data(), P<const void>(A(3)), 24);
+    if (A(4) && mem_valid(A(4), 16)) memcpy(o.blob.data() + 24, P<const void>(A(4)), 16);
     view_level_layer(A(2), (uint32_t*)(o.blob.data() + 40));
     const uint64_t key = obj_key(A(1));
     memcpy(o.blob.data() + 48, &key, 8);
@@ -718,16 +721,17 @@ void dlss_trace(CPUState* ctx, const char* nom, uint32_t n) {
     HLOG("nvn", "  s0..s7 = %g %g %g %g %g %g %g %g", ctx->v[0].f32[0], ctx->v[1].f32[0], ctx->v[2].f32[0],
          ctx->v[3].f32[0], ctx->v[4].f32[0], ctx->v[5].f32[0], ctx->v[6].f32[0], ctx->v[7].f32[0]);
     uint64_t pile[8] = {};
-    if (mem_valid(ctx->sp, sizeof pile)) memcpy(pile, (const void*)ctx->sp, sizeof pile);
+    if (mem_valid(ctx->sp, sizeof pile)) memcpy(pile, P<const void>(ctx->sp), sizeof pile);
     HLOG("nvn", "  [sp+0..0x38] = %llx %llx %llx %llx %llx %llx %llx %llx", (unsigned long long)pile[0],
          (unsigned long long)pile[1], (unsigned long long)pile[2], (unsigned long long)pile[3],
          (unsigned long long)pile[4], (unsigned long long)pile[5], (unsigned long long)pile[6],
          (unsigned long long)pile[7]);
     auto vider = [](const char* nom, uint64_t p, int taille) {
-        if (p < 0x7000000000ull || p >= 0x8000000000ull || !mem_valid(p, taille)) return;
+        if (p < AS_BASE || p >= AS_END || !mem_valid(p, taille)) return;
+        const auto* data = P<const uint8_t>(p);
         for (int l = 0; l < taille; l += 32) {
             char b[32 * 3 + 1];
-            for (int j = 0; j < 32; j++) snprintf(b + 3 * j, 4, "%02x ", ((const uint8_t*)p)[l + j]);
+            for (int j = 0; j < 32; j++) snprintf(b + 3 * j, 4, "%02x ", data[l + j]);
             HLOG("nvn", "  %s+%03x: %s", nom, l, b);
         }
     };

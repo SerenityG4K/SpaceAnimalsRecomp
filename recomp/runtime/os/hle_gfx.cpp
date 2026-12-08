@@ -461,7 +461,7 @@ NVN(nvnTextureBuilderSetSwizzle) {   // (builder, r, g, b, a)
 NVN(nvnTextureBuilderSetPackagedTextureLayout) {   // (builder, const NVNpackagedTextureLayout*) : 8 octets
     auto& b = g_texb[A(0)];
     if (A(1)) {
-        memcpy(b.layout, (const void*)A(1), 8);
+        memcpy(b.layout, P<const void>(A(1)), 8);
         b.packaged = true;
     } else {
         memset(b.layout, 0, 8);
