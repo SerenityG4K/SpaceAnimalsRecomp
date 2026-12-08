@@ -27,6 +27,7 @@ HLE_OS_PROBE = r'''
 #include <cstdlib>
 #include <string>
 #include <sys/mman.h>
+RecompFn rt_lookup(uint64_t) { return [](CPUState*) {}; }
 
 namespace hos {
 int g_verbose = 0;
@@ -53,6 +54,7 @@ uint64_t find_export(const std::string&) { return 0; }
 bool override_export(const char*, RecompFn) { return false; }
 void kernel_set_running_ctx(CPUState*) {}
 void call_guest(CPUState*, uint64_t) {}
+bool mem_valid(uint64_t, uint64_t) { return true; }
 
 static int check(bool ok, const char* nom) {
     if (!ok) std::fprintf(stderr, "FAIL %s\n", nom);

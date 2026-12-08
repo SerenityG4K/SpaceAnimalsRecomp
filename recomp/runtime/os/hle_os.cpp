@@ -35,6 +35,8 @@ struct HFiber {
     uint64_t guest = 0;        // nn::os::FiberType* (0 : contexte d'origine d'un thread)
     uint64_t func = 0, arg = 0, stack = 0, stack_size = 0;
     bool finished = false;
+    uint64_t frame_hash = 0;   // empreinte du cadre sauvegardé : détecte une pile réutilisée
+    bool origin = false;       // contexte d'origine d'un thread hôte : ne jamais détruire sa fibre
 };
 
 std::mutex g_lk;
@@ -56,6 +58,7 @@ void ensure_thread_fiber(CPUState* ctx) {
     if (!f->host) panic("ConvertThreadToFiber failed (error %lu)", GetLastError());
     f->ctx = ctx;
     t_thread_fiber = t_current = f;
+    f->origin = true;
 }
 
 void switch_to(CPUState* cur_ctx, HFiber* target) {
@@ -173,6 +176,25 @@ void read_frame(CPUState* c, uint64_t h) {
     c->x[0] = 0;
 }
 
+uint64_t hash_frame(uint64_t h) {
+    const uint64_t* q = guest_ptr<const uint64_t>(h);
+    uint64_t hsh = 1469598103934665603ull;
+    for (int i = 0; i < 20; i++) hsh = (hsh ^ q[i]) * 1099511628211ull;
+    return hsh;
+}
+
+// Une entrée suspended dont la pile a été réutilisée par le jeu : on l'écarte au lieu de reprendre
+// un contexte mort. La fibre d'origine d'un thread n'est jamais détruite (son ctx est celui du thread).
+void eng_drop(HFiber* f, uint64_t h, const char* why) {
+    HLOG("fiber", "coroutine handle 0x%llx %s (resume %s): stale entry dropped",
+         (unsigned long long)h, why, symbolize(f->func).c_str());
+    if (!f->origin) {
+        DeleteFiber(f->host);
+        _aligned_free(f->ctx);
+        delete f;
+    }
+}
+
 void WINAPI eng_entry(void* p) {
     HFiber* f = (HFiber*)p;
     CPUState* c = f->ctx;
@@ -187,24 +209,49 @@ void eng_jump(CPUState* ctx) {
     HFiber* cur = t_current;
     uint64_t h = (ctx->sp - 0xa0) & ~15ull;
     write_frame(ctx, h);                       // même empreinte mémoire que l'original
+    cur->frame_hash = hash_frame(h);
     uint64_t th = *guest_ptr<uint64_t>(target_slot);
     HFiber* t = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_lk);
-        g_eng[h] = cur;
-        *guest_ptr<uint64_t>(save_slot) = h;
+        // cible capturée AVANT l'insertion : avec th == h, l'insertion d'abord écrasait puis effaçait
+        // la cible, qui devenait irreprenable (cadre écrasé par le contexte courant).
         auto it = g_eng.find(th);
         if (it != g_eng.end()) {
             t = it->second;
             g_eng.erase(it);
         }
+        auto old = g_eng.find(h);
+        if (old != g_eng.end() && old->second != cur) {
+            HFiber* mort = old->second;
+            g_eng.erase(old);
+            eng_drop(mort, h, "reused while suspended");
+        }
+        g_eng[h] = cur;
+        *guest_ptr<uint64_t>(save_slot) = h;
+    }
+    if (t && hash_frame(th) != t->frame_hash) {
+        eng_drop(t, th, "frame changed while suspended");
+        t = nullptr;
+    }
+    if (th == h) {   // sauvegarde sur sa propre case : l'original revient 0 sans changer de contexte
+        ctx->x[0] = 0;
+        return;
     }
     if (!t) {   // contexte neuf : registres lus dans le bloc préparé sur sa pile
+        if (!mem_valid(th, 0xa0))
+            panic("engine coroutine frame at 0x%llx is not committed memory (caller %s)",
+                  (unsigned long long)th, symbolize(ctx->x[30]).c_str());
+        const uint64_t* q = guest_ptr<const uint64_t>(th);
+        if (!rt_lookup(q[1]))
+            panic("engine coroutine frame at 0x%llx has unknown resume address 0x%llx (caller %s)",
+                  (unsigned long long)th, (unsigned long long)q[1], symbolize(ctx->x[30]).c_str());
         t = new HFiber;
         t->ctx = (CPUState*)_aligned_malloc(sizeof(CPUState), 64);
         memset(t->ctx, 0, sizeof(CPUState));
         read_frame(t->ctx, th);
         t->func = t->ctx->x[30];
+        t->frame_hash = hash_frame(th);
         t->host = CreateFiberEx(64 << 10, HOST_FIBER_STACK, FIBER_FLAG_FLOAT_SWITCH, eng_entry, t);
         if (!t->host) panic("CreateFiberEx failed (error %lu)", GetLastError());
         HDBG("fiber", "new coroutine: stack 0x%llx, resume %s", (unsigned long long)th,
