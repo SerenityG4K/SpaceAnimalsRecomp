@@ -142,7 +142,7 @@ void open_stream(CPUState* ctx, uint64_t s, uint64_t ev, uint64_t fmt) {
     Stream st;
     if (fmt) {
         uint32_t f[4];
-        memcpy(f, (void*)fmt, 16);
+        memcpy(f, guest_ptr<const void>(fmt), sizeof f);
         if (f[0] >= 1 && f[0] <= 6) st.fmt = f[0];
         if (f[1] >= 1 && f[1] <= 8) st.channels = f[1];
         if (f[2] >= 8000 && f[2] <= 192000) st.rate = f[2];
@@ -200,7 +200,7 @@ void a_start(CPUState* ctx) {
 void a_start_many(CPUState* ctx) {   // (type* const*, n)
     std::lock_guard<std::mutex> lk(g_lk);
     for (int i = 0; i < (int32_t)ctx->x[1]; i++) {
-        auto& s = get_stream(((uint64_t*)ctx->x[0])[i]);
+        auto& s = get_stream(guest_ptr<const uint64_t>(ctx->x[0])[i]);
         drain_virtual(s);
         s.started = true;
     }
@@ -229,7 +229,7 @@ void a_write(CPUState* ctx) {   // (type*, data, frames) → trames acceptées
     drain_virtual(s);
     const int32_t n = (int32_t)ctx->x[2];
     const int32_t acc = std::max(0, std::min<int32_t>(n, (int32_t)(s.capacity - s.fill)));
-    const uint8_t* src = (const uint8_t*)ctx->x[1];
+    const uint8_t* src = ctx->x[1] ? guest_ptr<const uint8_t>(ctx->x[1]) : nullptr;
     for (int32_t i = 0; i < acc; i++) {
         float l = 0.0f, r = 0.0f;
         if (src) read_frame(s, src, (uint64_t)i, &l, &r);
@@ -284,7 +284,7 @@ void a_channels(CPUState* ctx) {
     ctx->x[0] = (uint64_t)n;
 }
 void a_device_name(CPUState* ctx) {   // (AudioDeviceName*)
-    if (ctx->x[0]) memcpy((void*)ctx->x[0], "MainAudioOut", 13);
+    if (ctx->x[0]) memcpy(guest_ptr<void>(ctx->x[0]), "MainAudioOut", 13);
     ctx->x[0] = 0;
 }
 void a_notification(CPUState* ctx) {   // AcquireAudioDeviceNotificationForOutput(SystemEvent*)
@@ -346,13 +346,13 @@ void o_enqueue(CPUState* ctx) {   // (dec*, size_t* consumed, data, size)
     g_dec[ctx->x[0]].pending++;
     static uint64_t npk = 0;
     if (g_log && npk++ < 24 && ctx->x[2]) {   // forme des données : en-tête éventuel, taille du paquet
-        const uint8_t* p = (const uint8_t*)ctx->x[2];
+        const uint8_t* p = guest_ptr<const uint8_t>(ctx->x[2]);
         char hex[3 * 24 + 1] = {};
         for (int i = 0; i < 24 && (uint64_t)i < ctx->x[3]; i++) snprintf(hex + 3 * i, 4, "%02x ", p[i]);
         HLOG("audio", "Opus packet #%llu for 0x%llx: %llu bytes: %s", (unsigned long long)npk, (unsigned long long)ctx->x[0],
              (unsigned long long)ctx->x[3], hex);
     }
-    if (ctx->x[1]) *(uint64_t*)ctx->x[1] = ctx->x[3];
+    if (ctx->x[1]) *guest_ptr<uint64_t>(ctx->x[1]) = ctx->x[3];
     ctx->x[0] = 0;
 }
 void o_execute(CPUState* ctx) {   // (mgr*) : tout ce qui attend est « décodé »
@@ -386,9 +386,9 @@ void o_dequeue(CPUState* ctx) {   // (dec*, int* trames, int16* pcm, size)
         d.completed--;
         int ch = d.channels > 0 ? d.channels : 2;
         frames = std::min<int64_t>(d.rate / 50, (int64_t)(ctx->x[3] / (2 * ch)));
-        if (ctx->x[2]) memset((void*)ctx->x[2], 0, (size_t)frames * 2 * ch);
+        if (ctx->x[2]) memset(guest_ptr<void>(ctx->x[2]), 0, (size_t)frames * 2 * ch);
     }
-    if (ctx->x[1]) *(int32_t*)ctx->x[1] = frames;
+    if (ctx->x[1]) *guest_ptr<int32_t>(ctx->x[1]) = frames;
     ctx->x[0] = 0;
 }
 

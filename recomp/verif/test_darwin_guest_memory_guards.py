@@ -139,6 +139,7 @@ SVC_MISC = "os/svc_misc.cpp"
 SVC_TIME = "os/svc_time.cpp"
 SVC_HID = "os/svc_hid.cpp"
 HLE_GFX = "os/hle_gfx.cpp"
+HLE_AUDIO = "os/hle_audio.cpp"
 NVN_CMD = "os/nvn_cmd.cpp"
 NVN_EXEC = "os/nvn_exec.cpp"
 
@@ -728,6 +729,12 @@ RULES = [
          forbidden_regex=raw_pointer_casts(r"\b(?:addr|ctx->sp|p)\b")),
     rule("NVN execution dumps don't cast guest buffers raw", NVN_EXEC, None, (),
          forbidden_regex=raw_pointer_casts(r"\bs\.(?:vb|ubo)\s*\[")),
+    # a_device_name (and the other audio ABI handlers) receive guest addresses in registers.
+    rule("audio HLE never casts a guest register raw", HLE_AUDIO, None, (),
+         forbidden_regex=raw_pointer_casts(r"\bctx\s*->\s*x\s*\[")),
+    rule("audio HLE never casts the guest stream format raw", HLE_AUDIO,
+         "void open_stream(CPUState* ctx, uint64_t s, uint64_t ev, uint64_t fmt)", (),
+         forbidden_regex=raw_pointer_casts(r"\bfmt\b")),
 ]
 
 
