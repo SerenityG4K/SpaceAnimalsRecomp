@@ -102,6 +102,39 @@ int main() {
             result = subprocess.run(cmd, input=probe, capture_output=True, text=True, timeout=20)
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([exe], check=True, timeout=5)
+    def test_spirv_admission_requires_push_constants_with_uniform_banks(self):
+        # Constant-bank out-of-range zero-fill is shader-side (glsl.py cb()); a cached shader
+        # translated before that contract reads its banks unguarded. Admission rule: any shader
+        # declaring uniform-buffer variables (the constant banks) must also declare a push
+        # constant variable (the bank sizes), else it is stale.
+        cxx, flags = darwin_runtime_compile_flags()
+        probe = r"""
+#include "spirv_contract.h"
+#include <cassert>
+using hos::vkr::SpirvContract;
+using hos::vkr::check_spirv_contract;
+int main() {
+    constexpr uint32_t var4 = (4u << 16) | 59u;   // OpVariable, 4 words
+    // uniform buffer present, no push constant: stale pre-guard translation
+    uint32_t stale[] = {0x07230203, 0x00010600, 0, 8, 0, var4, 10, 11, 2};
+    assert(check_spirv_contract(stale, sizeof stale, false) == SpirvContract::MissingBankGuard);
+    // uniform buffer plus push constant: the guarded contract
+    uint32_t guarded[] = {0x07230203, 0x00010600, 0, 8, 0, var4, 10, 11, 2, var4, 12, 13, 9};
+    assert(check_spirv_contract(guarded, sizeof guarded, false) == SpirvContract::Compatible);
+    // no uniform banks at all: legitimately guard-free (never reads constant banks)
+    uint32_t nobanks[] = {0x07230203, 0x00010600, 0, 8, 0, var4, 10, 11, 9};
+    assert(check_spirv_contract(nobanks, sizeof nobanks, false) == SpirvContract::Compatible);
+    // header-only streams are malformed; one filler instruction without variables is compatible
+    uint32_t bare[] = {0x07230203, 0x00010600, 0, 8, 0, (1u << 16)};
+    assert(check_spirv_contract(bare, sizeof bare, false) == SpirvContract::Compatible);
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="recomp-spirv-bankguard-") as scratch:
+            exe = os.path.join(scratch, "probe")
+            cmd = [cxx, *flags, "-I" + os.path.join(build.RUNTIME, "os"), "-x", "c++", "-", "-o", exe]
+            result = subprocess.run(cmd, input=probe, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([exe], check=True, timeout=5)
 
 
 if __name__ == "__main__":

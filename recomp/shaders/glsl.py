@@ -109,7 +109,11 @@ class Emitter:
             n = len(self.st.cb1) // 4
             return f"CB1C[min(uint({off_expr}), {n - 1}u)]"
         self.banks.add(bank)
-        return f"cb{self.sidx}_{bank}.d[{off_expr}]"
+        # Borne de la banque liée, en mots, poussée par le runtime (constantes intégrées, vk_render.cpp) :
+        # au-delà, zéro comme LDC sur la console. OpSelect évalue ses deux opérandes : c'est le min() qui
+        # garde le chargement dans la plage du descripteur, pas la sélection. Taille nulle (banque absente) :
+        # chargement du mot 0 du descripteur toujours écrit, sélection de zéro.
+        return f"({off_expr} < cbsz{bank} ? cb{self.sidx}_{bank}.d[min({off_expr}, cbszm{bank})] : 0u)"
 
     def cbw(self, c: CBuf, extra=0):
         if c.ubank is not None:
@@ -1549,6 +1553,13 @@ class Emitter:
         # stockage, chaque lecture était un chargement mémoire.
         for b in sorted(self.banks):
             L.append(f"layout(set = {STAGE_SET[self.kind]}, binding = {b}, scalar) uniform CB{self.sidx}_{b} {{ uint d[16384]; }} cb{self.sidx}_{b};")
+        if self.banks:
+            # Tailles des banques liées (mots), par étage : le runtime les pousse à chaque dessin
+            # (vk_render.cpp). 31 banques au plus par étage ; uniform_buffers par étage est déjà plein
+            # (31 sur Metal) et les constantes intégrées n'ont pas de durée de vie mémoire — valeurs
+            # recopiées dans la commande. Disposition scalaire : mots serrés (std140 : pas de 16 octets).
+            L.append("layout(push_constant, scalar) uniform CBS { layout(offset = 0) uint vsz[31];"
+                     " layout(offset = 128) uint fsz[31]; } cbs;")
         if "cb1" in self.uses:
             w = struct.unpack_from(f"<{len(self.st.cb1) // 4}I", self.st.cb1)
             L.append(f"const uint CB1C[{len(w)}] = uint[]({', '.join(f'0x{x:08x}u' for x in w)});")
@@ -1602,6 +1613,10 @@ class Emitter:
         L.append(f"  {prec}uint " + ", ".join(f"UR{k} = 0u" for k in range(63)) + ";")
         L.append("  bool " + ", ".join(f"P{k} = false" for k in range(7)) + ", " +
                  ", ".join(f"UP{k} = false" for k in range(7)) + ";")
+        if self.banks:
+            moitie = "fsz" if STAGE_SET[self.kind] == 1 else "vsz"
+            for b in sorted(self.banks):
+                L.append(f"  uint cbsz{b} = cbs.{moitie}[{b}], cbszm{b} = max(cbsz{b}, 1u) - 1u;")
         if "local" in self.uses:
             L.append("  uint LMEM[1024];")
         if calls:

@@ -424,6 +424,8 @@ std::mutex g_vk_lk;
 
 constexpr uint32_t TEX_MAX = 16384, SAMP_MAX = 4096;
 constexpr uint32_t BANK_UBOS = 31;
+// Mots de taille poussés par dessin (bloc CBS de glsl.py) : vsz[31] à l'octet 0, fsz[31] à l'octet 128.
+constexpr uint32_t BANK_SIZES_VSZ_OFFSET = 0, BANK_SIZES_FSZ_OFFSET = 128, BANK_SIZES_BYTES = 252;
 constexpr VkShaderStageFlags BANK_ALL_STAGES = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
 #ifdef __APPLE__
 // Match glsl.py STAGE_SET: fragment uses set 1; vertex, compute and other graphics stages use set 0.
@@ -798,6 +800,12 @@ bool create_layouts() {
     VKCHK(vkCreateDescriptorSetLayout(g.dev, &ti, nullptr, &g.dsl_tex));
     VkDescriptorSetLayout sets[3] = {g.dsl_banks[0], g.dsl_banks[1], g.dsl_tex};
     VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    // Tailles des banques liées (mots) lues par les shaders pour borner leurs lectures de constantes
+    // (glsl.py, bloc CBS) : vsz aux octets 0..123, fsz aux octets 128..251. Pas de durée de vie mémoire :
+    // les valeurs sont recopiées dans la commande à chaque dessin.
+    VkPushConstantRange pcr{VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, 0, BANK_SIZES_BYTES};
+    pi.pushConstantRangeCount = 1;
+    pi.pPushConstantRanges = &pcr;
     pi.setLayoutCount = 3;
     pi.pSetLayouts = sets;
     VKCHK(vkCreatePipelineLayout(g.dev, &pi, nullptr, &g.layout));
@@ -1062,6 +1070,7 @@ struct DarwinVkPreflight {
         const uint32_t banks_per_stage = (BANK_STAGES[0] & BANK_STAGES[1]) ? 2 : 1;
         const uint32_t bank_total = banks_per_stage * (BANK_UBOS + 1);
         limit("boundDescriptorSets", 3, l.maxBoundDescriptorSets);
+        limit("pushConstantsSize", BANK_SIZES_BYTES, l.maxPushConstantsSize);
         limit("bankUniformBuffersPerStage", banks_per_stage * BANK_UBOS, l.maxPerStageDescriptorUniformBuffers);
         limit("bankUniformBuffersPerPipeline", 2 * BANK_UBOS, l.maxDescriptorSetUniformBuffers);
         limit("bankStorageBuffersPerStage", banks_per_stage, l.maxPerStageDescriptorStorageBuffers);
@@ -1315,12 +1324,21 @@ bool init(HWND hwnd) {
 #else
     REQUEST_FEATURE(rb2, nullDescriptor, VK_TRUE);
 #endif
+#ifdef __APPLE__
+    // MoltenVK n'a pas VK_EXT_robustness_2 : les lectures de constantes hors plage sont bornées par
+    // le shader même (glsl.py, sélecteur sur la taille poussée de la banque), jamais au-delà du
+    // descripteur — plus besoin de robustBufferAccess2. Accès images hors plage : sans garde pour
+    // l'instant (à auditer sur les images rendues).
+    REQUEST_FEATURE(rb2, robustBufferAccess2, VK_FALSE);
+    REQUEST_FEATURE(rb2, robustImageAccess2, VK_FALSE);
+#else
     // Lectures hors plage bornées à la plage du descripteur et renvoyant 0, comme LDC sur une banque
     // constante du matériel. Sans cela (robustesse v1), une lecture au-delà d'un petit tampon uniforme
     // renvoyait le contenu suivant du pool importé : borne de boucle aberrante (cinématique, boucle à
     // 0x4a00 du matériau principal), GPU bloqué 2 s, réinitialisation (TDR) et périphérique perdu.
     REQUEST_FEATURE(rb2, robustBufferAccess2, VK_TRUE);
     REQUEST_FEATURE(rb2, robustImageAccess2, VK_TRUE);
+#endif
     rb2.pNext = g.depth_clip_control ? &dcc : nullptr;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
     REQUEST_FEATURE(f13, dynamicRendering, VK_TRUE);
@@ -5025,7 +5043,10 @@ ShaderMod* get_shader(const std::string& hash) {
     const auto contract = check_spirv_contract(code.data(), code.size(), DARWIN_INT64_ATOMICS);
     if (contract != SpirvContract::Compatible) {
         HLOG("vk", "cached shader %s rejected: %s", hash.c_str(),
-             contract == SpirvContract::NeedsInt64Atomics ? "SPIR-V Int64Atomics is not enabled" : "malformed SPIR-V word stream");
+             contract == SpirvContract::NeedsInt64Atomics ? "SPIR-V Int64Atomics is not enabled"
+             : contract == SpirvContract::MissingBankGuard ?
+               "constant banks without pushed sizes (rebuild the shader cache with shaders/shaderc.py)"
+             : "malformed SPIR-V word stream");
         return nullptr;
     }
 #endif
@@ -8032,6 +8053,9 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     VkDescriptorBufferInfo infos[2][NBQ];
     int banques[2][NBQ];
     int nb[2] = {0, 0};
+    // Tailles vraies des banques (mots) poussées aux shaders, qui bornent leurs lectures de constantes
+    // (zéros au-delà, comme sur la console) : vsz à l'indice 0, fsz à l'indice 32 (octet 128).
+    uint32_t szs[BANK_SIZES_BYTES / 4] = {};
     bool repris[2] = {false, false};
     uint64_t watch_ring = ~0ull;   // RECOMP_DRAW_WATCH : banque 2 (fragments) du dessin surveillé
     for (int si = 0; si < 2; si++) {
@@ -8042,6 +8066,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             continue;
         }
         const int nvst = si;   // étage NVN
+        uint32_t* stg = szs + (si ? BANK_SIZES_FSZ_OFFSET : BANK_SIZES_VSZ_OFFSET) / 4;
         for (int bank : sm->banks) {
             if (nb[si] >= NBQ) break;
             VkDescriptorBufferInfo bi{g.ring, 0, 256};
@@ -8125,6 +8150,12 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                     }
                 }
             }
+            if (bank < BANK_UBOS) {
+                if (bank == 2) stg[bank] = 0x680 / 4;
+                else if (bank == 0x18) stg[bank] = 0x100 / 4;
+                else if (bank >= 3 && bank - 3 < 32 && s.ubo[nvst][bank - 3].addr)
+                    stg[bank] = (uint32_t)std::min<uint64_t>(s.ubo[nvst][bank - 3].size / 4, 16384);
+            }
             banques[si][nb[si]] = bank;
             infos[si][nb[si]++] = bi;
         }
@@ -8183,6 +8214,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     g.banques_faits += (repris[0] ? 0 : 1) + (repris[1] ? 0 : 1);
     VkDescriptorSet all[3] = {sets[0], sets[1], g.texset};
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all, 0, nullptr);
+    vkCmdPushConstants(g.cb, g.layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, BANK_SIZES_BYTES, szs);
     dtm.mark();   // 4 : descripteurs
     // ---- tampons de sommets (chaque flux une fois par dessin : plusieurs attributs lisent souvent le même)
     // RECOMP_VB_VRAM : sommets lus par ce dessin (bornes des index, ou first + count), base_vertex compris
@@ -8487,6 +8519,8 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
         return;
     }
     std::vector<VkDescriptorBufferInfo> infos(cs->banks.size());
+    // Tailles vraies des banques (mots), moitié vsz lue par le calcul (glsl.py) ; zéro ailleurs.
+    uint32_t szs[BANK_SIZES_BYTES / 4] = {};
     std::vector<VkWriteDescriptorSet> writes;
     for (size_t k = 0; k < cs->banks.size(); k++) {
         int bank = cs->banks[k];
@@ -8566,6 +8600,11 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
             bank_from_guest(u.addr, u.size, &bi);
         }
         infos[k] = bi;
+        if (bank < BANK_UBOS) {
+            if (bank == 0) szs[bank] = 0x1000 / 4;   // banque pilote : entièrement établie par le runtime
+            else if (bank >= 3 && bank - 3 < 32 && s.ubo[5][bank - 3].addr)
+                szs[bank] = (uint32_t)std::min<uint64_t>(s.ubo[5][bank - 3].size / 4, 16384);
+        }
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
         w.dstBinding = bank;
@@ -8579,6 +8618,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     note_shader(cs);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set, 0, nullptr);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 2, 1, &g.texset, 0, nullptr);
+    vkCmdPushConstants(g.cb, g.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, BANK_SIZES_BYTES, szs);
     std::string mk;
     if (g.checkpoints) {
         char b[256];
