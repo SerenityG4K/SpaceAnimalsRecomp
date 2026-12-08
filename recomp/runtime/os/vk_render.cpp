@@ -748,7 +748,12 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
                                                              : VkExtent2D{(uint32_t)rc.right, (uint32_t)rc.bottom};
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = g.surf;
-    ci.minImageCount = std::max(caps.minImageCount, 2u);
+    {   // RECOMP_SWAPCHAIN_IMAGES : 2 (défaut) ou 3 (triple tampon : moins d'attente de présentation)
+        uint32_t want = 2;
+        if (const char* e = getenv("RECOMP_SWAPCHAIN_IMAGES")) { int v = atoi(e); if (v >= 2 && v <= 4) want = (uint32_t)v; }
+        if (caps.maxImageCount) want = std::min(want, caps.maxImageCount);
+        ci.minImageCount = std::max(caps.minImageCount, want);
+    }
     ci.imageFormat = sf.format;
     ci.imageColorSpace = sf.colorSpace;
     ci.imageExtent = ext;
@@ -3043,7 +3048,7 @@ bool gpu_profile_auto() {
     return on;
 }
 bool ft_enabled() {
-    static const bool on = getenv("RECOMP_PERF") || gpu_profile_auto();
+    static const bool on = getenv("RECOMP_PERF") || gpu_profile_auto() || getenv("RECOMP_FRAME_CSV");
     return on;
 }
 double frame_budget_ms() { return 1000.0 / std::max(1, settings().refresh_rate); }
@@ -5234,7 +5239,13 @@ void bind_samp_c(uint32_t sid, const LieGens& l) {
 }
 
 // ================================================================ shaders
-std::string exe_dir() {   // dossier de l'exécutable, avec la barre finale
+std::string exe_dir() {   // dossier des données (cache, pipelines, config), avec la barre finale
+    // RECOMP_DATA_DIR : dossier inscriptible hors du paquet .app (le paquet signé reste intact).
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+        std::string d = e;
+        if (d.back() != '/' && d.back() != '\\') d += PSEP;
+        return d;
+    }
     char exe[MAX_PATH];
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
     std::string d = exe;
@@ -9948,7 +9959,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
             fprintf(fcsv, "%llu,%.4f,%.4f\n", (unsigned long long)frame, iv, g_ft_last);
-            if (frame % 120 == 0) fflush(fcsv);
+            fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
     }

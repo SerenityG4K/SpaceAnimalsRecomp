@@ -9,7 +9,7 @@ and runs against LOCAL game data: the NUP-derived work images, manifest and shad
 ("any locally linked game remains local"); set RECOMP_DATA_DIR or run from the build/full directory.
 
 Usage, from recomp/:
-    python3 paquet_macos.py [--out ../build/SpaceAnimalsRecomp.app] [--data build/full]
+    python3 paquet_macos.py [--out ../build/SpaceAnimalsRecomp.app] [--exe build/full/recomp_main]
 
 Verified: dyld loads Contents/Frameworks/libSDL3.0.dylib and libMoltenVK.dylib (DYLD_PRINT_LIBRARIES),
 the pipeline cache loads from the local shader cache, and frames render with 0 missing shaders.
@@ -26,18 +26,18 @@ import plateforme  # noqa: E402
 
 LAUNCHER = """#!/bin/bash
 # Self-contained launcher: bundled MoltenVK (SDL3's own search would pick Homebrew first), local game data.
+# The signed bundle is never written to: cache/config/shaders go to RECOMP_DATA_DIR (the local game dir).
 HERE=$(cd "$(dirname "$0")" && pwd)
 FRAMEWORKS=$(cd "$HERE/../Frameworks" && pwd)
 export SDL_VULKAN_LIBRARY="$FRAMEWORKS/libMoltenVK.dylib"
 DATA="${RECOMP_DATA_DIR:-$PWD}"
+DATA=$(cd "$DATA" 2>/dev/null && pwd) || { echo "SpaceAnimalsRecomp: data dir not found." >&2; exit 1; }
 if [ ! -f "$DATA/manifest.txt" ]; then
   echo "SpaceAnimalsRecomp: no manifest.txt in '$DATA'." >&2
   echo "Run from the game's build/full directory, or set RECOMP_DATA_DIR to it." >&2
   exit 1
 fi
-# Derived shader cache and shaders are looked up next to the executable; expose the local ones.
-[ -d "$DATA/shader_cache" ] && ln -sfn "$DATA/shader_cache" "$HERE/shader_cache"
-[ -d "$DATA/shaders" ] && ln -sfn "$DATA/shaders" "$HERE/shaders"
+export RECOMP_DATA_DIR="$DATA"
 exec "$HERE/recomp_main" --manifest "$DATA/manifest.txt" "$@"
 """
 
@@ -47,8 +47,11 @@ PLIST = """<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundleExecutable</key><string>launch</string>
   <key>CFBundleIdentifier</key><string>com.fabzter.spaceanimalsrecomp</string>
   <key>CFBundleName</key><string>SpaceAnimalsRecomp</string>
+  <key>CFBundleDisplayName</key><string>SpaceAnimalsRecomp</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleVersion</key><string>1</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
   <key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 """
@@ -93,18 +96,23 @@ def main():
         sys.exit(f"executable not found: {exe} (run link.py first)")
     # Use the EXACT SDL3 path the executable references (otool -L) so install_name_tool -change
     # matches; plateforme.sdl3() may report a different prefix (/opt/homebrew/lib vs opt/sdl3/lib).
-    sdl = None
+    sdl_ref = None
     for ln in run(["otool", "-L", exe]).splitlines():
         ln = ln.strip()
         if "libSDL3.0.dylib" in ln:
-            sdl = ln.split(" (")[0].strip()
+            sdl_ref = ln.split(" (")[0].strip()
             break
-    if not sdl:
+    # Real file to bundle: the referenced path if absolute and present, else a Homebrew/plateforme install
+    # (handles an exe already linked against @rpath/libSDL3.0.dylib).
+    sdl_src = sdl_ref if (sdl_ref and os.path.isabs(sdl_ref) and os.path.exists(sdl_ref)) else None
+    if not sdl_src:
         _, sdl_lib = plateforme.sdl3()
-        sdl = os.path.join(sdl_lib, "libSDL3.0.dylib") if sdl_lib else "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib"
+        cands = ([os.path.join(sdl_lib, "libSDL3.0.dylib")] if sdl_lib else []) + [
+            "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib", "/usr/local/opt/sdl3/lib/libSDL3.0.dylib"]
+        sdl_src = next((c for c in cands if os.path.exists(c)), None)
     mvk = moltenvk_path()
-    if not os.path.exists(sdl):
-        sys.exit(f"SDL3 not found: {sdl}")
+    if not sdl_src:
+        sys.exit("SDL3 not found; install sdl3 or point RECOMP_SDL3 at libSDL3.0.dylib")
 
     macos = os.path.join(app, "Contents", "MacOS")
     fw = os.path.join(app, "Contents", "Frameworks")
@@ -113,7 +121,7 @@ def main():
     os.makedirs(fw)
     os.makedirs(os.path.join(app, "Contents", "Resources"))
     shutil.copy(exe, os.path.join(macos, "recomp_main"))
-    shutil.copy(sdl, os.path.join(fw, "libSDL3.0.dylib"))
+    shutil.copy(sdl_src, os.path.join(fw, "libSDL3.0.dylib"))
     shutil.copy(mvk, os.path.join(fw, "libMoltenVK.dylib"))
     for f in (os.path.join(macos, "recomp_main"), os.path.join(fw, "libSDL3.0.dylib"),
               os.path.join(fw, "libMoltenVK.dylib")):
@@ -121,7 +129,8 @@ def main():
 
     run(["install_name_tool", "-id", "@rpath/libSDL3.0.dylib", os.path.join(fw, "libSDL3.0.dylib")])
     run(["install_name_tool", "-id", "@rpath/libMoltenVK.dylib", os.path.join(fw, "libMoltenVK.dylib")])
-    run(["install_name_tool", "-change", sdl, "@rpath/libSDL3.0.dylib", os.path.join(macos, "recomp_main")])
+    if sdl_ref and sdl_ref != "@rpath/libSDL3.0.dylib":
+        run(["install_name_tool", "-change", sdl_ref, "@rpath/libSDL3.0.dylib", os.path.join(macos, "recomp_main")])
     # strip any absolute Homebrew rpath so only @executable_path-relative Frameworks remain
     rpaths = run(["otool", "-l", os.path.join(macos, "recomp_main")])
     lines = rpaths.splitlines()
@@ -131,14 +140,13 @@ def main():
                 if "path " in lines[j]:
                     p = lines[j].split("path ", 1)[1].split(" (")[0].strip()
                     if p.startswith("/opt/homebrew") or p.startswith("/usr/local"):
-                        subprocess.run(["install_name_tool", "-delete_rpath", p,
-                                        os.path.join(macos, "recomp_main")], capture_output=True)
+                        run(["install_name_tool", "-delete_rpath", p, os.path.join(macos, "recomp_main")])
     with open(os.path.join(macos, "launch"), "w") as f:
         f.write(LAUNCHER)
     os.chmod(os.path.join(macos, "launch"), 0o755)
     with open(os.path.join(app, "Contents", "Info.plist"), "w") as f:
         f.write(PLIST)
-    subprocess.run(["codesign", "--force", "--deep", "-s", "-", app], capture_output=True)
+    run(["codesign", "--force", "--deep", "-s", "-", app])
     print(f"bundle: {app}")
     print("run: RECOMP_DATA_DIR=<build/full> " + os.path.join(app, "Contents", "MacOS", "launch"))
 

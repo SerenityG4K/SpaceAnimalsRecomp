@@ -168,14 +168,26 @@ void dump_range(const char* path, uint64_t addr, uint64_t size) {
 // RECOMP_DUMP_SHADERS=1 : tous les étages ; RECOMP_NO_SHADER_DUMP=1 : aucun.
 // (Depuis le 2026-11-09, shaders/ contient aussi tous les paquets de shaders de la romfs, extraits hors ligne.)
 static bool file_exists(const char* p) { return _access(p, 0) == 0; }
+// Racine des données (cache de shaders, vidages) : RECOMP_DATA_DIR sinon le dossier de l'exécutable.
+// Ancrée ici plutôt qu'au CWD pour qu'un lancement hors de build/full (paquet .app) reste cohérent.
+static std::string data_root() {
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+        std::string d = e;
+        if (d.back() != '/' && d.back() != '\\') d += '/';
+        return d;
+    }
+    char exe[MAX_PATH];
+    GetModuleFileNameA(nullptr, exe, MAX_PATH);
+    std::string d = exe;
+    return d.substr(0, d.find_last_of("\\/") + 1);
+}
 static bool stage_known(const std::string& hash, uint64_t i) {
-    char p[160];
-    snprintf(p, sizeof p, "shader_cache/%s.meta", hash.c_str());
-    if (file_exists(p)) return true;
-    snprintf(p, sizeof p, "shaders/h%s_%llu.bin", hash.c_str(), (unsigned long long)i);
-    if (file_exists(p)) return true;
-    snprintf(p, sizeof p, "shaders/h%s_r.bin", hash.c_str());   // extrait de la romfs
-    return file_exists(p);
+    const std::string r = data_root();
+    if (file_exists((r + "shader_cache/" + hash + ".meta").c_str())) return true;
+    char suf[80];
+    snprintf(suf, sizeof suf, "shaders/h%s_%llu.bin", hash.c_str(), (unsigned long long)i);
+    if (file_exists((r + suf).c_str())) return true;
+    return file_exists((r + "shaders/h" + hash + "_r.bin").c_str());
 }
 
 ProgramInfo read_stages(uint64_t count, uint64_t stages) {
@@ -212,20 +224,19 @@ ProgramInfo read_stages(uint64_t count, uint64_t stages) {
                 if (!dump_all)
                     HLOG("nvn", "unknown shader %s saved to shaders/ (to translate: python shaders/shaderc.py)",
                          st.hash.c_str());
-                _mkdir("shaders");
+                const std::string root = data_root();
+                _mkdir((root + "shaders").c_str());
                 seq++;
                 // nommés par empreinte : un nouveau lancement n'écrase pas les vidages précédents
-                char p[128];
-                snprintf(p, sizeof p, "shaders/h%s_%llu.ctl", st.hash.c_str(), (unsigned long long)i);
-                dump_range(p, ctl, 0x2000);
-                snprintf(p, sizeof p, "shaders/h%s_%llu.bin", st.hash.c_str(), (unsigned long long)i);
-                dump_range(p, code, st.size);
+                char suf[80];
+                snprintf(suf, sizeof suf, "h%s_%llu", st.hash.c_str(), (unsigned long long)i);
+                dump_range((root + "shaders/" + suf + ".ctl").c_str(), ctl, 0x2000);
+                dump_range((root + "shaders/" + suf + ".bin").c_str(), code, st.size);
                 // banque constante 1 du programme (tables de saut de BRX, constantes) : après le code,
                 // de ctl+0x40 à ctl+0x44 (décalages dans le tampon du code)
                 uint32_t c0 = P<uint32_t>(ctl)[0x40 / 4], c1 = P<uint32_t>(ctl)[0x44 / 4];
                 if (c1 > c0 && c0 >= st.size && c1 - c0 <= 0x10000 && mem_valid(code + c0, c1 - c0)) {
-                    snprintf(p, sizeof p, "shaders/h%s_%llu.cb1", st.hash.c_str(), (unsigned long long)i);
-                    dump_range(p, code + c0, c1 - c0);
+                    dump_range((root + "shaders/" + suf + ".cb1").c_str(), code + c0, c1 - c0);
                 }
             }
         }
@@ -244,8 +255,9 @@ static void record_program(const ProgramInfo& p) {
     static std::set<std::string> seen;
     std::lock_guard<std::mutex> g(lk);
     if (!seen.insert(line).second) return;
-    _mkdir("shaders");
-    if (FILE* f = fopen("shaders/programmes.txt", "a")) {
+    const std::string root = data_root();
+    _mkdir((root + "shaders").c_str());
+    if (FILE* f = fopen((root + "shaders/programmes.txt").c_str(), "a")) {
         fprintf(f, "%s\n", line.c_str());
         fclose(f);
     }

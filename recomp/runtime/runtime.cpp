@@ -187,6 +187,7 @@ void rt_dispatch_finalize() {
 }
 
 const std::vector<std::pair<uint64_t, RecompFn>>& rt_dispatch_table() { return dispatch().tab; }
+RECOMP_EXPORT uint64_t recomp_cible_case(uint64_t addr) { return cible_case(addr); }
 
 RecompFn rt_lookup(uint64_t addr) {
     static const bool sans_cache = getenv("RECOMP_NO_CALL_CACHE") != nullptr;
@@ -355,7 +356,7 @@ constexpr int64_t STALL_GRACE = 5000000000ll;
 constexpr int64_t STALL_RECHARGE = 12;    // 1 ns de crédit rendue par 12 ns hors blocage
 std::mutex g_stall_mx;
 int g_stall_niveau = 0;
-std::atomic<uint32_t> g_stall_seq{0};
+std::atomic<uint64_t> g_stall_seq{0};
 std::atomic<int64_t> g_stall_debut{0};    // ns du début du blocage en cours ; 0 : aucun
 std::atomic<int64_t> g_stall_grace{STALL_GRACE};   // crédit du blocage en cours (lu par rt_cntvct)
 std::atomic<int64_t> g_stall_retire{0};   // ns retirées au compteur par les blocages finis
@@ -382,10 +383,13 @@ void rt_stall_begin() {
     const int64_t t = std::max<int64_t>(1, host_ns());
     if (stall_par_appel()) g_stall_credit = STALL_GRACE;
     else g_stall_credit = std::min<int64_t>(STALL_GRACE, g_stall_credit + (t - g_stall_fin) / STALL_RECHARGE);
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    // Seqlock de Boehm (comme g_cibles) : version impaire visible avant le payload (barrière release),
+    // sinon un lecteur ARM64 peut assembler un tuple (debut, grace, retire) déchiré.
+    g_stall_seq.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     g_stall_debut.store(t, std::memory_order_relaxed);
     g_stall_grace.store(g_stall_credit, std::memory_order_relaxed);
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    g_stall_seq.fetch_add(1, std::memory_order_release);
 }
 void rt_stall_end() {
     if (!stall_actif()) return;
@@ -394,10 +398,11 @@ void rt_stall_end() {
     const int64_t t = host_ns();
     const int64_t duree = t - g_stall_debut.load(std::memory_order_relaxed);
     const int64_t visible = std::min(duree, g_stall_credit);   // ce que le jeu a vu passer
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    g_stall_seq.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     if (duree > visible) g_stall_retire.fetch_add(duree - visible, std::memory_order_relaxed);
     g_stall_debut.store(0, std::memory_order_relaxed);
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    g_stall_seq.fetch_add(1, std::memory_order_release);
     g_stall_credit -= visible;
     g_stall_fin = t;
 }
@@ -410,17 +415,32 @@ uint64_t rt_cntvct() {
 #else
     int64_t ns, debut, grace, retire;
     for (;;) {
-        const uint32_t c = g_stall_seq.load(std::memory_order_acquire);
+        const uint64_t c = g_stall_seq.load(std::memory_order_acquire);
         debut = g_stall_debut.load(std::memory_order_relaxed);
         grace = g_stall_grace.load(std::memory_order_relaxed);
         retire = g_stall_retire.load(std::memory_order_relaxed);
         ns = host_ns();
-        if (!(c & 1) && g_stall_seq.load(std::memory_order_acquire) == c) break;
+        // Barrière acquire : les lectures de payload doivent précéder la relecture de version (ARM64).
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (!(c & 1) && g_stall_seq.load(std::memory_order_relaxed) == c) break;
     }
     if (debut && ns > debut + grace) ns = debut + grace;   // blocage en cours, crédit épuisé : compteur arrêté
     ns -= retire;
     return (uint64_t)((unsigned __int128)ns * rt_cntfrq() / 1000000000ull);
 #endif
+}
+
+// Sonde de test : une lecture du seqlock d'horloge (même motif que rt_cntvct). Rend 1 si la version
+// est paire et stable ; le payload n'est alors garanti cohérent qu'avec les barrières de Boehm.
+RECOMP_EXPORT int recomp_stall_snapshot(uint64_t* seq, int64_t* d, int64_t* g, int64_t* r) {
+    const uint64_t c = g_stall_seq.load(std::memory_order_acquire);
+    *d = g_stall_debut.load(std::memory_order_relaxed);
+    *g = g_stall_grace.load(std::memory_order_relaxed);
+    *r = g_stall_retire.load(std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t c2 = g_stall_seq.load(std::memory_order_relaxed);
+    *seq = c;
+    return (c2 == c && !(c & 1)) ? 1 : 0;
 }
 
 // CRC32 / CRC32C d'AArch64 (polynôme réfléchi, sans inversion avant ni après). Le profil d'une cinématique

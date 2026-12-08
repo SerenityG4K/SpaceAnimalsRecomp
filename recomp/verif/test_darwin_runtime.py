@@ -177,16 +177,18 @@ SEQLOCK_PROBE = r'''
 #include <vector>
 
 void rt_dispatch_finalize();
+extern "C" uint64_t recomp_cible_case(uint64_t addr);
 
 static void fn_a(CPUState*) {}
 static void fn_b(CPUState*) {}
-
-static size_t cible_case(uint64_t addr) { return (size_t)((addr >> 2) ^ (addr >> 16)) & ((1 << 14) - 1); }
+static void fn_c(CPUState*) {}
 
 int main() {
     const uint64_t A = 0x710fae89d0ull;  // main+0xbae89d0
     const uint64_t B = 0x714016b730ull;  // sdk!nn::os::GetTlsValue
-    if (cible_case(A) != cible_case(B)) { std::fprintf(stderr, "FAIL no collision\n"); return 2; }
+    // Utilise la vraie fonction de hachage du runtime (pas une copie) : si elle change et que A/B
+    // ne collisionnent plus, le test échoue au lieu de devenir silencieusement vert.
+    if (recomp_cible_case(A) != recomp_cible_case(B)) { std::fprintf(stderr, "FAIL no collision\n"); return 2; }
     const uint64_t addrs[2] = {A, B};
     const RecompFn fns[2] = {fn_a, fn_b};
     rt_register_functions(addrs, fns, 2);
@@ -197,14 +199,63 @@ int main() {
     auto worker = [&](uint64_t addr, RecompFn want) {
         uint64_t local = 0;
         for (int i = 0; i < kIters; i++) {
-            RecompFn got = rt_lookup(addr);
-            if (got != want) local++;
+            if (rt_lookup(addr) != want) local++;
         }
         torn.fetch_add(local, std::memory_order_relaxed);
     };
     std::vector<std::thread> ts;
     for (int k = 0; k < 2; k++) { ts.emplace_back(worker, A, fn_a); ts.emplace_back(worker, B, fn_b); }
     for (auto& t : ts) t.join();
+
+    // Couverture de l'invalidation : remplacer A -> fn_c puis finaliser (vide le cache) ; lookup doit voir fn_c.
+    const uint64_t a2 = A;
+    const RecompFn f2 = fn_c;
+    rt_register_functions(&a2, &f2, 1);
+    rt_dispatch_finalize();
+    const int invalidate_bad = (rt_lookup(A) != fn_c) ? 1 : 0;
+
+    uint64_t n = torn.load();
+    std::printf("TORN %llu INVALIDATE %d\n", (unsigned long long)n, invalidate_bad);
+    return (n || invalidate_bad) ? 1 : 0;
+}
+'''
+
+# Sonde de cohérence du seqlock d'horloge g_stall_seq : deux lectures stables de même version doivent
+# rendre le même payload (debut, grace, retire). Une lecture déchirée (barrières manquantes sur ARM64)
+# rend un payload mixte sous une version pourtant stable. Doit rendre 0 après le correctif.
+STALL_PROBE = r'''
+#include "cpu.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+void rt_stall_begin();
+void rt_stall_end();
+extern "C" int recomp_stall_snapshot(uint64_t*, int64_t*, int64_t*, int64_t*);
+
+int main() {
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> torn{0};
+    std::vector<std::thread> ws;
+    for (int k = 0; k < 2; k++) ws.emplace_back([&] {
+        while (!stop.load(std::memory_order_relaxed)) { rt_stall_begin(); rt_stall_end(); }
+    });
+    std::vector<std::thread> rs;
+    for (int k = 0; k < 2; k++) rs.emplace_back([&] {
+        uint64_t local = 0;
+        for (int i = 0; i < 3000000; i++) {
+            uint64_t s1, s2; int64_t d1, g1, r1, d2, g2, r2;
+            if (!recomp_stall_snapshot(&s1, &d1, &g1, &r1)) continue;
+            if (!recomp_stall_snapshot(&s2, &d2, &g2, &r2)) continue;
+            if (s1 == s2 && (d1 != d2 || g1 != g2 || r1 != r2)) local++;
+        }
+        torn.fetch_add(local, std::memory_order_relaxed);
+    });
+    for (auto& t : rs) t.join();
+    stop.store(true);
+    for (auto& t : ws) t.join();
     uint64_t n = torn.load();
     std::printf("TORN %llu\n", (unsigned long long)n);
     return n ? 1 : 0;
@@ -270,8 +321,37 @@ class DarwinRuntimeTest(unittest.TestCase):
             r = subprocess.run([cxx, *target, "-o", exe, runtime_o, fp_o, probe_o],
                                capture_output=True, text=True)
             self.assertEqual(0, r.returncode, r.stderr)
-            r = subprocess.run([exe], capture_output=True, text=True)
+            clean = {k: v for k, v in os.environ.items()
+                     if k not in ("RECOMP_NO_CALL_CACHE", "RECOMP_NO_CLOCK_PAUSE")}
+            r = subprocess.run([exe], capture_output=True, text=True, env=clean)
             self.assertEqual(0, r.returncode, "torn seqlock reads: " + r.stdout + r.stderr)
+            self.assertIn("TORN 0 INVALIDATE 0", r.stdout)
+
+    def test_stall_clock_seqlock_consistent(self):
+        # Régression du seqlock d'horloge g_stall_seq (mêmes barrières de Boehm que g_cibles).
+        cxx, _, _ = build.compilateur_genere()
+        target = plateforme.cible_darwin(cxx)
+        common = build.BASE_FLAGS + ["-O2", "-w"] + target
+        with tempfile.TemporaryDirectory() as td:
+            probe = os.path.join(td, "stall.cpp")
+            runtime_o = os.path.join(td, "runtime.o")
+            fp_o = os.path.join(td, "fp.o")
+            probe_o = os.path.join(td, "stall.o")
+            exe = os.path.join(td, "stall")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write(STALL_PROBE)
+            for src, obj in ((os.path.join(build.RUNTIME, "runtime.cpp"), runtime_o),
+                             (os.path.join(build.RUNTIME, "fp.cpp"), fp_o),
+                             (probe, probe_o)):
+                r = subprocess.run([cxx, *common, "-c", src, "-o", obj], capture_output=True, text=True)
+                self.assertEqual(0, r.returncode, r.stderr)
+            r = subprocess.run([cxx, *target, "-o", exe, runtime_o, fp_o, probe_o],
+                               capture_output=True, text=True)
+            self.assertEqual(0, r.returncode, r.stderr)
+            clean = {k: v for k, v in os.environ.items()
+                     if k not in ("RECOMP_NO_CALL_CACHE", "RECOMP_NO_CLOCK_PAUSE")}
+            r = subprocess.run([exe], capture_output=True, text=True, env=clean)
+            self.assertEqual(0, r.returncode, "torn stall seqlock reads: " + r.stdout + r.stderr)
             self.assertIn("TORN 0", r.stdout)
 
 

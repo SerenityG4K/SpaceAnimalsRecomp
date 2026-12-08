@@ -691,10 +691,16 @@ std::string language_code() {
 }
 
 void settings_init(int argc, char** argv) {
-    char exe[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string dir = exe;
-    dir = dir.substr(0, dir.find_last_of("\\/") + 1);
+    std::string dir;
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+        dir = e;
+        if (dir.back() != '/' && dir.back() != '\\') dir += PSEP;
+    } else {
+        char exe[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        dir = exe;
+        dir = dir.substr(0, dir.find_last_of("\\/") + 1);
+    }
     std::string cfg;
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--config")) cfg = argv[i + 1];
