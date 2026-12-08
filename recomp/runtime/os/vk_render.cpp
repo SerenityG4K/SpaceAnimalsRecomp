@@ -5772,6 +5772,180 @@ VkPipeline fs_library(ShaderMod* fs) {
     if (g.libs_on_demand++ < 20 && !g.libs_sur_demande) HLOG("vk", "fragment shader %s compiled in game", fs->hash.c_str());
     return p;
 }
+// ---- entrées de sommets entières sous MoltenVK (retypage SPIR-V par disposition)
+//
+// Les sommets du jeu arrivent en octets opaques : la traduction déclare toutes les entrées en vec4 et le corps des
+// shaders bitcaste aussitôt (floatBitsToUint). Sous Vulkan les formats entiers alimentent quand même ces entrées —
+// comportement indéfini mais uniforme en pratique. Metal valide les familles de types : une entrée float ne peut
+// pas lire un format entier, et spirv-cross jette « Vertex attribute type mismatch between host and shader » pour
+// les formats UINT8/UINT16 — tous les pipelines touchant les indices d'os (R8G8B8A8_UINT) échouaient. Comme un même
+// module sert plusieurs dispositions, aucune déclaration statique ne convient : on retype les entrées des
+// emplacements entiers en uvec4, à la volée, par variante de module gardée en mémoire. La donnée est strictement
+// identique (bits de la conversion entière), et les bitcasts en aval restent exacts.
+bool format_entier(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+    case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+    case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT:
+    case VK_FORMAT_B8G8R8_UINT: case VK_FORMAT_B8G8R8_SINT:
+    case VK_FORMAT_R8G8B8A8_UINT: case VK_FORMAT_R8G8B8A8_SINT:
+    case VK_FORMAT_B8G8R8A8_UINT: case VK_FORMAT_B8G8R8A8_SINT:
+    case VK_FORMAT_A8B8G8R8_UINT_PACK32: case VK_FORMAT_A8B8G8R8_SINT_PACK32:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R16G16_UINT: case VK_FORMAT_R16G16_SINT:
+    case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16_SINT:
+    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+    case VK_FORMAT_R32_UINT: case VK_FORMAT_R32_SINT:
+    case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT:
+    case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return true;
+    default:
+        return false;
+    }
+}
+// Retype en uvec4 les entrées des emplacements donnés. Chaque emplacement de chargement retypé est suivi d'un
+// bitcast inverse vers le type flottant d'origine : l'aval est strictement inchangé, bitcasts compris.
+// Renvoie un module vide si la structure ne s'y prête pas (le pipeline échouera comme avant).
+std::vector<char> retype_entrees_entieres(const std::vector<char>& spv, const std::set<uint32_t>& locs_entiers) {
+    if (spv.size() < 24 || spv.size() % 4) return {};
+    const uint32_t* mots0 = (const uint32_t*)spv.data();
+    if (mots0[0] != 0x07230203) return {};
+    struct Ins { uint16_t op; std::vector<uint32_t> ops; };
+    std::vector<Ins> ins;
+    std::vector<uint32_t> tete(mots0, mots0 + 5);
+    size_t i = 5, total = spv.size() / 4;
+    while (i < total) {
+        uint32_t w = mots0[i];
+        uint16_t op = w & 0xFFFF, cnt = w >> 16;
+        if (!cnt || i + cnt > total) return {};
+        Ins x{op, {}};
+        x.ops.assign(mots0 + i + 1, mots0 + i + cnt);
+        ins.push_back(std::move(x));
+        i += cnt;
+    }
+    // cartes : emplacements, variables d'entrée, types
+    std::map<uint32_t, uint32_t> loc_de;
+    std::map<uint32_t, uint32_t> var_ptrtype;
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> ptr_de;   // id -> (stockage, pointé)
+    std::map<uint32_t, std::pair<uint32_t, uint32_t>> vec_de;   // id -> (élément, nombre)
+    uint32_t uint32_t_id = 0, vec4uint = 0, borne = tete[3];
+    for (const Ins& x : ins) {
+        if (x.op == 71 && x.ops.size() >= 3 && x.ops[1] == 30) loc_de[x.ops[0]] = x.ops[2];
+        else if (x.op == 21 && x.ops.size() >= 3 && x.ops[2] == 0 && x.ops[1] == 32) uint32_t_id = x.ops[0];
+        else if (x.op == 23 && x.ops.size() >= 3) vec_de[x.ops[0]] = {x.ops[1], x.ops[2]};
+        else if (x.op == 32 && x.ops.size() >= 3) ptr_de[x.ops[0]] = {x.ops[1], x.ops[2]};
+        else if (x.op == 59 && x.ops.size() >= 3 && x.ops[2] == 1) var_ptrtype[x.ops[1]] = x.ops[0];
+    }
+    if (uint32_t_id && vec_de.size())
+        for (auto& [id, v] : vec_de)
+            if (v.first == uint32_t_id && v.second == 4) vec4uint = id;
+    // variables à retyper
+    std::set<uint32_t> cibles;
+    for (auto& [v, pt] : var_ptrtype)
+        if (locs_entiers.count(loc_de[v])) cibles.insert(v);
+    if (cibles.empty()) return {};
+    // types à créer (à la fin des déclarations, avant la première fonction)
+    uint32_t nid = borne;
+    auto frais = [&]() { return nid++; };
+    if (!uint32_t_id) uint32_t_id = frais();
+    if (!vec4uint) vec4uint = frais();
+    uint32_t ptrvec4uint = frais(), ptruint = frais();
+    uint32_t stockage = 1;
+    for (uint32_t v : cibles) {
+        auto it = ptr_de.find(var_ptrtype[v]);
+        if (it != ptr_de.end()) stockage = it->second.first;
+    }
+    size_t insertion = 0;
+    for (size_t k = 0; k < ins.size(); k++)
+        if ((ins[k].op >= 17 && ins[k].op <= 33) || (ins[k].op >= 43 && ins[k].op <= 46)) insertion = k + 1;
+    std::vector<Ins> nouveaux;
+    // déclare uniquement ce qui manque : uint32 existait déjà dans tous les modules observés ; s'il est neuf il faut sa déclaration
+    const bool uint32_neuf = uint32_t_id >= borne;
+    if (uint32_neuf) nouveaux.push_back({21, {uint32_t_id, 32, 0}});
+    const bool vec4_neuf = vec4uint >= borne;
+    if (vec4_neuf) nouveaux.push_back({23, {vec4uint, uint32_t_id, 4}});
+    nouveaux.push_back({32, {ptrvec4uint, stockage, vec4uint}});
+    nouveaux.push_back({32, {ptruint, stockage, uint32_t_id}});
+    ins.insert(ins.begin() + insertion, nouveaux.begin(), nouveaux.end());
+    // types float de retour : float32 et vec4float existent forcément (entrées vec4)
+    uint32_t float32_id = 0, vec4float = 0;
+    for (const Ins& x : ins)
+        if (x.op == 22 && x.ops.size() >= 2 && x.ops[1] == 32) float32_id = x.ops[0];
+    for (auto& [id, v] : vec_de)
+        if (float32_id && v.first == float32_id && v.second == 4) vec4float = id;
+    if (!float32_id || !vec4float) return {};
+    // retypage en place : variable, chaînes d'accès, chargements ; chaque chargement retypé est suivi
+    // d'un bitcast inverse vers le type flottant d'origine, et tous les usages du chargement passent
+    // à ce bitcast — l'aval est strictement inchangé, bitcasts compris.
+    std::set<uint32_t> chaines;
+    struct Charge { size_t k; uint32_t res, bc; bool scalaire; };
+    std::vector<Charge> charges;
+    for (size_t k = 0; k < ins.size(); k++) {
+        Ins& x = ins[k];
+        if (x.op == 59 && x.ops.size() >= 3 && cibles.count(x.ops[1])) {
+            x.ops[0] = ptrvec4uint;
+        } else if (x.op == 65 && x.ops.size() >= 3 && cibles.count(x.ops[2])) {
+            x.ops[0] = ptruint;
+            chaines.insert(x.ops[1]);
+        } else if (x.op == 61 && x.ops.size() >= 3 && chaines.count(x.ops[2])) {
+            x.ops[0] = uint32_t_id;
+            charges.push_back({k, x.ops[1], frais(), true});
+        } else if (x.op == 61 && x.ops.size() >= 3 && cibles.count(x.ops[2])) {
+            x.ops[0] = vec4uint;
+            charges.push_back({k, x.ops[1], frais(), false});
+        }
+    }
+    // réécriture des usages vers les bitcasts (avant leur insertion : pas de confusion possible)
+    std::map<uint32_t, uint32_t> renvoi;
+    for (const Charge& c : charges) renvoi[c.res] = c.bc;
+    for (Ins& x : ins) {
+        const bool charge = x.op == 61 && x.ops.size() >= 2 && renvoi.count(x.ops[1]);
+        for (size_t o = 0; o < x.ops.size(); o++) {
+            if (charge && o == 1) continue;   // identifiant résultat du chargement : jamais un usage
+            if (renvoi.count(x.ops[o])) x.ops[o] = renvoi[x.ops[o]];
+        }
+    }
+    // insertion des bitcasts juste après leur chargement, en ordre inverse pour conserver les index
+    std::sort(charges.begin(), charges.end(), [](const Charge& a, const Charge& b) { return a.k > b.k; });
+    for (const Charge& c : charges)
+        ins.insert(ins.begin() + c.k + 1, Ins{124, {c.scalaire ? float32_id : vec4float, c.bc, c.res}});
+    // sérialisation
+    tete[3] = nid;
+    std::vector<uint32_t> sortie(tete.begin(), tete.end());
+    for (const Ins& x : ins) {
+        sortie.push_back((uint32_t)(x.ops.size() + 1) << 16 | x.op);
+        sortie.insert(sortie.end(), x.ops.begin(), x.ops.end());
+    }
+    std::vector<char> octets(sortie.size() * 4);
+    memcpy(octets.data(), sortie.data(), octets.size());
+    return octets;
+}
+// variante retypée d'un module de sommets, gardée par (empreinte, emplacements entiers)
+std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> g_variantes_entieres;
+VkShaderModule module_entiers(ShaderMod* vs, const std::vector<uint32_t>& locs_entiers) {
+    const std::pair<std::string, std::vector<uint32_t>> clef{vs->hash, locs_entiers};
+    auto it = g_variantes_entieres.find(clef);
+    if (it != g_variantes_entieres.end()) return it->second;
+    VkShaderModule mod = VK_NULL_HANDLE;
+    std::ifstream f(cache_dir() + vs->hash + ".spv", std::ios::binary);
+    if (f) {
+        std::vector<char> code((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        std::vector<char> variante = retype_entrees_entieres(code, std::set<uint32_t>(locs_entiers.begin(), locs_entiers.end()));
+        if (!variante.empty()) {
+            VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+            ci.codeSize = variante.size();
+            ci.pCode = (const uint32_t*)variante.data();
+            Blocage bl;
+            if (vkCreateShaderModule(g.dev, &ci, nullptr, &mod) != VK_SUCCESS) mod = VK_NULL_HANDLE;
+        }
+    }
+    static int dits = 0;
+    if (mod && dits++ < 20)
+        HLOG("vk", "vertex shader %s: integer-input variant created for %zu location(s)", vs->hash.c_str(), locs_entiers.size());
+    g_variantes_entieres[clef] = mod;
+    return mod;
+}
 // Pipeline d'un dessin par bibliothèques : entrées de sommets et sortie (sans shader, rapides à créer, gardées par
 // contenu), puis liaison rapide des quatre bibliothèques (gardée par quadruplet).
 VkPipeline gpl_pipeline(ShaderMod* vs, ShaderMod* fs, const VkPipelineVertexInputStateCreateInfo& vi, VkPrimitiveTopology tp,
@@ -8039,6 +8213,17 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         vi.pVertexBindingDescriptions = vb.data();
         vi.vertexAttributeDescriptionCount = (uint32_t)va.size();
         vi.pVertexAttributeDescriptions = va.data();
+        // formats entiers sous MoltenVK : module retypé pour ces emplacements, sinon le pipeline échoue
+        // (« Vertex attribute type mismatch between host and shader ») — voir retype_entrees_entieres
+        {
+            std::vector<uint32_t> entiers;
+            for (const VkVertexInputAttributeDescription& a : va)
+                if (format_entier(a.format)) entiers.push_back(a.location);
+            if (!entiers.empty()) {
+                std::sort(entiers.begin(), entiers.end());
+                if (VkShaderModule variante = module_entiers(vs, entiers)) stg[0].module = variante;
+            }
+        }
         VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
         ia.topology = topo(d.prim);
         VkPipelineViewportDepthClipControlCreateInfoEXT dcc{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
@@ -8124,7 +8309,17 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             HLOG("pipe", "frame %llu: pipeline %s ('%s') in %.2f ms", (unsigned long long)g.cur_frame + 1,
                  g.gpl && fs ? "from libraries" : "full", prog.label.c_str(),
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count());
-        if (!pipe) HLOG("vk", "pipeline creation failed (prog '%s')", prog.label.c_str());
+        if (!pipe) {
+            std::string attrs;
+            for (const VkVertexInputAttributeDescription& a : va) {
+                if (!attrs.empty()) attrs += ",";
+                char x[40];
+                snprintf(x, sizeof x, "%u:f%d/o%u", a.location, (int)a.format, a.offset);
+                attrs += x;
+            }
+            HLOG("vk", "pipeline creation failed (prog '%s', vertex shader %s, attrs %s)", prog.label.c_str(), vs->hash.c_str(),
+                 attrs.c_str());
+        }
         g.pipelines[kh] = pipe;
         g.pc_dirty++;
     }
