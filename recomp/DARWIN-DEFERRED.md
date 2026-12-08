@@ -174,9 +174,14 @@ type families (a float shader input cannot be fed by a UInt8 attribute).
   The integer-input pipelines carried the majority of scene geometry; nearly triple the
   draws now reach the GPU with zero drops in every sampled frame.
 - **Verification**: boot with gameplay key script — **28 → 0 pipeline creation
-  failures**; unit suite `recomp/verif/test_darwin_vk_retype.py` 7/7; corpus scan
-  900/1134 vertex shaders retype clean, 234 legitimate refusals (no inputs at the
-  integer locations). The first design corrupted non-ID literals (OpConstant/OpSource
+  failures**; unit suite `recomp/verif/test_darwin_vk_retype.py` 12/12; corpus scan
+  (2026-12-08, hardened scan): **1110/1134** vertex shaders retype clean, **zero
+  refusals** — the remaining 24 have no integer inputs at all. The earlier "234
+  legitimate refusals" figure was itself mostly false positives: OpMemberDecorate
+  carries decoration-enum literals that alias variable ids, and the foreign-reference
+  scan read them as uses of the target (affected any shader writing gl_Position through
+  the per-vertex block — those materials fell back to the unretyped module and their
+  pipelines failed, silently dropping geometry). The first design corrupted non-ID literals (OpConstant/OpSource
   operands rewritten as if they were ids — 244/1134 shaders), emitted forward type
   references in 97.9% of modules, failed Metal on every `*_SINT` format, and corrupted
   BuiltIn inputs at location 0 through a default-inserting map lookup — all caught in
@@ -190,4 +195,4 @@ broken (item 5): "zero validation noise" was meaningless because the colour coll
 is silent even under `MTL_DEBUG_LAYER=1`, and the snaps-qc frames it cited were
 themselves flattened. The verification that actually holds is the item-5 T2DSH one:
 zero float4 splats in the pipeline cache, correct multi-channel colour in frame
-captures, 333 valid `sample_compare` calls across 21 depth-typed mirror arrays.
+captures, 349 valid `sample_compare` calls across 22 depth-typed mirror arrays.

@@ -2523,7 +2523,9 @@ VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory
     ci.arrayLayers = layers;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
     ci.tiling = VK_IMAGE_TILING_OPTIMAL;
-    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    const bool is_depth = (fmt == VK_FORMAT_D16_UNORM);
+    // depth : pas de STORAGE (optimalTilingFeatures de D16_UNORM ne l'a pas sur Metal — VUID-VkImageCreateInfo-usage-00964)
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | (is_depth ? 0 : VK_IMAGE_USAGE_STORAGE_BIT);
     VkImage img = VK_NULL_HANDLE;
     if (vkCreateImage(g.dev, &ci, nullptr, &img) != VK_SUCCESS) return VK_NULL_HANDLE;
     VkMemoryRequirements mr;
@@ -2555,8 +2557,13 @@ VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory
     di.imageMemoryBarrierCount = 1;
     di.pImageMemoryBarriers = &ib;
     vkCmdPipelineBarrier2(g.cb, &di);
-    VkClearColorValue c{};
-    vkCmdClearColorImage(g.cb, img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &ib.subresourceRange);
+    if (is_depth) {
+        VkClearDepthStencilValue ds{0.0f, 0};   // depth-only : ClearColorImage est invalide (VUID-00007/02498, Metal rejette)
+        vkCmdClearDepthStencilImage(g.cb, img, VK_IMAGE_LAYOUT_GENERAL, &ds, 1, &ib.subresourceRange);
+    } else {
+        VkClearColorValue c{};
+        vkCmdClearColorImage(g.cb, img, VK_IMAGE_LAYOUT_GENERAL, &c, 1, &ib.subresourceRange);
+    }
     barrier_all();   // effacement ordonné avant tout usage (voir image_to_general)
     return img;
 }
@@ -5510,7 +5517,11 @@ bool snap_resources(uint32_t w, uint32_t h, VkFormat fmt) {
 }
 // Relit l'image présentée réduite de moitié (blit GPU) dans g_snap.ptr (RGBA, lignes de haut en bas).
 bool readback_half(Image& im, const int32_t* crop, uint32_t& w2, uint32_t& h2) {
-    if (im.fmt != VK_FORMAT_R8G8B8A8_SRGB && im.fmt != VK_FORMAT_R8G8B8A8_UNORM) return false;
+    if (im.fmt != VK_FORMAT_R8G8B8A8_SRGB && im.fmt != VK_FORMAT_R8G8B8A8_UNORM) {
+        static int fr = 0;
+        if (fr++ < 4) HLOG("vk", "snapshot readback refused: presented format %d is not R8G8B8A8", (int)im.fmt);
+        return false;
+    }
     int32_t cx = 0, cy = 0;
     uint32_t cw = im.w, ch = im.h;
     if (crop && crop[2] > 0 && crop[3] > 0)
@@ -9888,6 +9899,12 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     }
     // RECOMP_SNAPSHOT_EVERY=n : un instantané toutes les n images (aperçu vidéo, voir RECOMP_SNAPSHOT_DIR)
     static const long snap_every = getenv("RECOMP_SNAPSHOT_EVERY") ? atol(getenv("RECOMP_SNAPSHOT_EVERY")) : 0;
+    static const bool snap_diag = getenv("RECOMP_SNAPSHOT") || getenv("RECOMP_SNAPSHOT_EVERY");
+    if (snap_diag && frame % 300 == 0) {
+        static int sd = 0;
+        if (sd++ < 4)
+            HLOG("vk", "snapshot diag frame %llu: src %p fmt %d", (unsigned long long)frame, (void*)src, src ? (int)src->fmt : -1);
+    }
     if (snap_every > 0 && src && frame % (uint64_t)snap_every == 0) snapshot(*src, frame, crop);
     if (src && !g_snap_coupes.empty() && g_snap_coupes.erase(frame)) snapshot(*src, frame, crop);
     static const char* snap_env = getenv("RECOMP_SNAPSHOT");
