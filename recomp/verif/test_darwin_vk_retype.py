@@ -30,10 +30,10 @@ SPIRV_CROSS = "/opt/homebrew/bin/spirv-cross"
 
 
 def build_harness():
-    if os.path.exists(HARNESS_BIN) and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(HARNESS_SRC):
-        return
-    src_mtime = os.path.getmtime(os.path.join(RECOMP, "runtime", "os", "vk_retype.h"))
-    if os.path.exists(HARNESS_BIN) and os.path.getmtime(HARNESS_BIN) > src_mtime:
+    hdr = os.path.join(RECOMP, "runtime", "os", "vk_retype.h")
+    if (os.path.exists(HARNESS_BIN)
+            and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(HARNESS_SRC)
+            and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(hdr)):
         return
     r = subprocess.run(["clang++", "-std=c++17", "-O1", "-o", HARNESS_BIN, HARNESS_SRC,
                         "-I", "/opt/homebrew/include"],
@@ -60,8 +60,8 @@ def literal_words(insns):
     for op, ops in insns:
         if op == 43 and len(ops) >= 3:   # OpConstant: type, result, value
             out.append(("const", ops[2]))
-        elif op == 3 and len(ops) >= 3:  # OpSource: language, version
-            out.append(("source", ops[2]))
+        elif op == 3 and len(ops) >= 2:  # OpSource: language (0), version (1) — 2 would be the source-text ID
+            out.append(("source", ops[1]))
     return out
 
 
@@ -204,6 +204,168 @@ class RetypeSurgeryTest(unittest.TestCase):
                     if ops[0] not in declared2 and any(ops[0] == o2[0] for op2, o2 in apres if op2 in type_ops):
                         bad += 1
             self.assertEqual(bad, 0, f"{name}: {bad} forward type references")
+
+
+
+def reassemble_spv(words, insns):
+    """Rebuild a module from its 5 header words and (op, operands) instructions."""
+    out = list(words[:5])
+    for op, ops in insns:
+        out.append((1 + len(ops)) << 16 | op)
+        out.extend(ops)
+    return struct.pack(f"<{len(out)}I", *out)
+
+
+def input_vars_by_location(insns):
+    """location -> variable id, for Input variables; plus the set of BuiltIn-decorated variable ids."""
+    deco = {}
+    for op, ops in insns:
+        if op == 71 and len(ops) >= 3:   # OpDecorate
+            deco.setdefault(ops[0], {})[ops[1]] = ops[2]
+    locs, builtins = {}, set()
+    types = {}
+    for op, ops in insns:
+        if op == 59 and len(ops) >= 3:   # OpVariable: type, id, storage [, initializer]
+            types[ops[1]] = (ops[0], ops[2])
+    for vid, (ty, storage) in types.items():
+        if storage != 1:   # Input
+            continue
+        d = deco.get(vid, {})
+        if 30 in d:        # Location
+            locs[d[30]] = vid
+    # BuiltIn variables carry no Location — collect them by decoration value directly
+    for vid, dd in deco.items():
+        if 11 in dd and vid in types and types[vid][1] == 1:
+            builtins.add(vid)
+    return locs, builtins, types
+
+
+class RetypeInvariantTest(unittest.TestCase):
+    """Invariants the F7 hardening must uphold, incl. negative (refusal) shapes."""
+
+    @classmethod
+    def setUpClass(cls):
+        build_harness()
+
+    def _synth_spv(self, tmp, body_extra=""):
+        glslang = os.path.join(RECOMP, "outils", "glslang", "bin", "glslangValidator")
+        if not os.path.exists(glslang):
+            self.skipTest("glslang absent")
+        src_txt = """#version 460
+layout(location = 2) in vec4 vin2;
+layout(location = 5) in vec4 vin5;
+layout(location = 0) out vec4 vout;
+void main() {
+    vout = vin2 + vin5 + vec4(float(gl_VertexIndex));
+    gl_Position = vin2;
+%s
+}
+""" % body_extra
+        srcf = os.path.join(tmp, "synth.vert")
+        open(srcf, "w").write(src_txt)
+        spv = os.path.join(tmp, "synth.spv")
+        r = subprocess.run([glslang, "-V", "--target-env", "vulkan1.3", "-S", "vert", srcf, "-o", spv],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        return open(spv, "rb").read()
+
+    def test_builtin_vertexid_never_retyped(self):
+        """gl_VertexIndex is an input BuiltIn without a Location: whatever locations are requested,
+        its OpVariable type must be bit-identical after surgery."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._synth_spv(tmp)
+            w0, avant = parse_spv(data)
+            _, builtins, types_avant = input_vars_by_location(avant)
+            self.assertTrue(builtins, "synthetic shader has no input BuiltIn — test is vacuous")
+            ty_avant = {v: types_avant[v][0] for v in builtins}
+            out, err = run_retype(data, [0, 2, 5], [], tmp)
+            self.assertTrue(out, err)
+            _, apres = parse_spv(out)
+            _, _, types_apres = input_vars_by_location(apres)
+            for v, ty in ty_avant.items():
+                self.assertEqual(types_apres[v][0], ty, f"BuiltIn variable %{v} type changed")
+
+    def test_retyped_pointee_is_vec4_of_int(self):
+        """A retyped input variable's pointer must point at ivec4 (signed list) or uvec4."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._synth_spv(tmp)
+            out, err = run_retype(data, [2], [5], tmp)
+            self.assertTrue(out, err)
+            _, apres = parse_spv(out)
+            locs, _, types = input_vars_by_location(apres)
+            ptr = {ops[0]: ops[2] for op, ops in apres if op == 32 and len(ops) >= 3}   # ptr id -> pointee
+            vec = {}
+            for op, ops in apres:
+                if op == 23 and len(ops) >= 3:   # OpTypeVector: id, elem, count
+                    vec[ops[0]] = (ops[1], ops[2])
+            intsign = {}
+            for op, ops in apres:
+                if op == 21 and len(ops) >= 3:   # OpTypeInt: id, width, sign
+                    intsign[ops[0]] = (ops[1], ops[2])
+            self.assertIn(2, locs)
+            self.assertIn(5, locs)
+            for loc, sign in ((2, 0), (5, 1)):
+                vid = locs[loc]
+                pty = types[vid][0]
+                pointee = ptr[pty]
+                self.assertIn(pointee, vec, f"loc {loc}: pointee is not a vector")
+                elem, count = vec[pointee]
+                self.assertEqual(count, 4, f"loc {loc}: pointee is not vec4")
+                self.assertIn(elem, intsign, f"loc {loc}: vector element is not an int type")
+                width, sgn = intsign[elem]
+                self.assertEqual(width, 32, f"loc {loc}: element is not 32 bits")
+                self.assertEqual(sgn, sign, f"loc {loc}: wrong signness")
+
+    def test_refuses_signed_unsigned_overlap(self):
+        """The same location in both lists must be refused, not silently resolved."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._synth_spv(tmp)
+            out, err = run_retype(data, [5], [5], tmp)
+            self.assertIsNone(out, "overlap was not refused")
+
+    def test_refuses_component_decoration(self):
+        """A Component decoration on the target means the shader reads individual channels —
+        scalarizing the loads would lose the other channels: surgery must refuse."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._synth_spv(tmp)
+            w0, insns = parse_spv(data)
+            locs, _, _ = input_vars_by_location(insns)
+            target = locs[2]
+            # inject OpDecorate %target Component 0 right after its Location decoration
+            mut = []
+            for op, ops in insns:
+                mut.append((op, ops))
+                if op == 71 and len(ops) >= 3 and ops[0] == target and ops[1] == 30:
+                    mut.append((71, [target, 31, 0]))   # Component 0
+            mutated = reassemble_spv(w0, mut)
+            out, err = run_retype(mutated, [2], [], tmp)
+            self.assertIsNone(out, "Component-decorated target was not refused")
+
+    def test_refuses_foreign_reference(self):
+        """An OpCopyObject of the target variable (any op outside load/chain/decorate) must refuse."""
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._synth_spv(tmp)
+            w0, insns = parse_spv(data)
+            locs, _, types = input_vars_by_location(insns)
+            target = locs[2]
+            borne = w0[3]
+            # insert OpCopyObject %ptrty %fresh %target just before the first OpFunctionEnd (op 56)
+            mut = []
+            done = False
+            for op, ops in insns:
+                if op == 56 and not done:
+                    pty = types[target][0]
+                    mut.append((83, [pty, borne, target]))   # OpCopyObject referencing the input variable
+                    done = True
+                mut.append((op, ops))
+            self.assertTrue(done, "no OpFunctionEnd found — mutation vacuous")
+            mutated = reassemble_spv(w0, mut)
+            # bump the header bound so the fresh id is legal
+            wd = list(struct.unpack(f"<{len(mutated) // 4}I", mutated))
+            wd[3] = borne + 1
+            mutated = struct.pack(f"<{len(wd)}I", *wd)
+            out, err = run_retype(mutated, [2], [], tmp)
+            self.assertIsNone(out, "foreign reference to target was not refused")
 
 
 class RetypeMSLTest(unittest.TestCase):

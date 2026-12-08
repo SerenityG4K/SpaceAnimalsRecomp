@@ -1580,9 +1580,19 @@ void mem_init() {
         mach_port_t obj = MACH_PORT_NULL;
         const kern_return_t kr = mach_vm_region(mach_task_self(), &sonde, &taille, VM_REGION_BASIC_INFO_64,
                                                 (vm_region_info_t)&info, &nb, &obj);
+        // toute erreur autre que KERN_INVALID_ADDRESS (plus de mappages au-delà) : échec ferme —
+        // tomber en avant vers le MAP_FIXED destructeur serait pire que la panic
+        if (kr != KERN_SUCCESS && kr != KERN_INVALID_ADDRESS)
+            panic("cannot probe the guest address space [0x%llx, 0x%llx) (host [0x%llx, 0x%llx), mach_vm_region error %d)",
+                  (unsigned long long)AS_BASE, (unsigned long long)AS_END,
+                  (unsigned long long)(uintptr_t)hote_pointeur(AS_BASE), (unsigned long long)(uintptr_t)hote_pointeur(AS_END), (int)kr);
         if (kr == KERN_SUCCESS && sonde < (mach_vm_address_t)(uintptr_t)hote_pointeur(AS_END))
-            panic("cannot reserve the guest address space [0x%llx, 0x%llx) (occupied at 0x%llx)",
-                  (unsigned long long)AS_BASE, (unsigned long long)AS_END, (unsigned long long)sonde);
+            panic("cannot reserve the guest address space [0x%llx, 0x%llx) (host [0x%llx, 0x%llx) occupied at host 0x%llx)",
+                  (unsigned long long)AS_BASE, (unsigned long long)AS_END,
+                  (unsigned long long)(uintptr_t)hote_pointeur(AS_BASE), (unsigned long long)(uintptr_t)hote_pointeur(AS_END),
+                  (unsigned long long)sonde);
+        // fenêtre TOCTOU entre la sonde et le MAP_FIXED : acceptée — mem_init tourne au tout début du
+        // processus, avant tout fil de travail ou allocation concurrente dans la plage cible
     }
     void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
@@ -1640,14 +1650,24 @@ bool mem_ensure(uint64_t addr, uint64_t size) {
     // refuse d'importer ou de lire une plage qui en contient. Tout est réengagé d'un coup : les pages déjà
     // accessibles ne changent pas, les trous deviennent des pages zéro — exactement ce qu'on y lirait.
     // En dehors de l'espace invité (mémoire hôte passée au noyau ou au pilote) : rien à faire, comme avant.
-    if (addr < AS_BASE || addr + size > AS_END) return true;
-    const uint64_t a = addr & ~0xfffull, b = (addr + size + 0xfff) & ~0xfffull;
+    // Fin saturée contre le débordement : addr + size peut boucler pour une taille énorme.
+    const uint64_t fin = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    if (fin <= AS_BASE || addr >= AS_END) return true;   // entièrement dehors
+    // chevauchement partiel : seule la portion invitée est à engager — la mémoire hôte d'à côté est
+    // déjà accessible ; la version antérieure sautait tout l'engagement dans ce cas
+    const uint64_t lo = std::max(addr, (uint64_t)AS_BASE), hi = std::min(fin, (uint64_t)AS_END);
+    const uint64_t a = lo & ~0xfffull, b = (hi + 0xfff) & ~0xfffull;
     const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+    // Le verrou couvre le mprotect : les engagements concurrents ne doivent pas s'intercaler. La
+    // granularité hôte de 16 Ko peut engager des pages voisines trouées du même coup — bénin ici :
+    // ce sont des pages zéro, ce qu'on y lirait de toute façon, et ce port ne réduit jamais les
+    // permissions invitées (mem_set_perm est purement comptable sur POSIX) — aucune page en lecture
+    // seule n'existe dont la protection serait perdue.
+    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
     if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
         HLOG("mem", "ensure failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
         return false;
     }
-    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
     engage_ajouter(a, b);
     return true;
 }

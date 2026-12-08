@@ -56,7 +56,7 @@ inline bool format_entier(VkFormat f) { return format_entier_signe(f) != 0; }
 
 // Déclarations de types et constantes de la section 9 du module (pour le point d'insertion).
 inline bool op_type_ou_constante(uint16_t op) {
-    if (op >= 17 && op <= 33) return true;    // OpTypeVoid .. OpTypePipe
+    if (op >= 19 && op <= 38) return true;    // OpTypeVoid (19) .. OpTypePipe (38)
     if (op == 39) return true;                // OpTypeForwardPointer
     if (op >= 41 && op <= 46) return true;    // OpConstantTrue .. OpConstantNull
     if (op >= 48 && op <= 52) return true;    // OpSpecConstantTrue .. OpSpecConstantOp
@@ -115,33 +115,81 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
         else if (locs_sg.count(it->second)) cibles[v] = true;
     }
     if (cibles.empty()) return {};
+    // chevauchement des listes signées et non signées : ambiguïté irrésolvable — refus
+    for (uint32_t l : locs_ns)
+        if (locs_sg.count(l)) return {};
     // le pointé de chaque cible doit être exactement vec4float : glsl.py émet toujours des entrées
     // vec4 ; toute autre forme (scalaire, vec2/3, matrice, tableau) ne saurait être retypée en silence
     for (auto& [v, sg] : cibles) {
         auto pt = ptr_de.find(var_ptrtype[v]);
         if (pt == ptr_de.end() || pt->second.second != vec4float) return {};
     }
-    // types à créer, dans l'ordre interne de dépendance
+    // décoration Component sur une cible : l'emplacement ne couvre pas l'entrée entière — refus
+    for (const Ins& x : ins)
+        if (x.op == 71 && x.ops.size() >= 2 && x.ops[1] == 31 && cibles.count(x.ops[0])) return {};
+    // référence d'une cible par autre chose qu'OpEntryPoint (15), OpName (5), OpDecorate (71),
+    // OpLoad (61) ou OpAccessChain (65) : OpInBoundsAccessChain (66), OpPtrAccessChain (67),
+    // OpInBoundsPtrAccessChain (70), OpCopyObject (83) ou toute autre forme — refus, la cohérence
+    // des types ne serait pas garantie
+    for (const Ins& x : ins) {
+        if (x.op == 15 || x.op == 5 || x.op == 71 || x.op == 61 || x.op == 65 || x.op == 59) continue;
+        if (op_type_ou_constante(x.op)) continue;   // les littéraux ne sont pas des références :
+                                                    // leur valeur peut égaler numériquement un id cible
+        // autres porteurs de littéraux sans aucune référence de variable : OpMemberDecorate (72 —
+        // membre et décoration sont des littéraux, la cible un type), et les chaînes de débogage
+        // (OpString 2, OpSource 3, OpSourceExtension 4 — texte en mots littéraux)
+        if (x.op == 72 || x.op == 2 || x.op == 3 || x.op == 4) continue;
+        // type et identifiant résultat ne sont jamais des usages ; OpStore (62) et OpCopyMemory (63)
+        // n'en ont pas — leurs références commencent au premier opérande. OpExtInst (12) porte un
+        // littéral (le numéro d'instruction) en quatrième position, que la scrutation saute.
+        const size_t debut = (x.op == 62 || x.op == 63) ? 0 : 2;
+        for (size_t a = debut; a < x.ops.size(); a++) {
+            if (x.op == 12 && a == 3) continue;
+            if (cibles.count(x.ops[a])) return {};
+        }
+    }
+    // types à créer, dans l'ordre interne de dépendance — seulement ceux dont une liste a besoin :
+    // un module purement signé n'a pas à encombrer le flux de types non signés morts
     uint32_t nid = borne;
     auto frais = [&]() { return nid++; };
-    const bool uint32_neuf = !uint32_t_id;
-    if (uint32_neuf) uint32_t_id = frais();
-    const bool vec4uint_neuf = !vec4uint;
-    if (vec4uint_neuf) vec4uint = frais();
-    bool int32_neuf = false, vec4int_neuf = false;
-    if (!locs_sg.empty()) {
+    const bool besoin_ns = !locs_ns.empty(), besoin_sg = !locs_sg.empty();
+    bool uint32_neuf = false, vec4uint_neuf = false, int32_neuf = false, vec4int_neuf = false;
+    if (besoin_ns) {
+        uint32_neuf = !uint32_t_id;
+        if (uint32_neuf) uint32_t_id = frais();
+        vec4uint_neuf = !vec4uint;
+        if (vec4uint_neuf) vec4uint = frais();
+    }
+    if (besoin_sg) {
         int32_neuf = !int32_t_id;
         if (int32_neuf) int32_t_id = frais();
         vec4int_neuf = !vec4int;
         if (vec4int_neuf) vec4int = frais();
     }
-    uint32_t ptrvec4uint = frais(), ptruint = frais();
-    uint32_t ptrvec4int = 0, ptrint = 0;
-    if (!locs_sg.empty()) { ptrvec4int = frais(); ptrint = frais(); }
     uint32_t stockage = 1;
     for (auto& [v, sg] : cibles) {
         auto it = ptr_de.find(var_ptrtype[v]);
         if (it != ptr_de.end()) stockage = it->second.first;
+    }
+    // réutilise les types pointeurs déjà présents dans le module au lieu d'en allouer des doublons
+    auto ptr_existant = [&](uint32_t pointe) -> uint32_t {
+        for (auto& [id, sp] : ptr_de)
+            if (sp.first == stockage && sp.second == pointe) return id;
+        return 0;
+    };
+    uint32_t ptrvec4uint = 0, ptruint = 0, ptrvec4int = 0, ptrint = 0;
+    bool ptrvec4uint_neuf = false, ptruint_neuf = false, ptrvec4int_neuf = false, ptrint_neuf = false;
+    if (besoin_ns) {
+        ptrvec4uint = ptr_existant(vec4uint);
+        if (!ptrvec4uint) { ptrvec4uint = frais(); ptrvec4uint_neuf = true; }
+        ptruint = ptr_existant(uint32_t_id);
+        if (!ptruint) { ptruint = frais(); ptruint_neuf = true; }
+    }
+    if (besoin_sg) {
+        ptrvec4int = ptr_existant(vec4int);
+        if (!ptrvec4int) { ptrvec4int = frais(); ptrvec4int_neuf = true; }
+        ptrint = ptr_existant(int32_t_id);
+        if (!ptrint) { ptrint = frais(); ptrint_neuf = true; }
     }
     // retire d'abord les OpVariable ciblées : le point d'insertion et les décalages se calculent
     // ensuite dans un flux stable, sans inversion possible
@@ -160,35 +208,52 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
     std::vector<Ins> nouveaux;
     if (uint32_neuf) nouveaux.push_back({21, {uint32_t_id, 32, 0}});
     if (vec4uint_neuf) nouveaux.push_back({23, {vec4uint, uint32_t_id, 4}});
-    if (!locs_sg.empty()) {
-        if (int32_neuf) nouveaux.push_back({21, {int32_t_id, 32, 1}});
-        if (vec4int_neuf) nouveaux.push_back({23, {vec4int, int32_t_id, 4}});
-    }
-    nouveaux.push_back({32, {ptrvec4uint, stockage, vec4uint}});
-    nouveaux.push_back({32, {ptruint, stockage, uint32_t_id}});
-    if (!locs_sg.empty()) {
-        nouveaux.push_back({32, {ptrvec4int, stockage, vec4int}});
-        nouveaux.push_back({32, {ptrint, stockage, int32_t_id}});
-    }
+    if (int32_neuf) nouveaux.push_back({21, {int32_t_id, 32, 1}});
+    if (vec4int_neuf) nouveaux.push_back({23, {vec4int, int32_t_id, 4}});
+    if (ptrvec4uint_neuf) nouveaux.push_back({32, {ptrvec4uint, stockage, vec4uint}});
+    if (ptruint_neuf) nouveaux.push_back({32, {ptruint, stockage, uint32_t_id}});
+    if (ptrvec4int_neuf) nouveaux.push_back({32, {ptrvec4int, stockage, vec4int}});
+    if (ptrint_neuf) nouveaux.push_back({32, {ptrint, stockage, int32_t_id}});
     ins.insert(ins.begin() + insertion, nouveaux.begin(), nouveaux.end());
     // les variables ciblées reviennent juste après les types nouveaux : elles les référencent, et ne
     // précèdent donc jamais le type qu'elles utilisent (ordre des variables sans incidence)
     ins.insert(ins.begin() + insertion + (ptrdiff_t)nouveaux.size(), vars.begin(), vars.end());
+    // validation et collecte des chaînes d'accès AVANT tout retypage : la domination SSA ne suit pas
+    // l'ordre linéaire du flux — un chargement peut y précéder sa chaîne. Seule la forme exacte à un
+    // indice est retypée : zéro indice (la chaîne désigne la variable entière, donc un vec4) ou des
+    // indices imbriqués ne se prêtent pas au retypage scalaire — refus.
+    std::map<uint32_t, bool> chaine_signe;   // résultat de chaîne -> signée
+    for (const Ins& x : ins) {
+        if (x.op == 65 && x.ops.size() >= 3 && cibles.count(x.ops[2])) {
+            if (x.ops.size() != 4) return {};
+            chaine_signe[x.ops[1]] = cibles[x.ops[2]];
+        }
+    }
+    if (!chaine_signe.empty()) {
+        // chaîne dont la base est une chaîne retypée (imbriquée) : incohérent après retypage — refus
+        for (const Ins& x : ins)
+            if ((x.op == 65 || x.op == 66 || x.op == 67 || x.op == 70) && x.ops.size() >= 3 && chaine_signe.count(x.ops[2]))
+                return {};
+        // le résultat d'une chaîne retypée ne doit servir qu'à OpLoad (les noms et décorations de
+        // débogage sont sans effet) : toute autre consommation laisserait des types incohérents
+        for (const Ins& x : ins) {
+            if (x.op == 61 || x.op == 5 || x.op == 71 || op_type_ou_constante(x.op)) continue;
+            const size_t debut = (x.op == 62 || x.op == 63) ? 0 : 2;
+            for (size_t a = debut; a < x.ops.size(); a++)
+                if (chaine_signe.count(x.ops[a])) return {};
+        }
+    }
     // retypage en place : variables, chaînes d'accès, chargements. Chaque chargement retypé reçoit un
     // identifiant résultat frais ; le bitcast inséré juste après reprend l'identifiant d'origine —
     // aucun usage n'est réécrit, aucun littéral n'est touché.
     struct Charge { size_t k; uint32_t res, brut; bool scalaire; };
     std::vector<Charge> charges;
-    std::map<uint32_t, bool> chaine_signe;   // résultat de chaîne retypée -> signée (SSA : la chaîne
-                                             // précède toujours ses chargements dans le flux)
     for (size_t k = 0; k < ins.size(); k++) {
         Ins& x = ins[k];
         if (x.op == 59 && x.ops.size() >= 3 && cibles.count(x.ops[1])) {
             x.ops[0] = cibles[x.ops[1]] ? ptrvec4int : ptrvec4uint;
-        } else if (x.op == 65 && x.ops.size() >= 3 && cibles.count(x.ops[2])) {
-            const bool sg = cibles[x.ops[2]];
-            x.ops[0] = sg ? ptrint : ptruint;
-            chaine_signe[x.ops[1]] = sg;
+        } else if (x.op == 65 && x.ops.size() >= 3 && chaine_signe.count(x.ops[1])) {
+            x.ops[0] = chaine_signe[x.ops[1]] ? ptrint : ptruint;
         } else if (x.op == 61 && x.ops.size() >= 3 && chaine_signe.count(x.ops[2])) {
             x.ops[0] = chaine_signe[x.ops[2]] ? int32_t_id : uint32_t_id;
             charges.push_back({k, x.ops[1], frais(), true});

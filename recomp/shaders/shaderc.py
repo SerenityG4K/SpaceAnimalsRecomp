@@ -90,6 +90,10 @@ def recible_types_image_profondeur(spv):
     if img0 is None or img0 not in img_de:
         return spv
     ops0 = img_de[img0]
+    # déjà reciblé (ou émis depth=1) : rien à faire — une seconde passe allouerait un
+    # OpTypeImage depth=1 en double, interdit par la règle SPIR-V 2.16.1
+    if ops0[3] == 1:
+        return spv
     # jumeau depth=1 du type d'image (glslang l'émet déjà pour OpTypeSampledImage) :
     # mêmes opérandes sauf le champ depth (ops[3])
     img1 = None
@@ -158,11 +162,11 @@ def recible_types_image_profondeur(spv):
     ins[insertion:insertion] = nouveaux
     var_ins[1][0] = ptrA1   # la variable est retypée vers le tableau depth=1
     ins.insert(insertion + len(nouveaux), var_ins)
-    # chaînes d'accès (OpAccessChain 65, OpInBoundsAccessChain 60) et chargements basés sur la
+    # chaînes d'accès (OpAccessChain 65, OpInBoundsAccessChain 66) et chargements basés sur la
     # variable : retypés depth=1
     chaines = set()
     for op, ops in ins:
-        if op in (60, 65) and len(ops) >= 3 and ops[2] == cible:
+        if op in (65, 66) and len(ops) >= 3 and ops[2] == cible:
             ops[0] = ptrE1
             chaines.add(ops[1])
     for op, ops in ins:

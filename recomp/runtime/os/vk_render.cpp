@@ -93,6 +93,13 @@ uint64_t rt_stall_cache_ms();
 #include <immintrin.h>     // désentrelacement (AVX2, écritures non temporelles)
 #endif
 #include <thread>
+#ifdef __APPLE__
+#include "vk_retype.h"   // retypage des entrées entières : portée fichier, pas dans l'espace hos::vkr
+#else
+// hors MoltenVK les pilotes de bureau tolèrent la discordance bits à bits ; la chirurgie n'y tourne pas
+inline bool format_entier(VkFormat) { return false; }
+inline int format_entier_signe(VkFormat) { return 0; }
+#endif
 
 namespace hos {
 uint64_t mem_release_part(uint64_t addr, uint64_t size, uint64_t* id);   // memory.cpp : un morceau d'un rendu
@@ -453,6 +460,7 @@ constexpr VkBool32 DARWIN_INT64_ATOMICS = VK_FALSE;
 constexpr VkShaderStageFlags BANK_STAGES[2] = {BANK_ALL_STAGES, BANK_ALL_STAGES};
 #endif
 constexpr uint32_t SAMPLED_TEXTURE_BINDINGS = 7;
+constexpr uint32_t SAMPLED_TOTAL_BINDINGS = SAMPLED_TEXTURE_BINDINGS + 1;   // +1 : miroir profondeur, liaison 9
 constexpr uint32_t STORAGE_IMAGE_BINDINGS[] = {10, 12, 13, 14, 15};
 constexpr uint32_t STORAGE_TEXTURE_BINDINGS = sizeof STORAGE_IMAGE_BINDINGS / sizeof STORAGE_IMAGE_BINDINGS[0];
 
@@ -833,7 +841,7 @@ bool create_layouts() {
     pi.pSetLayouts = sets;
     VKCHK(vkCreatePipelineLayout(g.dev, &pi, nullptr, &g.layout));
     // pools de descripteurs des banques : par emplacement de soumission (new_bank_pool), jeu de textures : unique
-    VkDescriptorPoolSize tps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, (SAMPLED_TEXTURE_BINDINGS + 1) * TEX_MAX},
+    VkDescriptorPoolSize tps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SAMPLED_TOTAL_BINDINGS * TEX_MAX},
                                    {VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_COMPACT},
                                    {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, STORAGE_TEXTURE_BINDINGS * TEX_MAX},
                                    {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
@@ -854,6 +862,12 @@ bool create_layouts() {
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g.smtbuf, &g.smtmem) ||
         vkMapMemory(g.dev, g.smtmem, 0, SAMP_MAX * 4, 0, (void**)&g.smtptr) != VK_SUCCESS) {
         HLOG("vk", "sampler translation table unavailable");
+        // make_buffer peut avoir réussi et la projection échoué : ne pas laisser le couple derrière
+        if (g.smtbuf != VK_NULL_HANDLE) vkDestroyBuffer(g.dev, g.smtbuf, nullptr);
+        if (g.smtmem != VK_NULL_HANDLE) vkFreeMemory(g.dev, g.smtmem, nullptr);
+        g.smtbuf = VK_NULL_HANDLE;
+        g.smtmem = VK_NULL_HANDLE;
+        g.smtptr = nullptr;
         return false;
     }
     memset(g.smtptr, 0, SAMP_MAX * 4);
@@ -1105,7 +1119,7 @@ struct DarwinVkPreflight {
 
     void layout_limits(const VkPhysicalDeviceVulkan12Properties& p) {
         const auto& l = g.props.limits;
-        const uint32_t sampled = (SAMPLED_TEXTURE_BINDINGS + 1) * TEX_MAX;   // +1 : miroir profondeur liaison 9
+        const uint32_t sampled = SAMPLED_TOTAL_BINDINGS * TEX_MAX;
         const uint32_t storage = STORAGE_TEXTURE_BINDINGS * TEX_MAX;
         // The per-pipeline count includes both layouts. A stage only pays for layouts visible to it.
         const uint32_t banks_per_stage = (BANK_STAGES[0] & BANK_STAGES[1]) ? 2 : 1;
@@ -1115,7 +1129,7 @@ struct DarwinVkPreflight {
         limit("bankUniformBuffersPerStage", banks_per_stage * BANK_UBOS, l.maxPerStageDescriptorUniformBuffers);
         limit("bankUniformBuffersPerPipeline", 2 * BANK_UBOS, l.maxDescriptorSetUniformBuffers);
         limit("bankStorageBuffersPerStage", banks_per_stage, l.maxPerStageDescriptorStorageBuffers);
-        limit("bankStorageBuffersPerPipeline", 2, l.maxDescriptorSetStorageBuffers);
+        limit("storageBuffersPerPipeline", 3, l.maxDescriptorSetStorageBuffers);   // banques (2) + table smt (1)
         limit("bankResourcesPerStage", bank_total, l.maxPerStageResources);
         // Apple argument-buffer limit, in addition to the Vulkan update-after-bind report. The sampler
         // array is compact: guest ids (12 bits) translate through the smt table (one storage buffer).
@@ -1135,7 +1149,7 @@ struct DarwinVkPreflight {
         limit("storageBuffersPerStage", banks_per_stage + 1, l.maxPerStageDescriptorStorageBuffers);
         limit("resourcesPerStage", bank_total + sampled + storage + SAMP_COMPACT + 1,
               std::max(l.maxPerStageResources, p.maxPerStageUpdateAfterBindResources));
-        limit("updateAfterBindDescriptorsInAllPools", sampled + storage + SAMP_COMPACT,
+        limit("updateAfterBindDescriptorsInAllPools", sampled + storage + SAMP_COMPACT + 1,   // +1 : table smt (liaison 7)
               p.maxUpdateAfterBindDescriptorsInAllPools);
     }
 
@@ -1756,105 +1770,6 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     ai.memoryTypeIndex = mem_type(hpp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     r = vkAllocateMemory(g.dev, &ai, nullptr, &pb.mem);
     if (r != VK_SUCCESS) {
-#ifdef __APPLE__
-        // Diagnostic d'isolation (RECOMP_IMPORT_DIAG=1), une fois par processus : rejouer l'import en variant un
-        // facteur à la fois, ici même, dans le contexte Vulkan exact de l'échec.
-        static bool diag_fait = false;
-        if (!diag_fait && getenv("RECOMP_IMPORT_DIAG")) {
-            diag_fait = true;
-            auto essai = [&](const char* label, bool importer, bool devaddr, uint64_t taille, const void* memoire) {
-                VkImportMemoryHostPointerInfoEXT imp2{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
-                imp2.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
-                imp2.pHostPointer = const_cast<void*>(memoire);
-                VkMemoryAllocateFlagsInfo maf2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
-                maf2.flags = devaddr ? VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT : 0;
-                if (devaddr) imp2.pNext = &maf2;
-                VkMemoryAllocateInfo ai2{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-                ai2.pNext = importer ? (void*)&imp2 : nullptr;
-                ai2.allocationSize = taille;
-                ai2.memoryTypeIndex = ai.memoryTypeIndex;
-                VkDeviceMemory m2{};
-                VkResult r2 = vkAllocateMemory(g.dev, &ai2, nullptr, &m2);
-                HLOG("vk", "import-diag: %s -> %d", label, (int)r2);
-                if (r2 == VK_SUCCESS) vkFreeMemory(g.dev, m2, nullptr);
-            };
-            essai("plain allocation, no import, 32MB", false, false, 32u << 20, nullptr);
-            essai("same memory, no DEVICE_ADDRESS, 32MB", true, false, 32u << 20, (void*)base);
-            essai("same memory, DEVICE_ADDRESS, 16KB only", true, true, 16u << 10, (void*)base);
-            void* frais = nullptr;
-            if (!posix_memalign(&frais, 16384, 32u << 20)) {
-                memset(frais, 0, 4096);
-                essai("fresh malloc memory, DEVICE_ADDRESS, 32MB", true, true, 32u << 20, frais);
-                free(frais);
-            }
-            essai("same memory again, DEVICE_ADDRESS, 32MB (control)", true, true, 32u << 20, (void*)base);
-            // mémoire anonyme hors de la réserve invitée, même classe qu'un mach_vm_allocate
-            void* mach = mmap(nullptr, 32u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-            if (mach != MAP_FAILED) {
-                memset(mach, 0, 4096);
-                essai("fresh anonymous mmap memory, DEVICE_ADDRESS, 32MB", true, true, 32u << 20, mach);
-            }
-            // une fenêtre jamais engagée ailleurs dans la réserve invitée : l'historique de la fenêtre coupable
-            // (engagements, rendus, madvise) contre les drapeaux de la réservation entière
-            for (uint64_t autre = base + (512ull << 20); autre < base + (1024ull << 20); autre += 64ull << 20) {
-                if (!mprotect((void*)autre, 32u << 20, PROT_READ | PROT_WRITE)) {
-                    memset((void*)autre, 0, 4096);
-                    essai("virgin window elsewhere in the guest reservation", true, true, 32u << 20, (void*)autre);
-                    break;
-                }
-            }
-            // introspection mach_vm_region de la fenêtre coupable contre la mémoire fraîche : quelles entrées
-            // VM le pilote voit-il dans chaque cas ?
-#ifdef __APPLE__
-            auto introspecte = [&](const char* label, uint64_t debut, uint64_t taille) {
-                mach_vm_address_t addr = debut;
-                const mach_vm_address_t fin = debut + taille;
-                int n = 0, trous = 0;
-                uint64_t couvert = 0;
-                while (addr < fin && n < 64) {
-                    mach_vm_size_t sz = 0;
-                    vm_region_extended_info_data_t info;
-                    mach_msg_type_number_t cnt = VM_REGION_EXTENDED_INFO_COUNT;
-                    mach_port_t obj = MACH_PORT_NULL;
-                    kern_return_t kr = mach_vm_region(mach_task_self(), &addr, &sz, VM_REGION_EXTENDED_INFO,
-                                                      (vm_region_info_t)&info, &cnt, &obj);
-                    if (kr != KERN_SUCCESS) { trous++; addr += 0x1000; if (n == 0 && trous == 1) HLOG("vk", "import-diag: %s: hole at 0x%llx", label, (unsigned long long)addr - 0x1000); continue; }
-                    if (n < 10)
-                        HLOG("vk", "import-diag: %s: [0x%llx+0x%llx] prot %d share %d cowpvt %u swap %u resid %u dirty %u refcnt %u depth %u pager %d tag %d",
-                             label, (unsigned long long)addr, (unsigned long long)sz, info.protection, info.share_mode,
-                             info.pages_shared_now_private, info.pages_swapped_out, info.pages_resident, info.pages_dirtied,
-                             info.ref_count, info.shadow_depth, info.external_pager, info.user_tag);
-                    couvert += sz;
-                    addr += sz;
-                    n++;
-                }
-                HLOG("vk", "import-diag: %s: %d entries + %d holes in first bytes, covered 0x%llx/0x%llx", label, n, trous,
-                     (unsigned long long)couvert, (unsigned long long)taille);
-            };
-            introspecte("guilty window", base, 2u << 20);
-            {
-                void* frais2 = mmap(nullptr, 2u << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-                if (frais2 != MAP_FAILED) {
-                    introspecte("fresh mmap", (uint64_t)frais2, 2u << 20);
-                    munmap(frais2, 2u << 20);
-                }
-            }
-            // test décisif : mprotect explicite ici-même, ré-introspection, ré-import
-            {
-                errno = 0;
-                const int mp = mprotect((void*)base, 2u << 20, PROT_READ | PROT_WRITE);
-                HLOG("vk", "import-diag: explicit mprotect RW on window -> %d (errno %d)", mp, mp ? errno : 0);
-                introspecte("window after explicit mprotect", base, 2u << 20);
-                essai("same memory after explicit mprotect, DEVICE_ADDRESS, 32MB", true, true, 32u << 20, (void*)base);
-            }
-            // l'import utilise-t-il l'adresse invitée brute là où l'hôte est décalée de RECOMP_MEM_OFFSET ?
-            essai("base + RECOMP_MEM_OFFSET, DEVICE_ADDRESS, 32MB", true, true, 32u << 20,
-                  (void*)(base + (uint64_t)RECOMP_MEM_OFFSET));
-            essai("base - RECOMP_MEM_OFFSET, DEVICE_ADDRESS, 32MB", true, true, 32u << 20,
-                  (void*)(base - (uint64_t)RECOMP_MEM_OFFSET));
-#endif
-        }
-#endif
         vkDestroyBuffer(g.dev, pb.buf, nullptr);
         return refus("vkAllocateMemory", (int)r);
     }
@@ -2597,11 +2512,12 @@ void wait_serial(uint64_t val, const char* where) {
 // échantillonneur par défaut ; les vraies liaisons les remplacent ensuite.
 void barrier_all();
 VkSampler get_sampler(const nvn::SamplerInfo& s);
-VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory* mem) {
+VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory* mem,
+                    VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM) {
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
     ci.imageType = type;
-    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ci.format = fmt;
     ci.extent = {1, 1, 1};
     ci.mipLevels = 1;
     ci.arrayLayers = layers;
@@ -2632,7 +2548,9 @@ VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory
     ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
     ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.image = img;
-    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    ib.subresourceRange = {fmt == VK_FORMAT_D16_UNORM ? (VkImageAspectFlags)VK_IMAGE_ASPECT_DEPTH_BIT
+                                                      : (VkImageAspectFlags)VK_IMAGE_ASPECT_COLOR_BIT,
+                           0, 1, 0, layers};
     VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
     di.imageMemoryBarrierCount = 1;
     di.pImageMemoryBarriers = &ib;
@@ -2642,16 +2560,37 @@ VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory
     barrier_all();   // effacement ordonné avant tout usage (voir image_to_general)
     return img;
 }
-VkImageView dummy_view(VkImage img, VkImageViewType vt, uint32_t layers) {
+VkImageView dummy_view(VkImage img, VkImageViewType vt, uint32_t layers, VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM) {
     VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     vi.image = img;
     vi.viewType = vt;
-    vi.format = VK_FORMAT_R8G8B8A8_UNORM;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    vi.format = fmt;
+    vi.subresourceRange = {fmt == VK_FORMAT_D16_UNORM ? (VkImageAspectFlags)VK_IMAGE_ASPECT_DEPTH_BIT
+                                                     : (VkImageAspectFlags)VK_IMAGE_ASPECT_COLOR_BIT,
+                           0, 1, 0, layers};
     VkImageView v = VK_NULL_HANDLE;
     vkCreateImageView(g.dev, &vi, nullptr, &v);
     return v;
 }
+// Vues factices conservées : les emplacements du jeu de textures y sont remis quand leur image est
+// détruite (drop_images) — sinon ils garderaient une poignée libérée, lue par tout accès divergent.
+VkImageView g_sv[7] = {};
+VkImageView g_sv_depth = VK_NULL_HANDLE;   // miroir profondeur (liaison 9) : format depth, pas couleur
+// correspondance descripteur ↔ vue : (liaison << 20 | élément) ↔ vue écrite, pour la remise au factice
+std::unordered_map<uint64_t, VkImageView> g_slot_vue;
+std::unordered_map<VkImageView, std::set<uint64_t>> g_vue_slots;
+// vue factice d'une liaison : échantillonnées 0..6 par dimension, miroir 9 en depth, stockage comme le préremplissage
+VkImageView vue_factice(uint32_t binding) {
+    if (binding < 7) return g_sv[binding];
+    if (binding == 9) return g_sv_depth ? g_sv_depth : g_sv[1];
+    if (binding == 10) return g_sv[0];
+    if (binding == 12) return g_sv[4];
+    if (binding == 13) return g_sv[1];
+    if (binding == 14) return g_sv[5];
+    if (binding == 15) return g_sv[2];
+    return g_sv[1];
+}
+
 bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enregistrement
     VkDeviceMemory m1{}, m2{}, m3{}, mc{};
     VkImage i1 = dummy_image(VK_IMAGE_TYPE_1D, 1, false, &m1), i2 = dummy_image(VK_IMAGE_TYPE_2D, 1, false, &m2),
@@ -2666,11 +2605,21 @@ bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
                          dummy_view(i3, VK_IMAGE_VIEW_TYPE_3D, 1),       dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE, 6),
                          dummy_view(i1, VK_IMAGE_VIEW_TYPE_1D_ARRAY, 1), dummy_view(i2, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1),
                          dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6)};
+    // miroir profondeur : une vraie image depth — sample_compare y est conforme, contrairement à une vue couleur
+    VkDeviceMemory md{};
+    VkImage idepth = dummy_image(VK_IMAGE_TYPE_2D, 1, false, &md, VK_FORMAT_D16_UNORM);
+    VkImageView svd = idepth ? dummy_view(idepth, VK_IMAGE_VIEW_TYPE_2D, 1, VK_FORMAT_D16_UNORM) : VK_NULL_HANDLE;
     const VkSampler smp = get_sampler(nvn::SamplerInfo{});
     if (!smp || std::any_of(std::begin(sv), std::end(sv), [](auto v) { return !v; })) {
         HLOG("vk", "dummy sampler or image view unavailable: texture set not prefilled");
         return false;
     }
+    if (!svd) {
+        HLOG("vk", "depth dummy image unavailable: binding 9 prefill falls back to the color dummy");
+        svd = sv[1];
+    }
+    for (int k = 0; k < 7; k++) g_sv[k] = sv[k];
+    g_sv_depth = svd;
     std::vector<VkDescriptorImageInfo> ii(TEX_MAX);
     for (uint32_t k = 0; k < 7; k++) {
         for (auto& x : ii) x = {VK_NULL_HANDLE, sv[k], VK_IMAGE_LAYOUT_GENERAL};
@@ -2682,8 +2631,8 @@ bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
         ws.pImageInfo = ii.data();
         vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
     }
-    // miroir profondeur (liaison 9) : même contenu factice que la 2D (liaison 1)
-    for (auto& x : ii) x = {VK_NULL_HANDLE, sv[1], VK_IMAGE_LAYOUT_GENERAL};
+    // miroir profondeur (liaison 9) : contenu factice au format depth — conforme pour sample_compare
+    for (auto& x : ii) x = {VK_NULL_HANDLE, svd, VK_IMAGE_LAYOUT_GENERAL};
     {
         VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         ws.dstSet = g.texset;
@@ -2715,7 +2664,7 @@ bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
     ws.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     ws.pImageInfo = si.data();
     vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
-    HLOG("vk", "texture set prefilled: %u slots × 12 arrays + %u dummy samplers", TEX_MAX, SAMP_COMPACT);
+    HLOG("vk", "texture set prefilled: %u slots × 13 arrays + %u dummy samplers", TEX_MAX, SAMP_COMPACT);
     g.smp_slot[(uint64_t)smp] = 0;   // les échantillonneurs de paramètres par défaut aboutissent à l'emplacement 0
     return true;
 }
@@ -3014,6 +2963,25 @@ void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const 
     lie_tombe(binding, element);   // cache des liaisons : ce descripteur change
     static const bool groupe = getenv("RECOMP_TEX_WRITE_BATCH") != nullptr;
     g.tex_writes++;
+    // correspondance vue ↔ emplacements : à la destruction d'une image, les emplacements qui la montrent
+    // sont remis au factice au lieu de garder une poignée libérée (begin_frame, dead_images)
+    if (binding < 16) {
+        const uint64_t sk = ((uint64_t)binding << 20) | element;
+        auto pit = g_slot_vue.find(sk);
+        if (pit != g_slot_vue.end() && pit->second != ii.imageView) {
+            auto vit = g_vue_slots.find(pit->second);
+            if (vit != g_vue_slots.end()) {
+                vit->second.erase(sk);
+                if (vit->second.empty()) g_vue_slots.erase(vit);
+            }
+        }
+        if (ii.imageView) {
+            if (pit == g_slot_vue.end() || pit->second != ii.imageView) g_vue_slots[ii.imageView].insert(sk);
+            g_slot_vue[sk] = ii.imageView;
+        } else {
+            g_slot_vue.erase(sk);
+        }
+    }
     g.tex_pending.push_back({binding, element, type, ii});
     if (!groupe) flush_tex_writes();
 }
@@ -3187,6 +3155,27 @@ void begin_frame() {
         for (size_t i = 0; i < g.dead_images.size();) {
             if (g.dead_images[i].first > done) { i++; continue; }
             Image& im = g.dead_images[i].second;
+            // les emplacements du jeu de textures qui montrent encore ces vues sont d'abord remis au
+            // factice : une poignée libérée dans le tableau de descripteurs serait une lecture d'un
+            // MTLTexture détruit pour tout accès divergent (nullDescriptor est indisponible ici)
+            {
+                std::set<VkImageView> mortes;
+                for (auto& [k, v] : im.views) if (v) mortes.insert(v);
+                for (auto& [k, v] : im.sviews) if (v) mortes.insert(v);
+                if (im.view) mortes.insert(im.view);
+                for (VkImageView v : mortes) {
+                    auto vit = g_vue_slots.find(v);
+                    if (vit == g_vue_slots.end()) continue;
+                    const std::set<uint64_t> trous = vit->second;   // copie : tex_write remodifie les tables
+                    g_vue_slots.erase(vit);
+                    for (uint64_t sk : trous) {
+                        const uint32_t b = (uint32_t)(sk >> 20), e = (uint32_t)(sk & 0xfffff);
+                        g_slot_vue.erase(sk);
+                        tex_write(b, e, b >= 10 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+                                  {VK_NULL_HANDLE, vue_factice(b), VK_IMAGE_LAYOUT_GENERAL});
+                    }
+                }
+            }
             for (auto& [k, v] : im.views)
                 if (v && v != im.view) vkDestroyImageView(g.dev, v, nullptr);
             for (auto& [k, v] : im.sviews)
@@ -5015,7 +5004,22 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                 tex_write(8, slot, VK_DESCRIPTOR_TYPE_SAMPLER, {smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
                 return slot;
             };
-            g.smtptr[sid] = emplace();
+            const uint32_t slot = emplace();
+            if (g.smtptr[sid] != slot) {
+                if (g.smtptr[sid] != 0) {
+                    // réécriture d'un emplacement vivant : les images déjà soumises lisent la traduction
+                    // à leur exécution, pas à leur enregistrement — publier tout de suite leur ferait
+                    // utiliser le nouvel échantillonneur rétroactivement (correct seulement pour les
+                    // dessins postérieurs). Jamais observé en pratique (0 réécriture sur les amorçages
+                    // instrumentés), mais la seule publication correcte hors de la file de commandes
+                    // passe par le silence du GPU ; l'attente est bornée et rarissime.
+                    static int nvid = 0;
+                    if (nvid++ < 4)
+                        HLOG("vk", "sampler slot %u rewritten while frames are in flight: draining the GPU before publishing", sid);
+                    vkDeviceWaitIdle(g.dev);
+                }
+                g.smtptr[sid] = slot;
+            }
         }
     }
 }
@@ -5223,6 +5227,10 @@ ShaderMod* get_shader(const std::string& hash) {
              contract == SpirvContract::NeedsInt64Atomics ? "SPIR-V Int64Atomics is not enabled"
              : contract == SpirvContract::MissingBankGuard ?
                "constant banks without pushed sizes (rebuild the shader cache with shaders/shaderc.py)"
+             : contract == SpirvContract::StaleSamplerAbi ?
+               "SMP indexes without the smt translation table (rebuild the shader cache)"
+             : contract == SpirvContract::StaleDepthImageAbi ?
+               "depth=1 image type without the T2DSH mirror (rebuild the shader cache)"
              : "malformed SPIR-V word stream");
         return nullptr;
     }
@@ -5799,13 +5807,6 @@ VkPipeline fs_library(ShaderMod* fs) {
 // module sert plusieurs dispositions, aucune déclaration statique ne convient : on retype les entrées des
 // emplacements entiers en uvec4, à la volée, par variante de module gardée en mémoire. La donnée est strictement
 // identique (bits de la conversion entière), et les bitcasts en aval restent exacts.
-#ifdef __APPLE__
-#include "vk_retype.h"
-#else
-// hors MoltenVK les pilotes de bureau tolèrent la discordance bits à bits ; la chirurgie n'y tourne pas
-inline bool format_entier(VkFormat) { return false; }
-inline int format_entier_signe(VkFormat) { return 0; }
-#endif
 // variante retypée d'un module de sommets, gardée par (empreinte, emplacements entiers signés ou non)
 #ifdef __APPLE__
 std::map<std::pair<std::string, std::vector<uint32_t>>, VkShaderModule> g_variantes_entieres;
@@ -5820,6 +5821,11 @@ VkShaderModule module_entiers(ShaderMod* vs, const std::vector<uint32_t>& locs_n
     std::ifstream f(cache_dir() + vs->hash + ".spv", std::ios::binary);
     if (f) {
         std::vector<char> code((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        // les mêmes transformations que le module de base (get_shader) : la variante ne doit pas
+        // réintroduire ce qui en a été retiré
+        if (!g.quad_control) spirv_sans_quad_control(code);
+        static const bool sans_nan = getenv("RECOMP_NAN_MINMAX") != nullptr;
+        if (sans_nan) spirv_minmax_nan(code);
         std::vector<char> variante = retype_entrees_entieres(code, std::set<uint32_t>(locs_ns.begin(), locs_ns.end()),
                                                              std::set<uint32_t>(locs_sg.begin(), locs_sg.end()));
         if (!variante.empty()) {
@@ -5828,6 +5834,11 @@ VkShaderModule module_entiers(ShaderMod* vs, const std::vector<uint32_t>& locs_n
             ci.pCode = (const uint32_t*)variante.data();
             Blocage bl;
             if (vkCreateShaderModule(g.dev, &ci, nullptr, &mod) != VK_SUCCESS) mod = VK_NULL_HANDLE;
+        } else {
+            static int nrefus = 0;
+            if (nrefus++ < 10)
+                HLOG("vk", "vertex shader %s: integer-input retype refused (unsupported IR shape) — attribute types may mismatch",
+                     vs->hash.c_str());
         }
     }
     static int dits = 0;
@@ -8117,7 +8128,9 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             }
             if (!entiers_ns.empty() || !entiers_sg.empty()) {
                 std::sort(entiers_ns.begin(), entiers_ns.end());
+                entiers_ns.erase(std::unique(entiers_ns.begin(), entiers_ns.end()), entiers_ns.end());
                 std::sort(entiers_sg.begin(), entiers_sg.end());
+                entiers_sg.erase(std::unique(entiers_sg.begin(), entiers_sg.end()), entiers_sg.end());
                 if (VkShaderModule variante = module_entiers(vs, entiers_ns, entiers_sg)) stg[0].module = variante;
             }
         }
@@ -8210,11 +8223,13 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         // voie pipeline complet (pas de bibliothèques — toute la compilation se fait ici) : au-delà de 50 ms c'est
         // une saccade visible au premier usage ; notée comme lent_au_premier_usage le fait pour les bibliothèques,
         // couverture qui manquait à la mesure de l'item 1 (les compilations complètes étaient invisibles)
-        if (!(g.gpl && fs) && pipe) {
+        // lent ou non, réussi ou non : la saccade existe même quand la compilation échoue — pas de
+        // condition sur pipe ; numérotation d'image 1-base, cohérente avec le journal RECOMP_PIPE_TIMING
+        if (!(g.gpl && fs)) {
             static int lents = 0;
             if (pipe_ms > 50 && lents++ < 40)
                 HLOG("vk", "full pipeline '%s' (vertex %s) compiled at first use in %.0f ms (frame %llu)", prog.label.c_str(),
-                     vs->hash.c_str(), pipe_ms, (unsigned long long)g.cur_frame);
+                     vs->hash.c_str(), pipe_ms, (unsigned long long)g.cur_frame + 1);
         }
         if (!pipe) {
             std::string attrs;
@@ -8336,6 +8351,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         for (int bank : sm->banks) {
             if (nb[si] >= NBQ) break;
             VkDescriptorBufferInfo bi{g.ring, 0, 256};
+            bool ubo_ok = false;   // banque invitée résolue : sinon sa taille reste nulle (zéros, pas de lecture hors plage)
             if (bank == 2) {
                 // banque 2 (établie sur les lectures des shaders et les liaisons du jeu) :
                 //   0x020 + 8k : 32 poignées combinées (BindTextures)   0x120 + 8k : images (BindImages)
@@ -8389,7 +8405,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 // recalculant un shader de sommets sur les données du jeu (k + 2 lisait les matrices
                 // dans le mauvais tampon : positions nulles, aucune géométrie)
                 auto& u = s.ubo[nvst][bank - 3];
-                bank_from_guest(u.addr, u.size, &bi);
+                ubo_ok = bank_from_guest(u.addr, u.size, &bi);
                 if (g.dbg && g.dbg_dump && nvst == 1 && mem_valid(u.addr, 96)) {   // RECOMP_DBG_TEX_DUMP : constantes
                     const uint32_t* w = (const uint32_t*)GPTR(u.addr);
                     char b[320];
@@ -8419,8 +8435,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             if (bank < BANK_UBOS) {
                 if (bank == 2) stg[bank] = 0x680 / 4;
                 else if (bank == 0x18) stg[bank] = 0x100 / 4;
-                else if (bank >= 3 && bank - 3 < 32 && s.ubo[nvst][bank - 3].addr)
-                    stg[bank] = (uint32_t)std::min<uint64_t>(s.ubo[nvst][bank - 3].size / 4, 16384);
+                else if (bank >= 3 && bank - 3 < 32 && s.ubo[nvst][bank - 3].addr && ubo_ok)
+                    stg[bank] = (uint32_t)((std::min<uint64_t>(s.ubo[nvst][bank - 3].size, bi.range) + 3) / 4);
             }
             banques[si][nb[si]] = bank;
             infos[si][nb[si]++] = bi;
@@ -8480,7 +8496,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     g.banques_faits += (repris[0] ? 0 : 1) + (repris[1] ? 0 : 1);
     VkDescriptorSet all[3] = {sets[0], sets[1], g.texset};
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all, 0, nullptr);
-    vkCmdPushConstants(g.cb, g.layout, VK_SHADER_STAGE_ALL_GRAPHICS, 0, BANK_SIZES_BYTES, szs);
+    vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     dtm.mark();   // 4 : descripteurs
     // ---- tampons de sommets (chaque flux une fois par dessin : plusieurs attributs lisent souvent le même)
     // RECOMP_VB_VRAM : sommets lus par ce dessin (bornes des index, ou first + count), base_vertex compris
@@ -8791,6 +8807,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     for (size_t k = 0; k < cs->banks.size(); k++) {
         int bank = cs->banks[k];
         VkDescriptorBufferInfo bi{g.ring, 0, 256};
+        bool ubo_ok = false;   // banque invitée résolue : sinon sa taille reste nulle (zéros, pas de lecture hors plage)
         if (bank == 0) {
             // 0x000-0x5ff : banque 0 de NVN ; 0x600-0xfff : table de traduction de la mémoire globale
             // (glsl.py, GTAB) : nombre de pools, puis en 0x610 + 32 k : base invitée, adresse Vulkan, taille
@@ -8863,13 +8880,13 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
             bi = {g.ring, off, B0};
         } else if (bank >= 3 && bank - 3 < 32 && s.ubo[5][bank - 3].addr) {
             auto& u = s.ubo[5][bank - 3];
-            bank_from_guest(u.addr, u.size, &bi);
+            ubo_ok = bank_from_guest(u.addr, u.size, &bi);
         }
         infos[k] = bi;
         if (bank < BANK_UBOS) {
             if (bank == 0) szs[bank] = 0x1000 / 4;   // banque pilote : entièrement établie par le runtime
-            else if (bank >= 3 && bank - 3 < 32 && s.ubo[5][bank - 3].addr)
-                szs[bank] = (uint32_t)std::min<uint64_t>(s.ubo[5][bank - 3].size / 4, 16384);
+            else if (bank >= 3 && bank - 3 < 32 && s.ubo[5][bank - 3].addr && ubo_ok)
+                szs[bank] = (uint32_t)((std::min<uint64_t>(s.ubo[5][bank - 3].size, bi.range) + 3) / 4);
         }
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
@@ -8884,7 +8901,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     note_shader(cs);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set, 0, nullptr);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 2, 1, &g.texset, 0, nullptr);
-    vkCmdPushConstants(g.cb, g.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, BANK_SIZES_BYTES, szs);
+    vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     std::string mk;
     if (g.checkpoints) {
         char b[256];

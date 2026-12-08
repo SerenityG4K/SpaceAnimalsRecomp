@@ -1627,7 +1627,12 @@ class Emitter:
             if os.environ.get("RECOMP_SHADER_SMEM_WORDS"):
                 smem = int(os.environ["RECOMP_SHADER_SMEM_WORDS"])
             elif getattr(self.st, "smem_bytes", 0):
-                smem = min(8192, (self.st.smem_bytes + 3) // 4)
+                # tronquer en silence compilerait un tableau plus petit que ce que le shader attend :
+                # un comportement indéfini sans le moindre signal — mieux vaut marquer le shader non pris
+                # en charge que laisser passer un dépassement de mémoire de groupe
+                if self.st.smem_bytes > 32768:
+                    raise Unsupported(f"shared memory {self.st.smem_bytes} bytes over the Apple ceiling of 32768")
+                smem = (self.st.smem_bytes + 3) // 4
             else:
                 smem = 8192
             L.append(f"shared uint SMEM[{max(1, smem)}];")

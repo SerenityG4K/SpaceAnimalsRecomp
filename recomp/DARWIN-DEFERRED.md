@@ -73,7 +73,8 @@ parse lines matching `\[vkcap\s*\] \{`).
 `robustImageAccess2` reports `have:1` on MoltenVK 1.4.2 (unlike `robustBufferAccess2`,
 which stays unrequested — constant-bank out-of-range reads are bounded shader-side since
 commit b1d6dd0). Re-enabled in the rb2 feature chain (vk_render.cpp): preflight row is now
-`need:1, have:1, REQUIRED_PASS`, device creation green, full darwin suite 112/112. Metal
+`need:1, have:1, REQUIRED_PASS`, device creation green, full darwin suite 124/124
+(1 environment-dependent skip). Metal
 textures already zero-fill/discard most out-of-range accesses natively, so no measurable
 overhead is expected; confirm with frame-time traces during frame verification and
 re-open here if a cost shows.
@@ -103,9 +104,11 @@ Correction of two false claims in the original writeup (found in adversarial rev
 `RECOMP_SHADER_SMEM_WORDS` remains as a diagnostic override only. The default is
 correct on every platform, so regeneration cannot silently regress — the earlier
 interim design (flat 8192 passed by hand at regeneration time) did exactly that once.
-Distribution across the 21 SMEM-using compute shaders: 40 B to 16 KB exact, instead of
-a flat 32 KB each — a large threadgroup-occupancy win on top of correctness. Warm-up
-failures **0**, zero skipped compute draws in gameplay boots (measured 2026-12-08).
+Distribution across the 21 SMEM-using compute shaders: 20 sized exactly (10 to 4096
+words, 40 B to 16 KB) plus one (`3bdc1e234b1c408d`) at the 8192-word fallback because its
+`.ctl` section declares no size — instead of a flat 32 KB each. A large
+threadgroup-occupancy win on top of correctness. Warm-up failures **0**, zero skipped
+compute draws in gameplay boots (measured 2026-12-08).
 
 ## 5. sampler2DShadow over a shared texture2D array — RESOLVED 2026-12-08 (T2DSH mirror)
 
@@ -135,10 +138,15 @@ multi-channel `sample()` the way the original writeup claimed.
   for compares and `array<texture2d<float>> T2D` for colour.
 - **Verified 2026-12-08**: all 256 shadow-using shaders in the 2380-spv cache retarget
   clean; zero depth=1 T2D contamination; zero duplicate image types. Boot: 0 pipeline
-  failures, 0 skipped draws, 0 `[mvk-error]` lines; pipelines.cache holds 119
-  `texture2d` T2D arrays vs 21 `depth2d` T2DSH arrays, 333 valid `sample_compare`
-  calls, **zero float4 splats**; intro/gameplay frame captures render correct colour
-  (blue thrusters, orange nebula, green UI) where the collapse had flattened them.
+  failures, 0 skipped draws, 0 `[mvk-error]` lines; pipelines.cache embedded MSL holds
+  22 `depth2d` T2DSH array declarations and 349 `sample_compare` calls, with zero
+  depth-typed T2D arrays and **zero float4 splats**. Caveat on visual evidence: no
+  close-up capture of a shadowed character (Pepper/James) exists from after `4b87147` —
+  the cited intro/gameplay frames (blue thrusters, orange nebula, green UI) use
+  unshadowed `texture2d` shaders that were never collapsed, so they prove the boot is
+  clean, not that fur albedo recovered. The strongest direct evidence is a distant
+  3-ship `rt_3009` frame with intact blue Arwing wing stripes; a close-up shadowed-character
+  capture remains on the frame-verification list.
 
 ## 6. Vertex attribute type mismatch on integer formats — RESOLVED 2026-12-07
 
@@ -148,7 +156,7 @@ windshield glass, fur, standard character materials). The translators declare al
 vertex inputs as `vec4` float and consume integer data through `floatBitsToUint`,
 a bit-transparency design valid on NVN/desktop Vulkan but rejected under MoltenVK:
 spirv-cross forwards integer host formats as type hints and Metal hard-validates
-type families (uint input cannot read a UInt8 attribute).
+type families (a float shader input cannot be fed by a UInt8 attribute).
 
 - **Fix (final, commit 92c30d5, replacing the broken first design)**: `vk_retype.h`
   rewrites the vertex shader SPIR-V at pipeline creation. Each input variable at an
