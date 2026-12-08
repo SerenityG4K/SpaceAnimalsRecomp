@@ -617,6 +617,9 @@ bool load_device_fns() {
 }
 
 void imports_init();   // tampon de retour des calculs et journal du budget des imports (défini plus bas)
+#ifdef __APPLE__
+bool init_dummy_descriptors();
+#endif
 uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
     for (uint32_t i = 0; i < g.memprops.memoryTypeCount; i++)
         if ((bits & (1u << i)) && (g.memprops.memoryTypes[i].propertyFlags & want) == want) return i;
@@ -1306,7 +1309,12 @@ bool init(HWND hwnd) {
     VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
     REQUEST_FEATURE(dcc, depthClipControl, g.depth_clip_control);
     VkPhysicalDeviceRobustness2FeaturesEXT rb2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+#ifdef __APPLE__
+    // Darwin requires real fallback resources; no descriptor is deliberately null.
+    REQUEST_FEATURE(rb2, nullDescriptor, VK_FALSE);
+#else
     REQUEST_FEATURE(rb2, nullDescriptor, VK_TRUE);
+#endif
     // Lectures hors plage bornées à la plage du descripteur et renvoyant 0, comme LDC sur une banque
     // constante du matériel. Sans cela (robustesse v1), une lecture au-delà d'un petit tampon uniforme
     // renvoyait le contenu suivant du pool importé : borne de boucle aberrante (cinématique, boucle à
@@ -1544,6 +1552,10 @@ bool init(HWND hwnd) {
     g.slot = Vk::NSLOT - 1;   // le premier enregistrement prend l'emplacement 0
     imports_init();
     g.cb = g.slots[0].cb, g.ring = g.slots[0].ring, g.ringptr = g.slots[0].ringptr;
+#ifdef __APPLE__
+    // Require the complete texture set before any guest draw can reference it.
+    if (hwnd && !init_dummy_descriptors()) return false;
+#endif
     // diagnostics qui relisent l'état du GPU juste après chaque soumission : soumissions synchrones
     g.async = !getenv("RECOMP_SYNC_SUBMIT") && !getenv("RECOMP_SYNC_FROM") && !getenv("RECOMP_GPU_DIAG") &&
               !getenv("RECOMP_DRAW_WATCH");
@@ -2443,14 +2455,22 @@ VkImage dummy_image(VkImageType type, uint32_t layers, bool cube, VkDeviceMemory
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-    if (vkAllocateMemory(g.dev, &ai, nullptr, mem) != VK_SUCCESS) return VK_NULL_HANDLE;
-    vkBindImageMemory(g.dev, img, *mem, 0);
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.dev, &ai, nullptr, mem) != VK_SUCCESS) {
+        vkDestroyImage(g.dev, img, nullptr);
+        return VK_NULL_HANDLE;
+    }
+    if (vkBindImageMemory(g.dev, img, *mem, 0) != VK_SUCCESS) {
+        vkDestroyImage(g.dev, img, nullptr);
+        vkFreeMemory(g.dev, *mem, nullptr);
+        return VK_NULL_HANDLE;
+    }
     // UNDEFINED → GENERAL puis noir transparent
     VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
     ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
     ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
     ib.image = img;
     ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
     VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
@@ -2472,14 +2492,13 @@ VkImageView dummy_view(VkImage img, VkImageViewType vt, uint32_t layers) {
     vkCreateImageView(g.dev, &vi, nullptr, &v);
     return v;
 }
-void fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enregistrement
-    g.dummies = true;
-    VkDeviceMemory m1, m2, m3, mc;
+bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enregistrement
+    VkDeviceMemory m1{}, m2{}, m3{}, mc{};
     VkImage i1 = dummy_image(VK_IMAGE_TYPE_1D, 1, false, &m1), i2 = dummy_image(VK_IMAGE_TYPE_2D, 1, false, &m2),
             i3 = dummy_image(VK_IMAGE_TYPE_3D, 1, false, &m3), ic = dummy_image(VK_IMAGE_TYPE_2D, 6, true, &mc);
     if (!i1 || !i2 || !i3 || !ic) {
         HLOG("vk", "dummy images impossible: texture set not prefilled");
-        return;
+        return false;
     }
     barrier_all();
     // échantillonnées (0 1D, 1 2D, 2 3D, 3 Cube, 4 1DArray, 5 2DArray, 6 CubeArray)
@@ -2487,9 +2506,13 @@ void fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
                          dummy_view(i3, VK_IMAGE_VIEW_TYPE_3D, 1),       dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE, 6),
                          dummy_view(i1, VK_IMAGE_VIEW_TYPE_1D_ARRAY, 1), dummy_view(i2, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1),
                          dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6)};
+    const VkSampler smp = get_sampler(nvn::SamplerInfo{});
+    if (!smp || std::any_of(std::begin(sv), std::end(sv), [](auto v) { return !v; })) {
+        HLOG("vk", "dummy sampler or image view unavailable: texture set not prefilled");
+        return false;
+    }
     std::vector<VkDescriptorImageInfo> ii(TEX_MAX);
     for (uint32_t k = 0; k < 7; k++) {
-        if (!sv[k]) continue;
         for (auto& x : ii) x = {VK_NULL_HANDLE, sv[k], VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         ws.dstSet = g.texset;
@@ -2502,7 +2525,6 @@ void fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
     // stockage (10 1D, 12 1DArray, 13 2D, 14 2DArray, 15 3D)
     struct { uint32_t b; VkImageView v; } st[] = {{10, sv[0]}, {12, sv[4]}, {13, sv[1]}, {14, sv[5]}, {15, sv[2]}};
     for (auto& s : st) {
-        if (!s.v) continue;
         for (auto& x : ii) x = {VK_NULL_HANDLE, s.v, VK_IMAGE_LAYOUT_GENERAL};
         VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         ws.dstSet = g.texset;
@@ -2513,7 +2535,6 @@ void fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
         vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
     }
     // échantillonneurs (8)
-    VkSampler smp = get_sampler(nvn::SamplerInfo{});
     std::vector<VkDescriptorImageInfo> si(SAMP_MAX, VkDescriptorImageInfo{smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
     VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     ws.dstSet = g.texset;
@@ -2523,7 +2544,25 @@ void fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
     ws.pImageInfo = si.data();
     vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
     HLOG("vk", "texture set prefilled: %u slots × 12 arrays + %u dummy samplers", TEX_MAX, SAMP_MAX);
+    return true;
 }
+
+#ifdef __APPLE__
+bool init_dummy_descriptors() {
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    VKCHK(vkBeginCommandBuffer(g.cb, &bi));
+    if (!fill_dummy_descriptors()) return false;
+    VKCHK(vkEndCommandBuffer(g.cb));
+    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &g.cb;
+    VKCHK(vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE));
+    VKCHK(vkDeviceWaitIdle(g.dev));
+    g.dummies = true;
+    return true;
+}
+#endif
 
 // ================================================================ commandes
 // Nouvel enregistrement : emplacement suivant, réutilisé quand le GPU a fini sa soumission précédente.
@@ -3018,7 +3057,12 @@ void begin_frame() {
     barrier_all();
     if (vbv_actif()) vbw_copier();   // RECOMP_VB_VRAM : morceaux demandés, avant tout dessin
     ft_start();   // RECOMP_PERF : temps GPU de l'image (après la barrière : le travail précédent est fini)
-    if (!g.dummies) fill_dummy_descriptors();
+#ifndef __APPLE__
+    if (!g.dummies) {
+        g.dummies = true;
+        fill_dummy_descriptors();
+    }
+#endif
 }
 
 // Pools de descripteurs des banques (jeux 0 / 1) : chaîne par emplacement, allongée à l'épuisement.
@@ -4764,6 +4808,8 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                      si.min_lod, si.max_lod, si.lod_bias, si.max_aniso, si.border[0], si.border[1], si.border[2], si.border[3]);
         }
         VkSampler smp = get_sampler(have_s ? si : nvn::SamplerInfo{});
+        if (!smp) smp = get_sampler(nvn::SamplerInfo{});
+        if (!smp) return;   // No valid sampler; never write a null sampler into the set.
         auto& w = g.samp_written[sid];
         if (w != (uint64_t)smp) {
             {
@@ -7968,6 +8014,20 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     static const char* const watch = getenv("RECOMP_DRAW_WATCH");
     static const bool dbg_ssbo = getenv("RECOMP_DBG_SSBO") != nullptr;
     const bool surveille = watch && fs && fs->hash == watch;   // dessin surveillé : blocs et jeu des fragments neufs
+    if (dbg_ssbo && surveille && !g.dbgbuf) {
+        if (!make_buffer(65536, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+                         &g.dbgbuf, &g.dbgmem) ||
+            vkMapMemory(g.dev, g.dbgmem, 0, VK_WHOLE_SIZE, 0, (void**)&g.dbgptr) != VK_SUCCESS) {
+            if (g.dbgbuf) vkDestroyBuffer(g.dev, g.dbgbuf, nullptr);
+            if (g.dbgmem) vkFreeMemory(g.dev, g.dbgmem, nullptr);
+            g.dbgbuf = VK_NULL_HANDLE;
+            g.dbgmem = VK_NULL_HANDLE;
+            skip("shader debug buffer unavailable", prog.label);
+            return;
+        }
+        memset(g.dbgptr, 0, 65536);
+    }
     VkDescriptorSet sets[2] = {};
     VkDescriptorBufferInfo infos[2][NBQ];
     int banques[2][NBQ];
@@ -8109,12 +8169,6 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     if (dbg_ssbo && surveille) {
         // RECOMP_DBG_SSBO (avec RECOMP_DRAW_WATCH) : tampon de débogage inscriptible en jeu 1, liaison 31,
         // pour un shader modifié à la main qui y range des valeurs de registres (lues après chaque image)
-        if (!g.dbgbuf) {
-            make_buffer(65536, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                        &g.dbgbuf, &g.dbgmem);
-            vkMapMemory(g.dev, g.dbgmem, 0, VK_WHOLE_SIZE, 0, (void**)&g.dbgptr);
-            memset(g.dbgptr, 0, 65536);
-        }
         dbg_info = {g.dbgbuf, 0, 65536};
         VkWriteDescriptorSet& w = writes[nw++];
         w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};

@@ -43,6 +43,9 @@ class DarwinVulkanPreflightTest(unittest.TestCase):
         self.assertEqual(features["shaderBufferInt64Atomics"]["need"], 0)
         self.assertEqual(features["shaderInt64"]["need"], 1)
         self.assertEqual(features["bufferDeviceAddress"]["need"], 1)
+        self.assertEqual(features["nullDescriptor"]["need"], 0)
+        self.assertEqual(features["robustBufferAccess2"]["need"], 1)
+        self.assertEqual(features["robustImageAccess2"]["need"], 1)
         self.assertTrue(any(r["kind"] == "limit" and r["name"] == "samplersPerStage"
                             for r in records))
         failures = [r for r in records if r.get("status") == "FAIL" and r["kind"] != "result"]
