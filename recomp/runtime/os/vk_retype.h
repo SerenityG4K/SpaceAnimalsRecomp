@@ -18,6 +18,7 @@
 //
 // Renvoie un module vide si la structure ne s'y prête pas (le pipeline échouera comme avant).
 #pragma once
+#include "vk_spirv_scan.h"
 #include <vulkan/vulkan.h>
 #include <cstdint>
 #include <cstring>
@@ -130,29 +131,30 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
     // référence d'une cible par autre chose qu'OpEntryPoint (15), OpName (5), OpDecorate (71),
     // OpLoad (61) ou OpAccessChain (65) : OpInBoundsAccessChain (66), OpPtrAccessChain (67),
     // OpInBoundsPtrAccessChain (70), OpCopyObject (83) ou toute autre forme — refus, la cohérence
-    // des types ne serait pas garantie
+    // des types ne serait pas garantie. La scrutation suit la grammaire SPIR-V (vk_spirv_scan.h,
+    // générée) : seules les positions d'opérandes qui sont réellement des références d'identifiants
+    // sont examinées — les littéraux (index d'extraction, composantes de shuffle, poids de branche,
+    // paramètres de modes, masques) ne peuvent plus faire refuser un module par collision
+    // numérique, et les instructions sans type/identifiant résultat (OpReturnValue 254,
+    // OpCopyMemorySized 64, OpAtomicStore 228, OpGroupDecorate 74...) sont scrutées depuis leur
+    // premier opérande au lieu d'être ratées par un décalage fixe.
     for (const Ins& x : ins) {
         if (x.op == 15 || x.op == 5 || x.op == 71 || x.op == 61 || x.op == 65 || x.op == 59) continue;
-        if (op_type_ou_constante(x.op)) continue;   // les littéraux ne sont pas des références :
-                                                    // leur valeur peut égaler numériquement un id cible
-        // autres porteurs de littéraux sans aucune référence de variable : OpMemberDecorate (72 —
-        // membre et décoration sont des littéraux, la cible un type), et les chaînes de débogage
-        // (OpString 2, OpSource 3, OpSourceExtension 4 — texte en mots littéraux)
-        if (x.op == 72 || x.op == 2 || x.op == 3 || x.op == 4) continue;
-        // type et identifiant résultat ne sont jamais des usages ; OpStore (62) et OpCopyMemory (63)
-        // n'en ont pas — leurs références commencent au premier opérande. OpExtInst (12) porte un
-        // littéral (le numéro d'instruction) en quatrième position, que la scrutation saute.
-        const size_t debut = (x.op == 62 || x.op == 63) ? 0 : 2;
-        for (size_t a = debut; a < x.ops.size(); a++) {
-            if (x.op == 12 && a == 3) continue;
-            if (cibles.count(x.ops[a])) return {};
-        }
+        bool touche = false;
+        spirv_pour_chaque_idref(x.op, x.ops.data(), x.ops.size(), [&](uint32_t id) {
+            if (cibles.count(id)) touche = true;
+        });
+        if (touche) return {};
     }
     // types à créer, dans l'ordre interne de dépendance — seulement ceux dont une liste a besoin :
     // un module purement signé n'a pas à encombrer le flux de types non signés morts
     uint32_t nid = borne;
     auto frais = [&]() { return nid++; };
-    const bool besoin_ns = !locs_ns.empty(), besoin_sg = !locs_sg.empty();
+    // seules les cibles effectivement retypées justifient les types nouveaux : un emplacement
+    // entier sans variable correspondante (ou non vec4 — refusé plus haut) ne doit pas encombrer
+    // le flux de types morts
+    bool besoin_ns = false, besoin_sg = false;
+    for (auto& [v, sg] : cibles) (sg ? besoin_sg : besoin_ns) = true;
     bool uint32_neuf = false, vec4uint_neuf = false, int32_neuf = false, vec4int_neuf = false;
     if (besoin_ns) {
         uint32_neuf = !uint32_t_id;
@@ -235,12 +237,15 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
             if ((x.op == 65 || x.op == 66 || x.op == 67 || x.op == 70) && x.ops.size() >= 3 && chaine_signe.count(x.ops[2]))
                 return {};
         // le résultat d'une chaîne retypée ne doit servir qu'à OpLoad (les noms et décorations de
-        // débogage sont sans effet) : toute autre consommation laisserait des types incohérents
+        // débogage sont sans effet) : toute autre consommation laisserait des types incohérents.
+        // Même scrutation grammaticale que pour les cibles.
         for (const Ins& x : ins) {
-            if (x.op == 61 || x.op == 5 || x.op == 71 || op_type_ou_constante(x.op)) continue;
-            const size_t debut = (x.op == 62 || x.op == 63) ? 0 : 2;
-            for (size_t a = debut; a < x.ops.size(); a++)
-                if (chaine_signe.count(x.ops[a])) return {};
+            if (x.op == 61 || x.op == 5 || x.op == 71) continue;
+            bool touche = false;
+            spirv_pour_chaque_idref(x.op, x.ops.data(), x.ops.size(), [&](uint32_t id) {
+                if (chaine_signe.count(id)) touche = true;
+            });
+            if (touche) return {};
         }
     }
     // retypage en place : variables, chaînes d'accès, chargements. Chaque chargement retypé reçoit un

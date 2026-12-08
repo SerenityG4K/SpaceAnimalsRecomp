@@ -429,3 +429,123 @@ void main() {
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def synth_module(extra_insns, cible=100):
+    """Hand-assembled minimal module: float32/vec4 types, one Location-5 input variable (id 100),
+    one load of it, plus caller-supplied instructions. Ids are small and controlled so numeric
+    collisions between literals and the target id can be arranged exactly."""
+    insns = [
+        (17, [1]),                          # OpCapability Shader
+        (14, [0, 1]),                       # OpMemoryModel Logical GLSL450
+        (15, [0, 20, 0x6e69616d, cible]),   # OpEntryPoint Vertex %20 "main" — interface %cible
+        (71, [cible, 30, 5]),               # OpDecorate %cible Location 5
+        (22, [10, 32]),                     # OpTypeFloat %10 32
+        (23, [11, 10, 4]),                  # OpTypeVector %11 %10 4
+        (32, [12, 1, 11]),                  # OpTypePointer %12 Input %11
+        (43, [10, 50, 0x3F800000]),         # OpConstant %10 %50 1.0
+        (59, [12, cible, 1]),               # OpVariable %12 %cible Input
+        (61, [11, 60, cible]),              # OpLoad %11 %60 %cible
+    ]
+    insns.extend(extra_insns)
+    words = [0x07230203, 0x00010600, 0, 200, 0]
+    return reassemble_spv(words, insns)
+
+
+class RetypeScanGrammarTest(unittest.TestCase):
+    """The operand scan must follow the SPIR-V grammar (vk_spirv_scan.h, generated): literal
+    positions never count as references (no false refusals), and instructions without a result
+    type/id pair are scanned from their first operand (no missed foreign references)."""
+
+    @classmethod
+    def setUpClass(cls):
+        build_harness()
+
+    def _run(self, spv, tmp):
+        return run_retype(spv, [5], [], tmp)
+
+    def test_composite_extract_literal_index_is_not_a_reference(self):
+        """OpCompositeExtract indexes are literals: an index numerically equal to the target
+        variable id must NOT refuse the surgery (previously a false positive)."""
+        spv = synth_module([
+            (81, [10, 61, 60, 100, 0]),   # extract scalar from load — literal indexes 100, 0
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on a literal collision: " + err)
+
+    def test_vector_shuffle_components_are_not_references(self):
+        spv = synth_module([
+            (79, [11, 62, 60, 60, 100, 1, 2, 3]),   # shuffle components include literal 100
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on shuffle-component collision: " + err)
+
+    def test_branch_weights_are_not_references(self):
+        spv = synth_module([
+            (250, [60, 70, 71, 100, 200]),   # OpBranchConditional with literal weights 100, 200
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on branch-weight collision: " + err)
+
+    def test_switch_case_literals_are_not_references(self):
+        spv = synth_module([
+            (251, [60, 70, 100, 71, 2, 72]),   # OpSwitch — case literal 100, labels 70/71/72
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on switch-literal collision: " + err)
+
+    def test_returnvalue_referencing_target_refuses(self):
+        """OpReturnValue has no result type/id: its FIRST operand is the reference. The fixed
+        offset scan missed it entirely — a foreign use went through and types were corrupted."""
+        spv = synth_module([
+            (254, [100]),   # OpReturnValue %cible — foreign use of the retyped variable
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertFalse(out, "surgery accepted a module whose cible is returned — type corruption")
+
+    def test_copymemorysized_targeting_cible_refuses(self):
+        """OpCopyMemorySized (64) is not OpCopyMemory (63): the old debut rule scanned from operand
+        2 and missed target/source at operands 0/1."""
+        spv = synth_module([
+            (64, [100, 60, 55]),   # copy into the cible — foreign write, must refuse
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertFalse(out, "surgery accepted a foreign OpCopyMemorySized into the cible")
+
+    def test_phi_referencing_cible_still_refuses(self):
+        """Positive control: genuine foreign references must keep refusing."""
+        spv = synth_module([
+            (245, [11, 63, 100, 70]),   # OpPhi input pair references the cible
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertFalse(out, "surgery accepted a phi consuming the cible")
+
+    def test_extinst_instruction_number_is_not_a_reference(self):
+        """OpExtInst operand 3 is the literal instruction number — collision must not refuse.
+        (This one was already exempted by hand; the grammar table keeps it exact.)"""
+        spv = synth_module([
+            (11, [90, 0x474c534c]),       # OpExtInstImport %90 "GLSL" (loose bytes — scan only)
+            (12, [10, 64, 90, 100, 50]),  # OpExtInst — instruction number 100, operand %50
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on extinst-number collision: " + err)
+
+    def test_execution_mode_literal_params_are_not_references(self):
+        """OpExecutionMode trailing params are literals determined by the mode — a param word
+        numerically equal to the cible must not refuse. Mode 33 (OutputLineWidth) takes one
+        literal."""
+        spv = synth_module([
+            (16, [20, 26, 100]),   # OpExecutionMode %20 OutputVertices 100 — literal param
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on execution-mode param collision: " + err)
+

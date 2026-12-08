@@ -63,16 +63,16 @@ PUSH_BLOCK = ("layout(push_constant, scalar) uniform CBS { layout(offset = 0) ui
 class ConstantBankGuardEmissionTest(unittest.TestCase):
     def test_immediate_read_is_clamped_and_zero_selected(self):
         e = emitter()
-        self.assertEqual(e.cb(5, "12u"), "(12u < cbsz5 ? cb0_5.d[min(12u, cbszm5)] : 0u)")
+        self.assertEqual(e.cb(5, "12u"), "((12u) < cbsz5 ? cb0_5.d[min((12u), cbszm5)] : 0u)")
 
     def test_dynamic_read_is_clamped_and_zero_selected(self):
         e = emitter()
         self.assertEqual(e.cb(24, "((UR4 + 256u) >> 2)"),
-                         "(((UR4 + 256u) >> 2) < cbsz24 ? cb0_24.d[min(((UR4 + 256u) >> 2), cbszm24)] : 0u)")
+                         "((((UR4 + 256u) >> 2)) < cbsz24 ? cb0_24.d[min((((UR4 + 256u) >> 2)), cbszm24)] : 0u)")
 
     def test_fragment_reads_the_fragment_sizes(self):
         e = emitter("frag")
-        self.assertEqual(e.cb(7, "8u"), "(8u < cbsz7 ? cb1_7.d[min(8u, cbszm7)] : 0u)")
+        self.assertEqual(e.cb(7, "8u"), "((8u) < cbsz7 ? cb1_7.d[min((8u), cbszm7)] : 0u)")
 
     def test_embedded_bank1_constants_stay_unguarded(self):
         e = emitter(cb1=b"\x01\x02\x03\x04" * 4)

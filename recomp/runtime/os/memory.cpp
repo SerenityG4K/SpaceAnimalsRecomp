@@ -1622,11 +1622,13 @@ bool mem_commit(uint64_t addr, uint64_t size) {
     // Les permissions se règlent à la page hôte (16 Ko sur Apple Silicon) ; g_engage garde la
     // granularité canonique de 4 Ko pour mem_valid et les services Horizon.
     const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+    // Le verrou couvre le mprotect, comme dans mem_ensure : les engagements concurrents ne doivent
+    // pas s'intercaler entre la protection et la comptabilité.
+    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
     if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
         HLOG("mem", "commit failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
         return false;
     }
-    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
     engage_ajouter(a, b);
     return true;
 }

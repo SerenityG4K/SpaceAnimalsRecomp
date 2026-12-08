@@ -136,6 +136,80 @@ int main() {
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([exe], check=True, timeout=5)
 
+    def test_spirv_admission_depth_image_abi_binding_types(self):
+        # StaleDepthImageAbi must follow the binding's own type chain (OpVariable -> OpTypePointer
+        # -> OpTypeRuntimeArray/OpTypeArray -> OpTypeImage), not the mere presence of a depth=1
+        # image: glslang always emits one for the shadow OpTypeSampledImage, even when binding 9
+        # was never retargeted. Cases: correct mirror, unretargeted mirror, dual-depth corruption,
+        # depth-2D image without mirror, and arrayed depth image (future shapes must pass).
+        cxx, flags = darwin_runtime_compile_flags()
+        probe = r"""
+#include "spirv_contract.h"
+#include <cassert>
+#include <vector>
+using hos::vkr::SpirvContract;
+using hos::vkr::check_spirv_contract;
+static void emit(std::vector<uint32_t>& w, uint32_t op, std::vector<uint32_t> ops) {
+    w.push_back(((uint32_t)ops.size() + 1) << 16 | op);
+    for (uint32_t x : ops) w.push_back(x);
+}
+// Layout mirrors the real corpus: variable -> pointer -> runtime array -> image.
+// ids: image types 100 (depth per param), ptr 200, array 300, variable 400/401, extra image 500.
+static std::vector<uint32_t> build(int b1depth, int b9depth, bool with_b9, bool extra_depth2d, bool extra_arrayed) {
+    std::vector<uint32_t> w = {0x07230203, 0x00010600, 0, 0, 0};
+    emit(w, 25, {100, 3, 1, (uint32_t)b1depth, 0, 0, 1, 0});   // OpTypeImage 2D depth=b1depth non-arrayed
+    emit(w, 29, {300, 100});                                  // runtime array of it
+    emit(w, 32, {200, 0, 300});                               // pointer (uniform storage class value irrelevant here)
+    emit(w, 59, {200, 400, 0});                               // variable 400 (UniformConstant : les textures)
+    emit(w, 71, {400, 34, 2});                                // set 2
+    emit(w, 71, {400, 33, 1});                                // binding 1
+    if (with_b9) {
+        emit(w, 25, {101, 3, 1, (uint32_t)b9depth, 0, 0, 1, 0});
+        emit(w, 29, {301, 101});
+        emit(w, 32, {201, 0, 301});
+        emit(w, 59, {201, 401, 0});
+        emit(w, 71, {401, 34, 2});
+        emit(w, 71, {401, 33, 9});
+    }
+    if (extra_depth2d)
+        emit(w, 25, {500, 3, 1, 1, (uint32_t)extra_arrayed, 0, 1, 0});   // depth=1 image, arrayed per param
+    return w;
+}
+int main() {
+    {   // correct: binding1 depth=0, binding9 depth=1 — the retargeted mirror
+        auto w = build(0, 1, true, false, false);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::Compatible);
+    }
+    {   // unretargeted: binding9 still depth=0 (a depth=1 wrapper type exists regardless) — reject
+        auto w = build(0, 0, true, true, false);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleDepthImageAbi);
+    }
+    {   // dual-depth corruption: binding1 depth=1 — reject
+        auto w = build(1, 1, true, false, false);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleDepthImageAbi);
+    }
+    {   // pre-mirror artifact: depth-2D simple image, no binding 9 at all — reject
+        auto w = build(0, 0, false, true, false);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleDepthImageAbi);
+    }
+    {   // future shapes: arrayed depth image without binding 9 — not this contract's target
+        auto w = build(0, 0, false, true, true);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::Compatible);
+    }
+    {   // no shadow sampling at all: binding1 depth=0 alone — compatible
+        auto w = build(0, 0, false, false, false);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::Compatible);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="recomp-spirv-depth-") as scratch:
+            exe = os.path.join(scratch, "probe")
+            cmd = [cxx, *flags, "-I" + os.path.join(build.RUNTIME, "os"), "-x", "c++", "-", "-o", exe]
+            result = subprocess.run(cmd, input=probe, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([exe], check=True, timeout=5)
+
+
 
 if __name__ == "__main__":
     unittest.main()

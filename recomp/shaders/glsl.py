@@ -113,7 +113,7 @@ class Emitter:
         # au-delà, zéro comme LDC sur la console. OpSelect évalue ses deux opérandes : c'est le min() qui
         # garde le chargement dans la plage du descripteur, pas la sélection. Taille nulle (banque absente) :
         # chargement du mot 0 du descripteur toujours écrit, sélection de zéro.
-        return f"({off_expr} < cbsz{bank} ? cb{self.sidx}_{bank}.d[min({off_expr}, cbszm{bank})] : 0u)"
+        return f"(({off_expr}) < cbsz{bank} ? cb{self.sidx}_{bank}.d[min(({off_expr}), cbszm{bank})] : 0u)"
 
     def cbw(self, c: CBuf, extra=0):
         if c.ubank is not None:
@@ -1630,8 +1630,11 @@ class Emitter:
                 # tronquer en silence compilerait un tableau plus petit que ce que le shader attend :
                 # un comportement indéfini sans le moindre signal — mieux vaut marquer le shader non pris
                 # en charge que laisser passer un dépassement de mémoire de groupe
-                if self.st.smem_bytes > 32768:
-                    raise Unsupported(f"shared memory {self.st.smem_bytes} bytes over the Apple ceiling of 32768")
+                # 32768 est le plafond des GPU Apple et le minimum garanti par Vulkan ; les pilotes de
+                # bureau en offrent souvent 48 Ko — RECOMP_SHADER_SMEM_CAP relève le plafond pour ces cibles.
+                smem_cap = int(os.environ.get("RECOMP_SHADER_SMEM_CAP", "32768"))
+                if self.st.smem_bytes > smem_cap:
+                    raise Unsupported(f"shared memory {self.st.smem_bytes} bytes over the target ceiling of {smem_cap}")
                 smem = (self.st.smem_bytes + 3) // 4
             else:
                 smem = 8192

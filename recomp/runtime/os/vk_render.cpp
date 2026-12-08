@@ -34,9 +34,6 @@
 #include <vulkan/vulkan.h>
 typedef void* HWND;
 #ifdef __APPLE__
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#include <mach/vm_region.h>
 // Only for windowless precompilation, which runs before the SDL event loop.
 HMODULE load_darwin_vulkan_for_precompile() {
     for (const char* path : {"vulkan.framework/vulkan", "libvulkan.1.dylib",
@@ -359,6 +356,14 @@ struct Vk {
     VkBuffer smtbuf = VK_NULL_HANDLE;
     VkDeviceMemory smtmem = VK_NULL_HANDLE;
     uint32_t* smtptr = nullptr;   // 4096 mots, un par identifiant du jeu ; zéro = non attribué → défaut
+    bool smt_once[4096] = {};   // SAMP_MAX (déclaré plus bas) : identifiant déjà publié ; sa réécriture exige l'ordre du GPU
+    // Réécritures différées (sid → emplacement compact). Une réécriture en cours d'image n'est pas publiée tout de
+    // suite : les dessins déjà enregistrés liraient la nouvelle traduction à leur exécution. Soumettre et vider au
+    // milieu de l'image coupe le passage de rendu en cours (end_render dans submit_locked) et faisait planter le jeu
+    // (amorçage instrumenté, génération de mipmaps à ≈ 94 s) ; la publication est donc différée à la fin de l'image,
+    // après la fin GPU de sa dernière soumission — les dessins de l'image qui suivent la réécriture dans la même image
+    // utilisent l'ancienne traduction (imperceptible : deux réécritures par amorçage, en chargement).
+    std::vector<std::pair<uint32_t, uint32_t>> smt_differe;
     std::unordered_map<uint64_t, uint32_t> smp_slot;   // objet VkSampler → emplacement compact
     uint32_t smp_next = 1;
     // écritures du jeu de textures en attente : faites en un seul appel à la soumission (voir tex_write)
@@ -428,6 +433,11 @@ struct Vk {
     // imports de pools libérés par le jeu : détruits quand le GPU a passé la soumission notée (begin_frame)
     std::vector<std::pair<uint64_t, PoolBuf>> dead_pools;
     std::vector<std::pair<uint64_t, Image>> dead_images;   // images de ces pools, détruites de même
+    // phase 2 de la retraite : leurs emplacements du jeu de textures ont été remis au factice et la
+    // réécriture publiée ; la destruction attend la fin de tout le travail soumis avant cette publication
+    // (des dessins divergents pouvaient encore lire les vues — une poignée libérée lue par le GPU est
+    // une faute sur Metal, nullDescriptor étant indisponible)
+    std::vector<std::pair<uint64_t, Image>> dead_zombie;
     uint64_t images_freed = 0;                             // journal : images détruites
     // images dont aucun objet texture du jeu n'est vivant (refs = 0), dans l'ordre où elles le sont devenues :
     // gardées pour un réemploi par adresse, détruites au-delà de UNREF_CAP octets
@@ -1990,6 +2000,10 @@ uint64_t ring_take(uint64_t n) {
 // de 64 Ko au plus, décalage multiple de minUniformBufferOffsetAlignment. Adresse mal alignée (NVN aligne
 // ses tampons uniformes sur 256 octets, cas non observé) : instantané dans l'anneau.
 bool bank_from_guest(uint64_t addr, uint64_t size, VkDescriptorBufferInfo* bi) {
+    if (size & 3) {   // taille non multiple de 4 : les octets de queue sont inaccessibles (borne en mots) — journaliser pour mesurer si le cas existe
+        static int nq = 0;
+        if (nq++ < 6) HLOG("vk", "uniform buffer size not a multiple of 4 (%llu): tail bytes read as zero", (unsigned long long)size);
+    }
     size = std::min<uint64_t>(std::max<uint64_t>(size, 16), g.ubo_max);
     VkBuffer b;
     uint64_t o;
@@ -3157,8 +3171,25 @@ void begin_frame() {
     g.slot = (g.slot + 1) % Vk::NSLOT;
     Vk::Slot& s = g.slots[g.slot];
     if (s.serial) wait_serial(s.serial, "reuse of a slot");
-    if (!g.dead_images.empty()) {   // images des pools libérés (pools_released) que le GPU n'utilise plus
+    if (!g.dead_zombie.empty()) {   // phase 2 : vues remises au factice et publiées — destruction sans danger
         const uint64_t done = gpu_done_serial();
+        for (size_t i = 0; i < g.dead_zombie.size();) {
+            if (g.dead_zombie[i].first > done) { i++; continue; }
+            Image& im = g.dead_zombie[i].second;
+            for (auto& [k, v] : im.views)
+                if (v && v != im.view) vkDestroyImageView(g.dev, v, nullptr);
+            for (auto& [k, v] : im.sviews)
+                if (v) vkDestroyImageView(g.dev, v, nullptr);
+            if (im.view) vkDestroyImageView(g.dev, im.view, nullptr);
+            if (im.img) vkDestroyImage(g.dev, im.img, nullptr);
+            if (im.bloc >= 0) vram_rendre(im.bloc, im.moff, im.mtaille);
+            else if (im.mem) vkFreeMemory(g.dev, im.mem, nullptr);
+            g.dead_zombie.erase(g.dead_zombie.begin() + i);
+        }
+    }
+    if (!g.dead_images.empty()) {   // phase 1 : les emplacements montrant ces vues sont remis au factice
+        const uint64_t done = gpu_done_serial();
+        const size_t zombies_avant = g.dead_zombie.size();
         for (size_t i = 0; i < g.dead_images.size();) {
             if (g.dead_images[i].first > done) { i++; continue; }
             Image& im = g.dead_images[i].second;
@@ -3183,15 +3214,20 @@ void begin_frame() {
                     }
                 }
             }
-            for (auto& [k, v] : im.views)
-                if (v && v != im.view) vkDestroyImageView(g.dev, v, nullptr);
-            for (auto& [k, v] : im.sviews)
-                if (v) vkDestroyImageView(g.dev, v, nullptr);
-            if (im.view) vkDestroyImageView(g.dev, im.view, nullptr);
-            if (im.img) vkDestroyImage(g.dev, im.img, nullptr);
-            if (im.bloc >= 0) vram_rendre(im.bloc, im.moff, im.mtaille);
-            else if (im.mem) vkFreeMemory(g.dev, im.mem, nullptr);
+            // La destruction n'est pas sûre ici : en lot (RECOMP_TEX_WRITE_BATCH) la réécriture n'est
+            // que mise en file, et des soumissions faites depuis la mise à mort (ou l'enregistrement en
+            // cours) peuvent encore lire ces vues par un accès divergent. L'image passe en phase 2 ;
+            // sa destruction attendra la fin de tout le travail soumis avant la publication effective.
+            g.dead_zombie.emplace_back(0, std::move(im));
             g.dead_images.erase(g.dead_images.begin() + i);
+        }
+        if (g.dead_zombie.size() > zombies_avant) {
+            flush_tex_writes();   // publie les réécritures sur l'hôte avant de noter la soumission
+            // Tout travail soumis après ce point lit les vues factices ; celui soumis avant (et
+            // l'enregistrement en cours, soumis plus tard avec des dessins déjà traduits) peut encore
+            // viser les anciennes. La destruction attend donc la fin de la dernière soumission faite.
+            const uint64_t retire = g.submitted + (g.recording ? 1 : 0);
+            for (size_t z = zombies_avant; z < g.dead_zombie.size(); z++) g.dead_zombie[z].first = retire;
         }
     }
     if (!g.dead_pools.empty()) {   // imports de pools libérés (pools_released) que le GPU n'utilise plus
@@ -5013,19 +5049,32 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
             };
             const uint32_t slot = emplace();
             if (g.smtptr[sid] != slot) {
-                if (g.smtptr[sid] != 0) {
-                    // réécriture d'un emplacement vivant : les images déjà soumises lisent la traduction
-                    // à leur exécution, pas à leur enregistrement — publier tout de suite leur ferait
-                    // utiliser le nouvel échantillonneur rétroactivement (correct seulement pour les
-                    // dessins postérieurs). Jamais observé en pratique (0 réécriture sur les amorçages
-                    // instrumentés), mais la seule publication correcte hors de la file de commandes
-                    // passe par le silence du GPU ; l'attente est bornée et rarissime.
+                // Réécriture d'une traduction vivante : les dessins lisent smt à leur exécution, pas à
+                // leur enregistrement — la publier tout de suite changerait la traduction des dessins
+                // déjà enregistrés dans l'enregistrement en cours. La soumission+vidage au milieu de
+                // l'image (première version de ce correctif) coupait le passage de rendu en cours dans
+                // submit_locked et faisait planter le jeu à la génération de mipmaps (amorçage
+                // instrumenté, ≈ 94 s, violation d'accès invité à 0x8). La publication est donc différée
+                // à la fin de l'image (present) : la fin GPU de la dernière soumission de l'image couvre
+                // tous les dessins enregistrés avant la réécriture, la traduction nouvelle est alors
+                // sans danger pour eux. L'emplacement 0 n'est pas « vierge » : c'est l'échantillonneur
+                // par défaut, vivant lui aussi — la première publication est suivie par smt_once, la
+                // seule distinction correcte (elle est immédiate : aucun dessin antérieur n'utilise cet
+                // identifiant, sa première liaison en est la cause). En différé, smtptr garde l'ancienne
+                // valeur et la comparaison ci-dessus se redéclenche à chaque liaison : l'entrée en file
+                // est simplement remplacée, dernière valeur gagnante.
+                if (g.smt_once[sid]) {
                     static int nvid = 0;
                     if (nvid++ < 4)
-                        HLOG("vk", "sampler slot %u rewritten while frames are in flight: draining the GPU before publishing", sid);
-                    vkDeviceWaitIdle(g.dev);
+                        HLOG("vk", "sampler slot %u rewritten while frames are in flight: publication deferred to end of frame", sid);
+                    bool trouve = false;
+                    for (auto& d : g.smt_differe)
+                        if (d.first == sid) { d.second = slot; trouve = true; break; }
+                    if (!trouve) g.smt_differe.emplace_back(sid, slot);
+                } else {
+                    g.smtptr[sid] = slot;
                 }
-                g.smtptr[sid] = slot;
+                g.smt_once[sid] = true;
             }
         }
     }
@@ -5785,13 +5834,13 @@ void lent_au_premier_usage(const char* etage, const std::string& hash, std::chro
              (unsigned long long)g.cur_frame);
 }
 
-VkPipeline vs_library(ShaderMod* vs, VkPolygonMode mode) {
+VkPipeline vs_library(ShaderMod* vs, VkShaderModule mod, VkPolygonMode mode) {
     const bool neg_one = !nvn::g_depth_zero_one;
-    const uint64_t key = vs_library_key(vs->mod, mode, neg_one);
+    const uint64_t key = vs_library_key(mod, mode, neg_one);
     auto it = g.lib_vs.find(key);
     if (it != g.lib_vs.end()) return it->second;
     const auto t_creation = std::chrono::steady_clock::now();
-    VkPipeline p = create_vs_library(vs->mod, mode, neg_one);
+    VkPipeline p = create_vs_library(mod, mode, neg_one);
     g.lib_vs[key] = p;
     lent_au_premier_usage("vertex", vs->hash, t_creation);
     if (g.libs_on_demand++ < 20 && !g.libs_sur_demande)
@@ -5862,7 +5911,7 @@ VkShaderModule module_entiers(ShaderMod* vs, const std::vector<uint32_t>& locs_n
 #endif
 // Pipeline d'un dessin par bibliothèques : entrées de sommets et sortie (sans shader, rapides à créer, gardées par
 // contenu), puis liaison rapide des quatre bibliothèques (gardée par quadruplet).
-VkPipeline gpl_pipeline(ShaderMod* vs, ShaderMod* fs, const VkPipelineVertexInputStateCreateInfo& vi, VkPrimitiveTopology tp,
+VkPipeline gpl_pipeline(ShaderMod* vs, VkShaderModule mod_vs, ShaderMod* fs, const VkPipelineVertexInputStateCreateInfo& vi, VkPrimitiveTopology tp,
                         VkPolygonMode pm, const VkPipelineColorBlendStateCreateInfo& cbs, const VkPipelineRenderingCreateInfo& pri,
                         bool a2c) {
     // RECOMP_PIPE_TIMING=1 : durée de chaque partie (entrées, sortie, liaison) des 200 premiers pipelines
@@ -5903,7 +5952,9 @@ VkPipeline gpl_pipeline(ShaderMod* vs, ShaderMod* fs, const VkPipelineVertexInpu
         }
     }
     lap(t_vi);
-    libs[1] = vs_library(vs, pm);
+    // mod_vs : module effectivement lié — la variante retypée pour entrées entières quand elle
+    // existe (le retypage vaut pour toutes les voies, pas seulement le pipeline complet)
+    libs[1] = vs_library(vs, mod_vs, pm);
     libs[2] = fs_library(fs);
     t = hr::now();
     {   // sortie : formats des cibles, mélange, masques d'écriture, alpha → couverture
@@ -8223,7 +8274,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         const auto t_pipe = std::chrono::steady_clock::now();
         {
             Blocage bl;
-            if (g.gpl && fs) pipe = gpl_pipeline(vs, fs, vi, ia.topology, rs.polygonMode, cbs, pri, ms.alphaToCoverageEnable);
+            if (g.gpl && fs) pipe = gpl_pipeline(vs, stg[0].module, fs, vi, ia.topology, rs.polygonMode, cbs, pri, ms.alphaToCoverageEnable);
             else if (vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
         }
         const double pipe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count();
@@ -8447,7 +8498,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 if (bank == 2) stg[bank] = 0x680 / 4;
                 else if (bank == 0x18) stg[bank] = 0x100 / 4;
                 else if (bank >= 3 && bank - 3 < 32 && s.ubo[nvst][bank - 3].addr && ubo_ok)
-                    stg[bank] = (uint32_t)((std::min<uint64_t>(s.ubo[nvst][bank - 3].size, bi.range) + 3) / 4);
+                    stg[bank] = (uint32_t)(std::min<uint64_t>(s.ubo[nvst][bank - 3].size, bi.range) / 4);   // plancher : l'arrondi supérieur lisait jusqu'à 3 octets après la fin du tampon
             }
             banques[si][nb[si]] = bank;
             infos[si][nb[si]++] = bi;
@@ -8897,7 +8948,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
         if (bank < BANK_UBOS) {
             if (bank == 0) szs[bank] = 0x1000 / 4;   // banque pilote : entièrement établie par le runtime
             else if (bank >= 3 && bank - 3 < 32 && s.ubo[5][bank - 3].addr && ubo_ok)
-                szs[bank] = (uint32_t)((std::min<uint64_t>(s.ubo[5][bank - 3].size, bi.range) + 3) / 4);
+                szs[bank] = (uint32_t)(std::min<uint64_t>(s.ubo[5][bank - 3].size, bi.range) / 4);   // plancher : voir le chemin des dessins
         }
         VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         w.dstSet = set;
@@ -9742,6 +9793,19 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     auto t_sub = std::chrono::steady_clock::now();
     g.cur_frame = frame;
     const uint64_t serial = submit_cb("presentation", have ? sl.sem_acq : VK_NULL_HANDLE, done_sem);
+    // Publications différées des traductions d'échantillonneurs réécrites en cours d'image (bind_samp_id).
+    // La soumission qui vient d'être faite est la dernière de l'image : sur une file en ordre, attendre sa
+    // fin couvre tous les dessins enregistrés avant les réécritures — la nouvelle traduction ne peut plus
+    // les atteindre. Sans réécriture (le cas universel), rien n'est attendu ni publié.
+    if (!g.smt_differe.empty()) {
+        wait_serial(serial, "sampler rewrite publication");
+        static int npub = 0;
+        if (npub++ < 4)
+            HLOG("vk", "frame %llu: %zu deferred sampler publication(s) applied after GPU drain",
+                 (unsigned long long)frame, g.smt_differe.size());
+        for (const auto& d : g.smt_differe) g.smtptr[d.first] = d.second;
+        g.smt_differe.clear();
+    }
     double d_sub = ms_since(t_sub);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;
