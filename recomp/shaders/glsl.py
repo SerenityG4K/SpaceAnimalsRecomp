@@ -1617,11 +1617,20 @@ class Emitter:
                 if f"fout{rt}" in self.uses:
                     L.append(f"layout(location = {rt}) out vec4 fout{rt};")
         if "shared" in self.uses:
-            # RECOMP_SHADER_SMEM_WORDS : taille du tableau de mémoire partagée. 12288 mots (48 Ko) couvre le maximum
-            # de la console ; les GPU Apple plafonnent la mémoire de groupe à 32 Ko (8192 mots) — les shaders qui en
-            # demandent plus ne peuvent pas mieux fonctionner sur ce matériel (accès bornés par la robustesse).
-            smem = int(os.environ.get("RECOMP_SHADER_SMEM_WORDS", "12288"))
-            L.append(f"shared uint SMEM[{smem}];")
+            # Taille exacte déclarée par le shader dans sa section de contrôle (.ctl+0x64, octets) : c'est
+            # ce que le pilote de la console alloue, les accès ne la dépassent jamais sur le matériel
+            # d'origine. Maximum observé dans les 2440 shaders vidés : 16 Ko — la moitié du plafond de 32 Ko
+            # des GPU Apple (8192 mots). Sans déclaration (un seul shader du corpus), repli au plafond Apple.
+            # RECOMP_SHADER_SMEM_WORDS impose une taille fixe (diagnostic). Note : ni robustBufferAccess ni
+            # robustImageAccess2 ne couvrent la mémoire de groupe — un dépassement serait un comportement
+            # indéfini, d'où la taille exacte plutôt qu'un maximum « robuste » qui n'existe pas.
+            if os.environ.get("RECOMP_SHADER_SMEM_WORDS"):
+                smem = int(os.environ["RECOMP_SHADER_SMEM_WORDS"])
+            elif getattr(self.st, "smem_bytes", 0):
+                smem = min(8192, (self.st.smem_bytes + 3) // 4)
+            else:
+                smem = 8192
+            L.append(f"shared uint SMEM[{max(1, smem)}];")
         if "prmt" in self.uses:
             L.append("uint prmt(uint a, uint s, uint b) { uint r = 0u; for (uint k = 0u; k < 4u; k++) {"
                      " uint n = (s >> (4u * k)) & 15u; uint idx = n & 7u; uint w = idx < 4u ? a : b;"

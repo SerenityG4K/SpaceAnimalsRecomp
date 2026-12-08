@@ -1568,8 +1568,22 @@ void mem_init() {
 #ifdef __APPLE__
     // La réserve par mmap anonyme, comme sous Linux, et non mach_vm_map : les fenêtres d'une réserve
     // MEMORY_OBJECT_NULL ne peuvent pas être importées par Metal (newBufferWithBytesNoCopy renvoie nil,
-    // vkAllocateMemory -2), alors que la mémoire mmap anonyme s'importe. MAP_FIXED ici est sans danger :
-    // la plage est libre à cet instant (panic sinon, comme avant).
+    // vkAllocateMemory -2), alors que la mémoire mmap anonyme s'importe.
+    // MAP_FIXED remplace silencieusement les mappages existants (Darwin n'a pas de MAP_FIXED_NOREPLACE) :
+    // l'occupation de la fenêtre est sondée d'abord, sinon la panic de garde ne pouvait plus jamais
+    // se déclencher — régression attestée par test_reservation_refuses_to_replace_occupied_host_memory.
+    {
+        mach_vm_address_t sonde = (mach_vm_address_t)(uintptr_t)hote_pointeur(AS_BASE);
+        mach_vm_size_t taille = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t nb = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        const kern_return_t kr = mach_vm_region(mach_task_self(), &sonde, &taille, VM_REGION_BASIC_INFO_64,
+                                                (vm_region_info_t)&info, &nb, &obj);
+        if (kr == KERN_SUCCESS && sonde < (mach_vm_address_t)(uintptr_t)hote_pointeur(AS_END))
+            panic("cannot reserve the guest address space [0x%llx, 0x%llx) (occupied at 0x%llx)",
+                  (unsigned long long)AS_BASE, (unsigned long long)AS_END, (unsigned long long)sonde);
+    }
     void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
     if (p != hote_pointeur(AS_BASE)) {

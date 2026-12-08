@@ -8202,11 +8202,20 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             if (g.gpl && fs) pipe = gpl_pipeline(vs, fs, vi, ia.topology, rs.polygonMode, cbs, pri, ms.alphaToCoverageEnable);
             else if (vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
         }
+        const double pipe_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count();
         static const bool pipe_timing = getenv("RECOMP_PIPE_TIMING") != nullptr;
         if (pipe_timing)
             HLOG("pipe", "frame %llu: pipeline %s ('%s') in %.2f ms", (unsigned long long)g.cur_frame + 1,
-                 g.gpl && fs ? "from libraries" : "full", prog.label.c_str(),
-                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_pipe).count());
+                 g.gpl && fs ? "from libraries" : "full", prog.label.c_str(), pipe_ms);
+        // voie pipeline complet (pas de bibliothèques — toute la compilation se fait ici) : au-delà de 50 ms c'est
+        // une saccade visible au premier usage ; notée comme lent_au_premier_usage le fait pour les bibliothèques,
+        // couverture qui manquait à la mesure de l'item 1 (les compilations complètes étaient invisibles)
+        if (!(g.gpl && fs) && pipe) {
+            static int lents = 0;
+            if (pipe_ms > 50 && lents++ < 40)
+                HLOG("vk", "full pipeline '%s' (vertex %s) compiled at first use in %.0f ms (frame %llu)", prog.label.c_str(),
+                     vs->hash.c_str(), pipe_ms, (unsigned long long)g.cur_frame);
+        }
         if (!pipe) {
             std::string attrs;
             for (const VkVertexInputAttributeDescription& a : va) {
