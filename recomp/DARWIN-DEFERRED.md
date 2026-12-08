@@ -22,8 +22,20 @@ parse lines matching `\[vkcap\s*\] \{`).
   2. Persist a `VkPipelineCache` across runs if warmup cost is the pain.
   3. Re-check newer MoltenVK releases for GPL support (Metal binary archives map
      to it in principle); upgrade the pinned brew dependency if it lands.
-- **Verify**: preflight row flips to `have:1`/`REQUIRED_PASS`, or frame-time
-  traces show no compile stalls after warmup; document whichever candidate was chosen.
+- **Measured 2026-12-07** (Apple Silicon, MoltenVK 1.4.2, after the compute-shader
+  inventory grew to 120): warm-up preparation takes **4.3 s** with the on-disk
+  `VkPipelineCache` loaded (16.5 MB) and **4.5 s** with an empty cache; the
+  first-ever cold compile (no Metal system cache either) took 15.7 s. The cache
+  file is written atomically at close and after boot compilation (`pcache_write`)
+  and reloads correctly (`pipeline cache: loaded (16.5 MB)`). During a 25 s
+  title-sequence boot **zero** first-use compilation events exceeded the 50 ms
+  stall threshold (`lent_au_premier_usage` silent; no `compiled in game` lines).
+- **Resolution**: candidates 1+2 both implemented and verified — warm-up covers
+  the pipelines real gameplay needs and the persistent cache works, so GPL would
+  only shave the one-time warm-up cost, not remove in-game stalls (there are
+  none). Candidate 3 remains open as upstream-watch: re-check GPL when the pinned
+  MoltenVK is upgraded. **Closed as resolved-by-measurement**; re-open if frame
+  traces ever show `prepared at first use` stalls in gameplay.
 
 ## 2. shaderQuadControl (+ shaderMaximalReconvergence) — DEGRADED
 
@@ -55,3 +67,44 @@ commit b1d6dd0). Re-enabled in the rb2 feature chain (vk_render.cpp): preflight 
 textures already zero-fill/discard most out-of-range accesses natively, so no measurable
 overhead is expected; confirm with frame-time traces during frame verification and
 re-open here if a cost shows.
+
+## 4. Compute shared memory above Apple's 32 KB threadgroup limit — RESOLVED 2026-12-07
+
+The translator emits compute shared memory as a worst-case static array sized to the
+console maximum (`shared uint SMEM[12288]`, 48 KB). Apple GPUs hard-cap threadgroup
+memory at 32 KB, so every compute pipeline using shared memory failed creation in
+MoltenVK — 16 of 48 warm-up pipelines before the fix, all compute effects silently
+absent.
+
+`RECOMP_SHADER_SMEM_WORDS` (glsl.py) now sizes the emitted array; the Darwin shader
+regeneration passes 8192. Dynamic indexing makes a tighter static bound impossible,
+and no Apple hardware can exceed 32 KB of threadgroup memory regardless — shaders
+that index beyond the cap rely on robust-access zero-fill, the only behaviour this
+hardware can offer. Warm-up failures dropped **16 → 1** (measured 2026-12-07), the
+title sequence renders with no visual regression, and the persistent pipeline cache
+carries the new pipelines across runs.
+
+## 5. sampler2DShadow over a shared texture2D array — FIXED 2026-12-07, verification in progress
+
+The one remaining pipeline failure after item #4. Compute shader dcf771efb55667e4 —
+a volumetric shadow/lighting injection pass (4×4×4 workgroups, 13 shadow-map sample
+sites, writes visibility into a 3D volume texture) — builds `sampler2DShadow` values
+on the fly from elements of the plain `texture2D T2D[]` array. Metal rejects
+`sample_compare` on `texture2d<float>` array elements; spirv-cross does not catch the
+mismatch. **The same construction appears in 255 fragment shaders**, so the flaw was
+not compute-specific — it was simply the only such shader pipeline-compiled during
+warm-up; the fragment ones would have failed the same way at first use.
+
+- **Fix**: `harmonise_types_image_profondeur` in shaderc.py post-processes the SPIR-V
+  after glslang: any `OpTypeImage` type at depth=0 with an identical-operands depth=1
+  twin in the same module is flipped to depth=1. MSL depth types support ordinary
+  `sample()` as well as `sample_compare`, so regular reads are unaffected; robust-access
+  semantics are unchanged. Result: warm-up **120/120 compute pipelines, zero failures**
+  (measured 2026-12-07), and the manual patch is byte-identical to the shaderc output.
+- **Verification in progress**: (a) Metal validation behaviour when a depth-typed array
+  binding carries colour textures in unused slots — the runtime prefills all 16384 slots
+  with a dummy, so whole-array validation would fail loudly; per-access validation is
+  fine since shadow passes only ever read depth textures. Watched via stderr in gameplay
+  boots. (b) Visual check of volumetric lighting/shadows in gameplay frames.
+- **Rollback**: delete the harmonization call in shaderc.py work() and regenerate;
+  degraded shadows return but no other system depends on the flip.

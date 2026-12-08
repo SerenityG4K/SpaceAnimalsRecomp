@@ -27,6 +27,42 @@ GLSLANG = (os.environ.get("RECOMP_GLSLANG") or shutil.which("glslangValidator")
 SPIRV_VAL = shutil.which("spirv-val") or r"C:\msys64\ucrt64\bin\spirv-val.exe"
 STAGE_EXT = {"vert": "vert", "frag": "frag", "comp": "comp", "geom": "geom", "tesc": "tesc", "tese": "tese"}
 
+def harmonise_types_image_profondeur(spv):
+    """Bascule à depth=1 les types d'image depth=0 qui ont un jumeau depth=1 identique.
+
+    Certains shaders construisent un sampler2DShadow à la volée depuis les éléments du
+    tableau général texture2D T2D[] : le module contient alors le type du tableau en
+    depth=0 et le type de la comparaison en depth=1, à opérandes identiques. spirv-cross
+    type le tableau MSL texture2d<float> et sample_compare ne compile pas (c'était le
+    dernier échec de pipeline sous MoltenVK, shader dcf771efb55667e4). En MSL les types
+    depth2d supportent aussi sample() ordinaire, donc basculer le type depth=0 à depth=1
+    ne casse pas l'échantillonnage classique ; la contrainte restante est que Metal veut
+    des textures au format profondeur dans un tableau typé profondeur — exactement ce que
+    le jeu alimente dans un passage d'ombres.
+    """
+    import struct as st_
+    if len(spv) < 24 or st_.unpack_from("<I", spv, 0)[0] != 0x07230203:
+        return spv
+    mots = list(st_.unpack(f"<{len(spv) // 4}I", spv))
+    i, types = 5, {}
+    while i < len(mots):
+        op, cnt = mots[i] & 0xFFFF, mots[i] >> 16
+        if cnt == 0:
+            break
+        if op == 25 and cnt >= 9:   # OpTypeImage
+            rid = mots[i + 1]
+            types[rid] = (i, tuple(mots[j] for j in (i + 2, i + 3, i + 5, i + 6, i + 7, i + 8)), mots[i + 4])
+        i += cnt
+    avec_depth = {clef for _, clef, d in types.values() if d == 1}
+    bascules = 0
+    donnees = bytearray(spv)
+    for rid, (pos, clef, d) in types.items():
+        if d == 0 and clef in avec_depth:
+            st_.pack_into("<I", donnees, (pos + 4) * 4, 1)
+            bascules += 1
+    return bytes(donnees) if bascules else spv
+
+
 
 def work(args):
     st, out = args
@@ -45,6 +81,10 @@ def work(args):
         err = next((l for l in msg if "ERROR" in l), msg[-1] if msg else "?")
         return st, "glslang", err[:300]
     open(base + ".meta", "w", encoding="utf-8", newline="\n").write(glsl.metadata(em))
+    brut = open(spv, "rb").read()
+    corrige = harmonise_types_image_profondeur(brut)
+    if corrige != brut:
+        open(spv, "wb").write(corrige)
     return st, "ok", "; ".join(sorted(set(em.warn)))[:200]
 
 
