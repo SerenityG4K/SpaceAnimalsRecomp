@@ -2082,7 +2082,7 @@ bool bank_from_guest(uint64_t addr, uint64_t size, VkDescriptorBufferInfo* bi) {
     static int nmis = 0;
     if (nmis++ < 5) HLOG("vk", "misaligned uniform buffer (0x%llx): copied into the ring", (unsigned long long)addr);
     uint64_t off = ring_take(size);
-    memcpy(g.ringptr + off, (const void*)addr, size);
+    memcpy(g.ringptr + off, (const void*)GPTR(addr), size);
     *bi = {g.ring, off, size};
     return true;
 }
@@ -2146,7 +2146,7 @@ void glob_balayer(const nvn::Range& r, uint64_t max, const std::vector<std::pair
     const uint64_t lo = plages.front().first, hi = plages.back().second;
     for (uint64_t o = 0; o < n; o += 8) {
         uint64_t v;
-        memcpy(&v, (const void*)(debut + o), 8);
+        memcpy(&v, (const void*)GPTR(debut + o), 8);
         if (v < lo || v >= hi) continue;
         auto it = std::upper_bound(plages.begin(), plages.end(), std::make_pair(v, UINT64_MAX));
         if (it == plages.begin()) continue;
@@ -3505,6 +3505,7 @@ struct Readback {
     int depth = 0;   // 0 : RGBA8 ; 4 : profondeur 32 bits (flottant ou 24+8), 2 : 16 bits → niveaux de gris
     bool dfloat = false;
     uint64_t raw_addr = 0, raw_size = 0;   // gpu_peek : octets bruts vus par le GPU
+    bool raw_host = false;                  // raw_addr est un pointeur hôte (diagnostic de l'anneau)
     uint64_t dump3d = 0;                   // RECOMP_TEX3D_DUMP : octets bruts d'une texture 3D, écrits tels quels
     std::vector<std::array<uint64_t, 3>> audit;   // contrôle d'un pool importé : (adresse, taille, décalage dans b)
     uint64_t audit_frame = 0;
@@ -3673,7 +3674,7 @@ void free_staging() {   // après une attente de la barrière du GPU
                         if (!first_bad) first_bad = a;
                         continue;
                     }
-                    const uint8_t* cpu = (const uint8_t*)a;
+                    const uint8_t* cpu = (const uint8_t*)GPTR(a);
                     if (!memcmp(p + o, cpu, n)) { same++; continue; }
                     bool z = true;
                     for (uint64_t i = 0; i < n && z; i++) z = p[o + i] == 0;
@@ -3688,7 +3689,7 @@ void free_staging() {   // après une attente de la barrière du GPU
                     HLOG("vk", "check frame %llu, import 0x%llx: %zu identical samples", (unsigned long long)r.audit_frame,
                          (unsigned long long)r.raw_addr, r.audit.size());
             } else if (r.raw_size) {   // gpu_peek : vu par le GPU contre vu par le processeur au même instant
-                const uint8_t* cpu = (const uint8_t*)r.raw_addr;
+                const uint8_t* cpu = r.raw_host ? (const uint8_t*)r.raw_addr : (const uint8_t*)GPTR(r.raw_addr);
                 size_t diff = SIZE_MAX, ndiff = 0;
                 for (size_t i = 0; i < r.raw_size; i++)
                     if (p[i] != cpu[i]) ndiff++, diff = std::min(diff, i);
@@ -3865,7 +3866,7 @@ constexpr uint64_t EPARSE_ENTIER = 64ull << 10;
 // de toutes les textures liées coûtait trop : mem_valid interroge Windows (≈ 25 µs par texture hors de son petit cache).
 constexpr uint64_t EPARSE_PERIODE = 30;
 uint64_t empreinte_eparse(uint64_t addr, uint64_t n) {
-    const uint8_t* p = (const uint8_t*)addr;
+    const uint8_t* p = (const uint8_t*)GPTR(addr);
     uint64_t h;
     if (n <= EPARSE_ENTIER) {
         h = hash_bloc(p, n);
@@ -3880,7 +3881,7 @@ uint64_t empreinte_eparse(uint64_t addr, uint64_t n) {
 // ---- données des textures rendues à Windows après l'envoi (recomp.ini : texture_release ; voir memory.cpp) ----
 // empreinte des octets de la source hors des pages entières [d, f)
 uint64_t edges_hash(uint64_t addr, uint64_t n, uint64_t d, uint64_t f) {
-    return hash_mem((const uint8_t*)addr, d - addr) ^ (hash_mem((const uint8_t*)f, addr + n - f) * 0x9E3779B97F4A7C15ull);
+    return hash_mem((const uint8_t*)GPTR(addr), d - addr) ^ (hash_mem((const uint8_t*)GPTR(f), addr + n - f) * 0x9E3779B97F4A7C15ull);
 }
 
 // [d, f) touche un import (pool vivant ou en attente de retrait) : le GPU lit ces pages directement, on n'y touche pas
@@ -4018,7 +4019,7 @@ bool rendu_partiel_pas() {
         ok = false;
     }
     if (ok) {
-        ok = hash_mem((const uint8_t*)r.pos, n) == r.h[k];
+        ok = hash_mem((const uint8_t*)GPTR(r.pos), n) == r.h[k];
         if (!ok) g_rendus_changes++;
     }
     if (ok) {
@@ -4080,7 +4081,7 @@ void tex_release_pending(uint64_t budget_us) {
         const bool morceaux = !d_un_bloc && tex_release_plage(*im, &d, &f) && f - d > REL_MORCEAU;
         if (!morceaux) {
             im->rel_serie = 0;
-            const bool change = hash_mem((const uint8_t*)im->addr, im->src_bytes) != im->content_hash;
+            const bool change = hash_mem((const uint8_t*)GPTR(im->addr), im->src_bytes) != im->content_hash;
             if (change) {
                 g_rendus_changes++;
                 continue;
@@ -4091,14 +4092,14 @@ void tex_release_pending(uint64_t budget_us) {
         }
         // Gros rendu : empreinte de la source entière (comparée à l'envoi), et de chaque morceau pour la suite.
         // L'ancien rendu de l'image ne compte plus (la source vient d'être relue en entier).
-        const bool change = hash_mem((const uint8_t*)im->addr, im->src_bytes) != im->content_hash;
+        const bool change = hash_mem((const uint8_t*)GPTR(im->addr), im->src_bytes) != im->content_hash;
         RenduPartiel& p = g_partiel;
         p.h.clear();
         if (!change) {   // morceaux de 4 Mo : en parallèle (hash_mem de chacun reste sur un seul fil)
             p.h.assign((f - d + REL_MORCEAU - 1) / REL_MORCEAU, 0);
             const std::function<void(size_t)> fh = [&](size_t k) {
                 const uint64_t a = d + k * REL_MORCEAU;
-                p.h[k] = hash_mem((const uint8_t*)a, std::min(REL_MORCEAU, f - a));
+                p.h[k] = hash_mem((const uint8_t*)GPTR(a), std::min(REL_MORCEAU, f - a));
             };
             ouvriers().lancer(p.h.size(), fh);
         }
@@ -4157,7 +4158,7 @@ bool source_changed(Image& o, uint64_t addr) {
         return edges_hash(addr, o.src_bytes, o.rel_d, o.rel_f) != o.edge_hash;
     }
     mem_restore(addr, o.src_bytes);   // pages rendues : restaurées d'un bloc, plutôt qu'une faute par morceau
-    const bool change = hash_mem((const uint8_t*)addr, o.src_bytes) != o.content_hash;
+    const bool change = hash_mem((const uint8_t*)GPTR(addr), o.src_bytes) != o.content_hash;
     if (!change && addr == o.addr) tex_release_later(o);   // relue sans avoir changé : rendue de nouveau
     return change;
 }
@@ -4254,7 +4255,7 @@ void tex_audit(uint64_t frame, uint64_t every) {
         else octets += im.src_bytes;
         if (!source_changed(im, im.addr)) continue;
         perimees++;
-        const uint64_t h = hash_mem((const uint8_t*)im.addr, im.src_bytes);
+        const uint64_t h = hash_mem((const uint8_t*)GPTR(im.addr), im.src_bytes);
         if (dits[key] != h) {
             dits[key] = h;
             total++;
@@ -4367,7 +4368,7 @@ bool upload_packaged(Image& im) {
         for (uint32_t l = 0; l < (uint32_t)lv.size(); l++) {
             const Lv& v = lv[l];
             const uint64_t dst = layer * doff + v.doff;
-            const uint8_t* s = (const uint8_t*)(im.addr + layer * layer_stride + v.soff);
+            const uint8_t* s = (const uint8_t*)GPTR(im.addr + layer * layer_stride + v.soff);
             const uint32_t band = std::max<uint32_t>(8 * v.bh, (uint32_t)((1u << 20) / std::max<uint32_t>(1, v.wbytes)));
             for (uint32_t y = 0; y < v.rows; y += band) jobs.push_back({s, p + dst, v.wbytes, v.rows, v.bh, y, std::min(v.rows, y + band)});
             VkBufferImageCopy r{};
@@ -4380,7 +4381,7 @@ bool upload_packaged(Image& im) {
         }
     // L'empreinte de la source (hash_mem, par morceaux de 1 Mo au-delà de 1 Mo) se calcule avec le désentrelacement :
     // travaux 0 … jobs − 1 : bandes ; suivants : morceaux de l'empreinte. Mêmes fils (ouvriers), créés une fois.
-    const uint8_t* src0 = (const uint8_t*)im.addr;
+    const uint8_t* src0 = (const uint8_t*)GPTR(im.addr);
     const size_t nm = hash_morceaux(src_total);
     std::vector<uint64_t> hm(nm);
     static const bool desw_ancien = getenv("RECOMP_DESWIZZLE_OLD") != nullptr;
@@ -4535,7 +4536,7 @@ void dbg_tex_dump(uint32_t tid, uint64_t texkey, Image* im) {
     // page rendue n'est pas rattrapée : le fichier sortait vide)
     if (t.b.packaged && mem_valid(t.addr, sz)) {
         mem_restore(t.addr, sz);
-        std::vector<uint8_t> copie((const uint8_t*)t.addr, (const uint8_t*)t.addr + sz);
+        std::vector<uint8_t> copie((const uint8_t*)GPTR(t.addr), (const uint8_t*)GPTR(t.addr) + sz);
         if (FILE* f = fopen(path, "wb")) {
             fwrite(copie.data(), 1, copie.size(), f);
             fclose(f);
@@ -5414,7 +5415,7 @@ void tex_dump() {
                  t.b.w, t.b.h, t.b.format, t.b.levels, t.b.layout[0], t.b.layout[1], t.b.layout[2], t.b.layout[3],
                  t.b.layout[4], t.b.layout[5], t.b.layout[6], t.b.layout[7]);
         if (FILE* f = fopen(path, "wb")) {
-            fwrite((const void*)t.addr, 1, sz, f);
+            fwrite((const void*)GPTR(t.addr), 1, sz, f);
             fclose(f);
             n++;
         }
@@ -6589,7 +6590,7 @@ void dlss_sonde(const nvn::GfxState& s, Image* const* rts, int nrt) {
         }
     const nvn::Range& u = s.ubo[1][3];   // banque 6 = emplacement 3 de l'étage des fragments
     if (u.addr && u.size >= 80 && mem_valid(u.addr, 80)) {
-        const float* f = (const float*)u.addr;
+        const float* f = (const float*)GPTR(u.addr);
         snprintf(b, sizeof b, " | bank 6: texel %g %g, uv max %g %g, jitter %g %g, w19 %g", f[2], f[3], f[4], f[5], f[10],
                  f[11], f[19]);
         l += b;
@@ -6666,7 +6667,7 @@ void dlss_camera(const nvn::GfxState& s, VkImage mv) {
     if (k.image == image) return;
     const nvn::Range& u = s.ubo[1][4];   // banque 7 de l'étage des fragments
     if (!u.addr || u.size < 112 * 4 || !mem_valid(u.addr, 112 * 4)) return;
-    const float* f = (const float*)u.addr;
+    const float* f = (const float*)GPTR(u.addr);
     if (k.image) memcpy(k.vp_prec, k.vp, sizeof k.vp), k.prec_image = k.image;
     memcpy(k.vp, f + 32, sizeof k.vp);
     memcpy(k.vp_jeu_prec, f + 96, sizeof k.vp_jeu_prec);
@@ -6965,9 +6966,9 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     const nvn::Range& u = s.ubo[1][3];
     if (!u.addr || u.size < 80 || !mem_valid(u.addr, 80)) return refus("constants (bank 6) not readable");
     float c[20];
-    memcpy(c, (const void*)u.addr, sizeof c);
+    memcpy(c, (const void*)GPTR(u.addr), sizeof c);
     uint32_t mot14;
-    memcpy(&mot14, (const uint8_t*)u.addr + 56, 4);
+    memcpy(&mot14, (const uint8_t*)GPTR(u.addr) + 56, 4);
     if (!(c[4] > 0 && c[4] <= 1.0001f && c[5] > 0 && c[5] <= 1.0001f)) return refus("UV bounds invalid");
     const uint32_t rw = std::min<uint32_t>((uint32_t)lroundf(c[4] * coul->w), std::min(coul->w, mv->w));
     const uint32_t rh = std::min<uint32_t>((uint32_t)lroundf(c[5] * coul->h), std::min(coul->h, mv->h));
@@ -7171,7 +7172,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
     if (g_dl.sr_image != g.cur_frame + 1 || g_dl.lin.w != rts[0]->w || g_dl.lin.h != rts[0]->h) return false;
     const nvn::Range& u = s.ubo[1][3];
     uint32_t mot10 = 0;
-    if (u.addr && u.size >= 44 && mem_valid(u.addr, 44)) memcpy(&mot10, (const uint8_t*)u.addr + 40, 4);
+    if (u.addr && u.size >= 44 && mem_valid(u.addr, 44)) memcpy(&mot10, (const uint8_t*)GPTR(u.addr) + 40, 4);
     if ((mot10 & 0x80) || rts[0]->fmt != VK_FORMAT_R8G8B8A8_SRGB || s.rt_level[0] || s.rt_layer[0] ||
         rts[0]->layers != 1) {
         static bool dit = false;
@@ -7192,7 +7193,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
     // Recomposition (dlss_composer.comp) : ce que le jeu a encore dessiné dans la cible de taa_resolve depuis le DLSS
     // (le viseur de l'Arwing…) est repris de son image agrandie en bilinéaire, comme upsample.frag le ferait.
     float echelle[2] = {1.f, 1.f};   // mots 8-9 de la banque 6 : bornes UV de la source (1 avec le bit 0x100 du mot 10)
-    if (!(mot10 & 0x100) && u.addr && u.size >= 40 && mem_valid(u.addr, 40)) memcpy(echelle, (const uint8_t*)u.addr + 32, 8);
+    if (!(mot10 & 0x100) && u.addr && u.size >= 40 && mem_valid(u.addr, 40)) memcpy(echelle, (const uint8_t*)GPTR(u.addr) + 32, 8);
     VkDescriptorSet set = VK_NULL_HANDLE;
     if (g_dl.base_image == g.cur_frame + 1 && g_dl.base.w == src->w && g_dl.base.h == src->h && echelle[0] > 0 &&
         echelle[0] <= 1.0001f && echelle[1] > 0 && echelle[1] <= 1.0001f) {
@@ -7358,9 +7359,9 @@ void vbw_marquer_cellule(VbCell& c, uint32_t i0, uint32_t i1, uint8_t nouvel) {
         }
         uint32_t j = i;
         while (j < i1 && c.st[j] == VW_PROPRE) j++;
-        if (!VirtualProtect((void*)(c.base + i * VBW_P), (j - i) * VBW_P, PAGE_READWRITE, &av))
+        if (!VirtualProtect((void*)GPTR(c.base + i * VBW_P), (j - i) * VBW_P, PAGE_READWRITE, &av))
             for (uint32_t k = i; k < j; k++)   // une partie n'est plus engagée : le reste quand même
-                VirtualProtect((void*)(c.base + k * VBW_P), VBW_P, PAGE_READWRITE, &av);
+                VirtualProtect((void*)GPTR(c.base + k * VBW_P), VBW_P, PAGE_READWRITE, &av);
         for (uint32_t k = i; k < j; k++) {
             c.st[k] = nouvel;
             c.gen[k]++;
@@ -7404,7 +7405,7 @@ bool vbw_faute(uint64_t addr) {
         const uint32_t i = (uint32_t)((addr - c.base) / VBW_P);
         DWORD av = 0;
         if (c.st[i] == VW_PROPRE) {
-            ok = VirtualProtect((void*)(c.base + i * VBW_P), VBW_P, PAGE_READWRITE, &av) != 0;
+            ok = VirtualProtect((void*)GPTR(c.base + i * VBW_P), VBW_P, PAGE_READWRITE, &av) != 0;
             c.gen[i]++;
             vbw_bit(c, i, false);
             c.st[i] = ok ? VW_SALE : VW_ABSENT;
@@ -7428,7 +7429,7 @@ bool vbw_faute(uint64_t addr) {
             // une page qui faute encore est protégée par autre chose, mem_fault s'en occupe)
             rep = page == der ? rep + 1 : 1;
             der = page;
-            ok = VirtualProtect((void*)(c.base + i * VBW_P), VBW_P, PAGE_READWRITE, &av) != 0;
+            ok = VirtualProtect((void*)GPTR(c.base + i * VBW_P), VBW_P, PAGE_READWRITE, &av) != 0;
         }
     }
     ReleaseSRWLockExclusive(&g_vbw_lk);
@@ -7510,11 +7511,11 @@ bool vbw_index_bornes(uint64_t addr, uint32_t count, uint32_t isz, uint32_t* mn,
     }
     uint32_t a = UINT32_MAX, z = 0;
     if (isz == 2) {
-        const uint16_t* p = (const uint16_t*)addr;
+        const uint16_t* p = (const uint16_t*)GPTR(addr);
         for (uint32_t k = 0; k < count; k++)
             if (p[k] != 0xffff) a = std::min<uint32_t>(a, p[k]), z = std::max<uint32_t>(z, p[k]);
     } else {
-        const uint32_t* p = (const uint32_t*)addr;
+        const uint32_t* p = (const uint32_t*)GPTR(addr);
         for (uint32_t k = 0; k < count; k++)
             if (p[k] != 0xffffffffu) a = std::min(a, p[k]), z = std::max(z, p[k]);
     }
@@ -7632,7 +7633,7 @@ void vbw_copier() {
             j++;
         const uint64_t a = srcs[k].p, n = (j - k + 1) * VBW_P;
         DWORD av = 0;
-        const bool ok = VirtualProtect((void*)a, n, PAGE_READONLY, &av) != 0;
+        const bool ok = VirtualProtect((void*)GPTR(a), n, PAGE_READONLY, &av) != 0;
         for (size_t q = k; q <= j; q++) {
             const uint32_t i = idx(srcs[q]);
             if (ok) {
@@ -8284,7 +8285,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 auto& u = s.ubo[nvst][bank - 3];
                 bank_from_guest(u.addr, u.size, &bi);
                 if (g.dbg && g.dbg_dump && nvst == 1 && mem_valid(u.addr, 96)) {   // RECOMP_DBG_TEX_DUMP : constantes
-                    const uint32_t* w = (const uint32_t*)u.addr;
+                    const uint32_t* w = (const uint32_t*)GPTR(u.addr);
                     char b[320];
                     int n = 0;
                     for (int i = 0; i < 24; i++) n += snprintf(b + n, sizeof b - n, " %08x", w[i]);
@@ -8301,7 +8302,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                         char nom[160];
                         snprintf(nom, sizeof nom, "tex_dump/i%06llu_ubo%02d_%llx_%llu.bin", (unsigned long long)g.cur_frame + 1,
                                  bank, (unsigned long long)u.addr, (unsigned long long)u.size);
-                        std::vector<uint8_t> copie((const uint8_t*)u.addr, (const uint8_t*)u.addr + u.size);
+                        std::vector<uint8_t> copie((const uint8_t*)GPTR(u.addr), (const uint8_t*)GPTR(u.addr) + u.size);
                         if (FILE* fu = fopen(nom, "wb")) {
                             fwrite(copie.data(), 1, copie.size(), fu);
                             fclose(fu);
@@ -8491,7 +8492,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             if (FILE* f = fopen((std::string(path) + ".rec.bin").c_str(), "wb")) fwrite(g.ringptr + watch_ring, 1, SZ, f), fclose(f);
             end_render();
             Readback r{};
-            r.raw_addr = (uint64_t)(g.ringptr + watch_ring), r.raw_size = SZ;
+            r.raw_addr = (uint64_t)(g.ringptr + watch_ring), r.raw_size = SZ; r.raw_host = true;
             if (make_buffer(SZ, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &r.b, &r.m)) {
                 VkBufferCopy c{watch_ring, 0, SZ};
@@ -8970,7 +8971,7 @@ void copy_buffer_to_texture(uint64_t src, uint64_t texkey, uint32_t level, uint3
                        "hash %016llx", (unsigned long long)g.cur_frame + 1, im->w, im->h, im->layers, im->nvnfmt,
                  (unsigned long long)texkey, c.imageSubresource.mipLevel, c.imageSubresource.baseArrayLayer,
                  c.imageSubresource.layerCount, (unsigned long long)size, (unsigned long long)src,
-                 (unsigned long long)hash_bloc((const uint8_t*)src, std::min<uint64_t>(size, 4096)));
+                 (unsigned long long)hash_bloc((const uint8_t*)GPTR(src), std::min<uint64_t>(size, 4096)));
     }
     {   // une ligne par type de texture cible (taille, couches, format)
         static std::set<std::array<uint32_t, 4>> seen;
@@ -8984,7 +8985,7 @@ void copy_buffer_to_texture(uint64_t src, uint64_t texkey, uint32_t level, uint3
         std::string hex;
         for (uint64_t k = 0; k < size; k++) {
             char b[4];
-            snprintf(b, sizeof b, "%02x", ((const uint8_t*)src)[k]);
+            snprintf(b, sizeof b, "%02x", ((const uint8_t*)GPTR(src))[k]);
             hex += b;
         }
         HLOG("vk", "  copy to %ux%u fmt %u (key %llx): %s", im->w, im->h, im->nvnfmt, (unsigned long long)texkey, hex.c_str());
@@ -9002,7 +9003,7 @@ void copy_buffer_to_texture(uint64_t src, uint64_t texkey, uint32_t level, uint3
                         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sb, &sm)) {
             void* p = nullptr;
             vkMapMemory(g.dev, sm, 0, VK_WHOLE_SIZE, 0, &p);
-            memcpy(p, (const void*)src, size);
+            memcpy(p, (const void*)GPTR(src), size);
             vkUnmapMemory(g.dev, sm);
             c.bufferOffset = 0;
             barrier_all();
@@ -9082,7 +9083,7 @@ bool copy_buffer(uint64_t src, uint64_t dst, uint64_t size) {
                                           VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &stb, &stm)) {
         void* p = nullptr;
         vkMapMemory(g.dev, stm, 0, VK_WHOLE_SIZE, 0, &p);
-        memcpy(p, (const void*)src, size);
+        memcpy(p, (const void*)GPTR(src), size);
         vkUnmapMemory(g.dev, stm);
         sb = stb, so = 0;
         g.staging.push_back({stb, stm});
