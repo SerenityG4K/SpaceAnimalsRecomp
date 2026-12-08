@@ -674,14 +674,17 @@ bool make_buffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags 
         uint32_t t = mem_type(mr.memoryTypeBits, props | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (t != UINT32_MAX) ai.memoryTypeIndex = t;
     }
-    if (vkAllocateMemory(g.dev, &ai, nullptr, m) != VK_SUCCESS) {
-        HLOG("vk", "vkAllocateMemory failed for a %llu-byte buffer", (unsigned long long)size);
+    VkResult ar = vkAllocateMemory(g.dev, &ai, nullptr, m);
+    if (ar != VK_SUCCESS) {
+        HLOG("vk", "vkAllocateMemory → %d for a %llu-byte buffer", (int)ar, (unsigned long long)size);
         vkDestroyBuffer(g.dev, *b, nullptr);
         *b = VK_NULL_HANDLE;
+        *m = VK_NULL_HANDLE;
         return false;
     }
-    if (vkBindBufferMemory(g.dev, *b, *m, 0) != VK_SUCCESS) {
-        HLOG("vk", "vkBindBufferMemory failed for a %llu-byte buffer", (unsigned long long)size);
+    ar = vkBindBufferMemory(g.dev, *b, *m, 0);
+    if (ar != VK_SUCCESS) {
+        HLOG("vk", "vkBindBufferMemory → %d for a %llu-byte buffer", (int)ar, (unsigned long long)size);
         vkFreeMemory(g.dev, *m, nullptr);
         *m = VK_NULL_HANDLE;
         vkDestroyBuffer(g.dev, *b, nullptr);
@@ -9873,7 +9876,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     const char* sc_dir = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_DIR");
     static const char* sc_every_env = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_EVERY");
     static const long sc_every = sc_every_env ? atol(sc_every_env) : 300;
-    const bool sc_capture = have && g.sc_readback && sc_every > 0 && frame % (uint64_t)sc_every == 0;
+    const bool sc_capture = have && g.sc_readback && sc_dir && *sc_dir && sc_every > 0 && frame % (uint64_t)sc_every == 0;
     if (sc_capture) capture_swapchain(dst, sc_dir, frame, "before");
     if (have) menu::vk::presenter(g.cb, idx, g.scext.width, g.scext.height);
     // « closed_after » signifie menu fermé : le compteur d'images (show_fps) peut encore dessiner par-dessus.

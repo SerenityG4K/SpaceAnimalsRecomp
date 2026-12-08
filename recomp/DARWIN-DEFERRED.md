@@ -78,7 +78,7 @@ parse lines matching `\[vkcap\s*\] \{`).
 which stays unrequested — constant-bank out-of-range reads are bounded shader-side since
 commit b1d6dd0). Re-enabled in the rb2 feature chain (vk_render.cpp): preflight row is now
 `need:1, have:1, REQUIRED_PASS`, device creation green, full darwin suite 124/124 at the
-time (139/139 with RECOMP_VK_TEST_EXE at Gate-3 close, 2026-12-08). Metal
+time (140/140 with RECOMP_VK_TEST_EXE at Gate-3 close, 2026-12-08). Metal
 textures already zero-fill/discard most out-of-range accesses natively, so no measurable
 overhead is expected; confirm with frame-time traces during frame verification and
 re-open here if a cost shows.
@@ -174,7 +174,7 @@ type families (a float shader input cannot be fed by a UInt8 attribute).
   The integer-input pipelines carried the majority of scene geometry; nearly triple the
   draws now reach the GPU with zero drops in every sampled frame.
 - **Verification**: boot with gameplay key script — **28 → 0 pipeline creation
-  failures**; unit suite `recomp/verif/test_darwin_vk_retype.py` 25/25; corpus scan
+  failures**; unit suite `recomp/verif/test_darwin_vk_retype.py` 26/26; corpus scan
   (2026-12-08, hardened scan): **1110/1134** vertex shaders retype clean, **zero
   refusals** — the remaining 24 have no integer inputs at all. The earlier "234
   legitimate refusals" figure was itself mostly false positives: OpMemberDecorate
@@ -200,8 +200,8 @@ captures, 349 valid `sample_compare` calls across 22 depth-typed mirror arrays.
 ## 8. Vertex stream from unimportable memory — upstream limitation, recorded 2026-12-08
 
 `find_import()` rounds a misaligned NVN pool outward to host pages (tested in the Gate-3
-runtime fixture: a 4 KiB-misaligned pool base imports at the rounded 16 KiB window with the
-correct offset). If a vertex stream's memory cannot be imported at all, the draw binds the
+runtime fixture: a 4-byte-misaligned pool base (0x8004) imports at the outward-rounded 16 KiB
+window with the correct offset, and a GPU copy read through that import matches the host write). If a vertex stream's memory cannot be imported at all, the draw binds the
 constants ring at offset 0 and logs "vertex buffer not found" — no staging copy. Upstream
 behavior on every host, not a Darwin regression; a staging fallback would be a
 cross-platform feature change outside Gate 3.
