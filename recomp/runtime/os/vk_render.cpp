@@ -420,6 +420,10 @@ Vk g;
 std::mutex g_vk_lk;
 
 constexpr uint32_t TEX_MAX = 16384, SAMP_MAX = 4096;
+constexpr uint32_t BANK_UBOS = 31;
+constexpr uint32_t SAMPLED_TEXTURE_BINDINGS = 7;
+constexpr uint32_t STORAGE_IMAGE_BINDINGS[] = {10, 12, 13, 14, 15};
+constexpr uint32_t STORAGE_TEXTURE_BINDINGS = sizeof STORAGE_IMAGE_BINDINGS / sizeof STORAGE_IMAGE_BINDINGS[0];
 
 #define VKCHK(x)                                                                    \
     do {                                                                            \
@@ -732,31 +736,31 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
 bool create_layouts() {
     // jeux 0 / 1 : banques de constantes 0..30 (sommets / fragments) en tampons uniformes, lus par le cache
     // de constantes (glsl.py) ; liaison 31 : tampon de stockage de débogage (RECOMP_DBG_SSBO)
-    std::vector<VkDescriptorSetLayoutBinding> b(32);
-    for (uint32_t i = 0; i < 32; i++)
-        b[i] = {i, i == 31 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
+    std::vector<VkDescriptorSetLayoutBinding> b(BANK_UBOS + 1);
+    for (uint32_t i = 0; i < b.size(); i++)
+        b[i] = {i, i == BANK_UBOS ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
                 VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
-    std::vector<VkDescriptorBindingFlags> bf(32, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
+    std::vector<VkDescriptorBindingFlags> bf(b.size(), VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
-    bfi.bindingCount = 32;
+    bfi.bindingCount = (uint32_t)b.size();
     bfi.pBindingFlags = bf.data();
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     li.pNext = &bfi;
-    li.bindingCount = 32;
+    li.bindingCount = (uint32_t)b.size();
     li.pBindings = b.data();
     VKCHK(vkCreateDescriptorSetLayout(g.dev, &li, nullptr, &g.dsl_banks));
     // jeu 2 : tableaux de textures (0..6 : 1D, 2D, 3D, Cube, 1DArray, 2DArray, CubeArray) et
     // d'échantillonneurs (8), indexés par les identifiants des pools NVN
     std::vector<VkDescriptorSetLayoutBinding> t;
     std::vector<VkDescriptorBindingFlags> tf;
-    for (uint32_t i = 0; i < 7; i++) {
+    for (uint32_t i = 0; i < SAMPLED_TEXTURE_BINDINGS; i++) {
         t.push_back({i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, TEX_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     }
     t.push_back({8, VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
     tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     // images de stockage : 10 + dimension NAK (10 1D, 12 1DArray, 13 2D, 14 2DArray, 15 3D)
-    for (uint32_t i : {10u, 12u, 13u, 14u, 15u}) {
+    for (uint32_t i : STORAGE_IMAGE_BINDINGS) {
         t.push_back({i, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, TEX_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     }
@@ -775,8 +779,9 @@ bool create_layouts() {
     pi.pSetLayouts = sets;
     VKCHK(vkCreatePipelineLayout(g.dev, &pi, nullptr, &g.layout));
     // pools de descripteurs des banques : par emplacement de soumission (new_bank_pool), jeu de textures : unique
-    VkDescriptorPoolSize tps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 7 * TEX_MAX}, {VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_MAX},
-                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 5 * TEX_MAX}};
+    VkDescriptorPoolSize tps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SAMPLED_TEXTURE_BINDINGS * TEX_MAX},
+                                   {VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_MAX},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, STORAGE_TEXTURE_BINDINGS * TEX_MAX}};
     VkDescriptorPoolCreateInfo tci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     tci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     tci.maxSets = 1;
@@ -970,6 +975,152 @@ void vbw_oublie(uint64_t base, uint64_t size);
 extern thread_local bool t_vbw_muet;
 namespace {
 
+#ifdef __APPLE__
+// One JSON record per log line keeps the manifest machine-readable even on failure.
+struct DarwinVkPreflight {
+    struct Feature {
+        const char* name;
+        const VkBool32* wanted;
+        const VkBool32* found;
+    };
+    std::vector<Feature> features;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+    VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
+    VkPhysicalDeviceRobustness2FeaturesEXT rb2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT gplf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT};
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR fsr_cm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
+    VkPhysicalDeviceShaderFloat8FeaturesEXT fsr_f8{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
+    VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+    VkPhysicalDeviceShaderQuadControlFeaturesKHR qcf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_QUAD_CONTROL_FEATURES_KHR};
+    VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR mrf{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MAXIMAL_RECONVERGENCE_FEATURES_KHR};
+    unsigned errors = 0, degradations = 0;
+
+    void check(const char* kind, const char* name, uint64_t need, uint64_t have, bool ok, bool required = true) {
+        const char* status = "REQUIRED_PASS";
+        if (!ok) {
+            if (required) { ++errors; status = "FAIL"; }
+            else { ++degradations; status = "DEGRADED"; }
+        }
+        HLOG("vkcap", "{\"kind\":\"%s\",\"name\":\"%s\",\"need\":%llu,\"have\":%llu,\"status\":\"%s\"}",
+             kind, name, (unsigned long long)need, (unsigned long long)have, status);
+    }
+
+    template<class Node>
+    void prepend_if_requested(const VkPhysicalDeviceFeatures2& requested, Node& query) {
+        for (auto p = static_cast<const VkBaseInStructure*>(requested.pNext); p; p = p->pNext) {
+            if (p->sType == query.sType) {
+                query.pNext = f2.pNext;
+                f2.pNext = &query;
+                return;
+            }
+        }
+    }
+
+    template<class... Nodes>
+    void query_features(const VkPhysicalDeviceFeatures2& requested, Nodes&... nodes) {
+        (prepend_if_requested(requested, nodes), ...);
+        vkGetPhysicalDeviceFeatures2(g.pd, &f2);
+        for (const Feature& f : features)
+            check("feature", f.name, *f.wanted, *f.found, !*f.wanted || *f.found);
+    }
+
+    void limit(const char* name, uint32_t need, uint32_t have) {
+        check("limit", name, need, have, have >= need);
+    }
+
+    void layout_limits(const VkPhysicalDeviceVulkan12Properties& p) {
+        const auto& l = g.props.limits;
+        const uint32_t sampled = SAMPLED_TEXTURE_BINDINGS * TEX_MAX;
+        const uint32_t storage = STORAGE_TEXTURE_BINDINGS * TEX_MAX;
+        // Two ordinary bank layouts, both visible to every stage, and one update-after-bind layout.
+        const uint32_t bank_ubos = 2 * BANK_UBOS, bank_ssbos = 2, bank_total = bank_ubos + bank_ssbos;
+        limit("boundDescriptorSets", 3, l.maxBoundDescriptorSets);
+        limit("bankUniformBuffersPerStage", bank_ubos, l.maxPerStageDescriptorUniformBuffers);
+        limit("bankUniformBuffersPerPipeline", bank_ubos, l.maxDescriptorSetUniformBuffers);
+        limit("bankStorageBuffersPerStage", bank_ssbos, l.maxPerStageDescriptorStorageBuffers);
+        limit("bankStorageBuffersPerPipeline", bank_ssbos, l.maxDescriptorSetStorageBuffers);
+        limit("bankResourcesPerStage", bank_total, l.maxPerStageResources);
+        // Apple argument-buffer limit, in addition to the Vulkan update-after-bind report.
+        constexpr uint32_t metal_sampler_limit = 996;
+        limit("samplersPerStage", SAMP_MAX, std::min(metal_sampler_limit,
+              std::max(l.maxPerStageDescriptorSamplers, p.maxPerStageDescriptorUpdateAfterBindSamplers)));
+        limit("samplersPerPipeline", SAMP_MAX,
+              std::max(l.maxDescriptorSetSamplers, p.maxDescriptorSetUpdateAfterBindSamplers));
+        limit("sampledImagesPerStage", sampled,
+              std::max(l.maxPerStageDescriptorSampledImages, p.maxPerStageDescriptorUpdateAfterBindSampledImages));
+        limit("sampledImagesPerPipeline", sampled,
+              std::max(l.maxDescriptorSetSampledImages, p.maxDescriptorSetUpdateAfterBindSampledImages));
+        limit("storageImagesPerStage", storage,
+              std::max(l.maxPerStageDescriptorStorageImages, p.maxPerStageDescriptorUpdateAfterBindStorageImages));
+        limit("storageImagesPerPipeline", storage,
+              std::max(l.maxDescriptorSetStorageImages, p.maxDescriptorSetUpdateAfterBindStorageImages));
+        limit("resourcesPerStage", bank_total + sampled + storage + SAMP_MAX,
+              std::max(l.maxPerStageResources, p.maxPerStageUpdateAfterBindResources));
+        limit("updateAfterBindDescriptorsInAllPools", sampled + storage + SAMP_MAX,
+              p.maxUpdateAfterBindDescriptorsInAllPools);
+    }
+
+    void format(const char* name, VkFormat fmt, VkFormatFeatureFlags required) {
+        VkFormatProperties props{};
+        vkGetPhysicalDeviceFormatProperties(g.pd, fmt, &props);
+        const auto have = props.optimalTilingFeatures;
+        check("format", name, required, have, (have & required) == required);
+    }
+
+    bool finish(const std::vector<VkExtensionProperties>& available,
+                const std::vector<const char*>& enabled, bool windowed) {
+        // Driver strings must not break the JSON record.
+        std::string name;
+        for (unsigned char c : std::string(g.props.deviceName)) {
+            if (c == '\"' || c == '\\') name += '\\';
+            name += c < 0x20 ? ' ' : char(c);
+        }
+        HLOG("vkcap", "{\"kind\":\"device\",\"name\":\"%s\",\"apiVersion\":%u,\"driverVersion\":%u,\"windowed\":%s}",
+             name.c_str(), g.props.apiVersion, g.props.driverVersion, windowed ? "true" : "false");
+        check("api", "deviceVulkan13", VK_API_VERSION_1_3, g.props.apiVersion, g.props.apiVersion >= VK_API_VERSION_1_3);
+        for (const auto& e : available) {
+            const bool on = std::any_of(enabled.begin(), enabled.end(), [&](const char* s) { return !strcmp(s, e.extensionName); });
+            HLOG("vkcap", "{\"kind\":\"extension\",\"name\":\"%s\",\"version\":%u,\"enabled\":%s}",
+                 e.extensionName, e.specVersion, on ? "true" : "false");
+        }
+        for (const char* ext : enabled) {
+            const bool advertised = std::any_of(available.begin(), available.end(),
+                                                 [ext](const auto& e) { return !strcmp(ext, e.extensionName); });
+            if (!advertised) check("extension", ext, 1, 0, false);
+        }
+        VkPhysicalDeviceExternalMemoryHostPropertiesEXT host{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+        VkPhysicalDeviceVulkan12Properties p12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &host};
+        VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, &p12};
+        VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p13};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p11};
+        vkGetPhysicalDeviceProperties2(g.pd, &p2);
+        layout_limits(p12);
+        HLOG("vkcap", "{\"kind\":\"property\",\"name\":\"minImportedHostPointerAlignment\",\"have\":%llu}",
+             (unsigned long long)host.minImportedHostPointerAlignment);
+        check("property", "computeSubgroupSize32", 32, p11.subgroupSize, p11.subgroupSize == 32 || g.sg32);
+        constexpr auto sampled = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+        constexpr auto depth = sampled | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                               VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        format("BC1_RGBA_UNORM_BLOCK", VK_FORMAT_BC1_RGBA_UNORM_BLOCK, sampled);
+        format("BC3_UNORM_BLOCK", VK_FORMAT_BC3_UNORM_BLOCK, sampled);
+        format("BC4_UNORM_BLOCK", VK_FORMAT_BC4_UNORM_BLOCK, sampled);
+        format("BC7_UNORM_BLOCK", VK_FORMAT_BC7_UNORM_BLOCK, sampled);
+        format("D16_UNORM", VK_FORMAT_D16_UNORM, depth);
+        format("D32_SFLOAT", VK_FORMAT_D32_SFLOAT, depth);
+        format("D32_SFLOAT_S8_UINT", VK_FORMAT_D32_SFLOAT_S8_UINT, depth);
+        format("R32_UINT", VK_FORMAT_R32_UINT, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT);
+        check("optional", "graphicsPipelineLibrary", 1, g.gpl, g.gpl, false);
+        check("optional", "shaderQuadControl", 1, g.quad_control, g.quad_control, false);
+        HLOG("vkcap", "{\"kind\":\"result\",\"stage\":\"device-preflight\",\"status\":\"%s\",\"failures\":%u,\"degradations\":%u}",
+             errors ? "FAIL" : degradations ? "DEGRADED" : "REQUIRED_PASS", errors, degradations);
+        return !errors;
+    }
+};
+#endif
+
 bool init(HWND hwnd) {
     vkGetInstanceProcAddr = resolve_vulkan_loader(hwnd != nullptr);
     if (!vkGetInstanceProcAddr) {
@@ -1088,10 +1239,12 @@ bool init(HWND hwnd) {
 #else
     std::vector<const char*> dext = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
 #endif
+#ifndef __APPLE__
     if (!has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
         HLOG("vk", "VK_EXT_external_memory_host missing: Vulkan rendering disabled");
         return false;
     }
+#endif
     dext.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
     bool robust2 = has(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
     if (robust2) dext.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
@@ -1118,22 +1271,33 @@ bool init(HWND hwnd) {
     HLOG("vk", "pipelines: %s", g.gpl ? "precompiled shader libraries, fast linking (VK_EXT_graphics_pipeline_library)"
                                        : "full pipelines, compiled at the first draw (no fast-linking libraries)");
     // fonctionnalités
+#ifdef __APPLE__
+    DarwinVkPreflight cap;
+    // Couple each requested feature to its queried counterpart; no second feature allowlist.
+#define REQUEST_FEATURE(group, field, value)                                         \
+    do {                                                                            \
+        (group).field = (value);                                                     \
+        cap.features.push_back({#field, &(group).field, &cap.group.field});             \
+    } while (0)
+#else
+#define REQUEST_FEATURE(group, field, value) ((group).field = (value))
+#endif
     VkPhysicalDeviceDepthClipControlFeaturesEXT dcc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT};
-    dcc.depthClipControl = VK_TRUE;
+    REQUEST_FEATURE(dcc, depthClipControl, g.depth_clip_control);
     VkPhysicalDeviceRobustness2FeaturesEXT rb2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-    rb2.nullDescriptor = VK_TRUE;
+    REQUEST_FEATURE(rb2, nullDescriptor, VK_TRUE);
     // Lectures hors plage bornées à la plage du descripteur et renvoyant 0, comme LDC sur une banque
     // constante du matériel. Sans cela (robustesse v1), une lecture au-delà d'un petit tampon uniforme
     // renvoyait le contenu suivant du pool importé : borne de boucle aberrante (cinématique, boucle à
     // 0x4a00 du matériau principal), GPU bloqué 2 s, réinitialisation (TDR) et périphérique perdu.
-    rb2.robustBufferAccess2 = VK_TRUE;
-    rb2.robustImageAccess2 = VK_TRUE;
+    REQUEST_FEATURE(rb2, robustBufferAccess2, VK_TRUE);
+    REQUEST_FEATURE(rb2, robustImageAccess2, VK_TRUE);
     rb2.pNext = g.depth_clip_control ? &dcc : nullptr;
     VkPhysicalDeviceVulkan13Features f13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
-    f13.dynamicRendering = VK_TRUE;
-    f13.synchronization2 = VK_TRUE;
-    f13.shaderDemoteToHelperInvocation = VK_TRUE;   // capacité émise par glslang pour certains shaders de fragments
-    f13.maintenance4 = VK_TRUE;
+    REQUEST_FEATURE(f13, dynamicRendering, VK_TRUE);
+    REQUEST_FEATURE(f13, synchronization2, VK_TRUE);
+    REQUEST_FEATURE(f13, shaderDemoteToHelperInvocation, VK_TRUE);   // capacité émise par glslang
+    REQUEST_FEATURE(f13, maintenance4, VK_TRUE);
     {
         VkPhysicalDeviceVulkan13Properties p13{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES};
         VkPhysicalDeviceVulkan11Properties p11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES};
@@ -1144,7 +1308,7 @@ bool init(HWND hwnd) {
         g.sg32 = p11.subgroupSize != 32 && p13.minSubgroupSize <= 32 && p13.maxSubgroupSize >= 32 &&
                  (p13.requiredSubgroupSizeStages & VK_SHADER_STAGE_COMPUTE_BIT) && !getenv("RECOMP_NO_SG32");
         if (g.sg32) {
-            f13.subgroupSizeControl = VK_TRUE;
+            REQUEST_FEATURE(f13, subgroupSizeControl, VK_TRUE);
             HLOG("vk", "compute shaders: subgroups of 32 lanes required, like the console's warps (this GPU's default: %u)",
                  p11.subgroupSize);
         } else if (p11.subgroupSize != 32) {
@@ -1153,41 +1317,41 @@ bool init(HWND hwnd) {
     }
     f13.pNext = robust2 ? (void*)&rb2 : (g.depth_clip_control ? (void*)&dcc : nullptr);
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
-    f12.descriptorIndexing = VK_TRUE;
-    f12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-    f12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
-    f12.runtimeDescriptorArray = VK_TRUE;
-    f12.descriptorBindingPartiallyBound = VK_TRUE;
-    f12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
-    f12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
-    f12.shaderStorageImageArrayNonUniformIndexing = VK_TRUE;
-    f12.descriptorBindingVariableDescriptorCount = VK_TRUE;
-    f12.shaderInt8 = VK_TRUE;
-    f12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
-    f12.scalarBlockLayout = VK_TRUE;   // banques de constantes : tableau serré de mots dans un tampon uniforme
+    REQUEST_FEATURE(f12, descriptorIndexing, VK_TRUE);
+    REQUEST_FEATURE(f12, shaderSampledImageArrayNonUniformIndexing, VK_TRUE);
+    REQUEST_FEATURE(f12, shaderStorageBufferArrayNonUniformIndexing, VK_TRUE);
+    REQUEST_FEATURE(f12, runtimeDescriptorArray, VK_TRUE);
+    REQUEST_FEATURE(f12, descriptorBindingPartiallyBound, VK_TRUE);
+    REQUEST_FEATURE(f12, descriptorBindingSampledImageUpdateAfterBind, VK_TRUE);
+    REQUEST_FEATURE(f12, descriptorBindingStorageImageUpdateAfterBind, VK_TRUE);
+    REQUEST_FEATURE(f12, shaderStorageImageArrayNonUniformIndexing, VK_TRUE);
+    REQUEST_FEATURE(f12, descriptorBindingVariableDescriptorCount, VK_TRUE);
+    REQUEST_FEATURE(f12, shaderInt8, VK_TRUE);
+    REQUEST_FEATURE(f12, uniformAndStorageBuffer8BitAccess, VK_TRUE);
+    REQUEST_FEATURE(f12, scalarBlockLayout, VK_TRUE);   // banques de constantes : tableau serré de mots
     // mémoire globale des calculs (LDG/STG/ATOMG) : pointeurs de tampon vers les pools importés
-    f12.bufferDeviceAddress = VK_TRUE;
-    f12.shaderBufferInt64Atomics = VK_TRUE;
-    f12.hostQueryReset = VK_TRUE;   // profileur GPU (RECOMP_GPU_PROFILE) et temps GPU des images (RECOMP_PERF)
-    f12.timelineSemaphore = VK_TRUE;   // soumissions asynchrones (Vk::Slot)
+    REQUEST_FEATURE(f12, bufferDeviceAddress, VK_TRUE);
+    REQUEST_FEATURE(f12, shaderBufferInt64Atomics, VK_TRUE);
+    REQUEST_FEATURE(f12, hostQueryReset, VK_TRUE);   // profileur GPU (RECOMP_GPU_PROFILE, RECOMP_PERF)
+    REQUEST_FEATURE(f12, timelineSemaphore, VK_TRUE);   // soumissions asynchrones (Vk::Slot)
     f12.pNext = &f13;
     VkPhysicalDeviceVulkan11Features f11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES};
     f11.pNext = &f12;
     VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
     f2.pNext = &f11;
-    f2.features.shaderInt64 = VK_TRUE;
-    f2.features.shaderImageGatherExtended = VK_TRUE;   // textureGatherOffset à décalage dynamique (TLD4.AOFFI)
-    f2.features.robustBufferAccess = VK_TRUE;
-    f2.features.independentBlend = VK_TRUE;
-    f2.features.depthClamp = VK_TRUE;
-    f2.features.samplerAnisotropy = VK_TRUE;
-    f2.features.fillModeNonSolid = VK_TRUE;
-    f2.features.fragmentStoresAndAtomics = VK_TRUE;
-    f2.features.shaderClipDistance = VK_TRUE;
-    f2.features.imageCubeArray = VK_TRUE;
-    f2.features.multiViewport = VK_TRUE;
-    f2.features.shaderStorageImageReadWithoutFormat = VK_TRUE;    // GL_EXT_shader_image_load_formatted
-    f2.features.shaderStorageImageWriteWithoutFormat = VK_TRUE;
+    REQUEST_FEATURE(f2.features, shaderInt64, VK_TRUE);
+    REQUEST_FEATURE(f2.features, shaderImageGatherExtended, VK_TRUE);   // textureGatherOffset dynamique (TLD4.AOFFI)
+    REQUEST_FEATURE(f2.features, robustBufferAccess, VK_TRUE);
+    REQUEST_FEATURE(f2.features, independentBlend, VK_TRUE);
+    REQUEST_FEATURE(f2.features, depthClamp, VK_TRUE);
+    REQUEST_FEATURE(f2.features, samplerAnisotropy, VK_TRUE);
+    REQUEST_FEATURE(f2.features, fillModeNonSolid, VK_TRUE);
+    REQUEST_FEATURE(f2.features, fragmentStoresAndAtomics, VK_TRUE);
+    REQUEST_FEATURE(f2.features, shaderClipDistance, VK_TRUE);
+    REQUEST_FEATURE(f2.features, imageCubeArray, VK_TRUE);
+    REQUEST_FEATURE(f2.features, multiViewport, VK_TRUE);
+    REQUEST_FEATURE(f2.features, shaderStorageImageReadWithoutFormat, VK_TRUE);    // GL_EXT_shader_image_load_formatted
+    REQUEST_FEATURE(f2.features, shaderStorageImageWriteWithoutFormat, VK_TRUE);
 #ifndef _WIN32
     // Linux (2026-12-01) : le modèle FP8 du FSR 4 (RDNA 4) passe par les matrices coopératives et les flottants sur
     // 8 bits ; la bibliothèque Linux du FSR ne peut pas les activer elle-même : sans eux, elle prend le modèle INT8
@@ -1204,10 +1368,10 @@ bool init(HWND hwnd) {
         VkPhysicalDeviceFeatures2 q{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
         q.pNext = &q11;
         vkGetPhysicalDeviceFeatures2(g.pd, &q);
-        f12.shaderFloat16 = q12.shaderFloat16;
-        f2.features.shaderInt16 = q.features.shaderInt16;
-        f11.storageBuffer16BitAccess = q11.storageBuffer16BitAccess;
-        f13.shaderIntegerDotProduct = q13.shaderIntegerDotProduct;
+        REQUEST_FEATURE(f12, shaderFloat16, q12.shaderFloat16);
+        REQUEST_FEATURE(f2.features, shaderInt16, q.features.shaderInt16);
+        REQUEST_FEATURE(f11, storageBuffer16BitAccess, q11.storageBuffer16BitAccess);
+        REQUEST_FEATURE(f13, shaderIntegerDotProduct, q13.shaderIntegerDotProduct);
         HLOG("vk", "FSR: half floats %s, 16-bit integers %s, 16-bit storage %s, integer dot product %s",
              q12.shaderFloat16 ? "yes" : "no", q.features.shaderInt16 ? "yes" : "no",
              q11.storageBuffer16BitAccess ? "yes" : "no", q13.shaderIntegerDotProduct ? "yes" : "no");
@@ -1224,10 +1388,10 @@ bool init(HWND hwnd) {
                 dext.push_back(VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
                 dext.push_back(VK_EXT_SHADER_FLOAT8_EXTENSION_NAME);
                 fsr_cm = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR};
-                fsr_cm.cooperativeMatrix = VK_TRUE;
+                REQUEST_FEATURE(fsr_cm, cooperativeMatrix, VK_TRUE);
                 fsr_f8 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT};
-                fsr_f8.shaderFloat8 = VK_TRUE;
-                fsr_f8.shaderFloat8CooperativeMatrix = VK_TRUE;
+                REQUEST_FEATURE(fsr_f8, shaderFloat8, VK_TRUE);
+                REQUEST_FEATURE(fsr_f8, shaderFloat8CooperativeMatrix, VK_TRUE);
                 fsr_f8.pNext = f2.pNext;
                 fsr_cm.pNext = &fsr_f8;
                 f2.pNext = &fsr_cm;
@@ -1249,13 +1413,13 @@ bool init(HWND hwnd) {
     }
     if (gpu_diag && has(VK_EXT_DEVICE_FAULT_EXTENSION_NAME)) {
         dext.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
-        fault.deviceFault = VK_TRUE;
+        REQUEST_FEATURE(fault, deviceFault, VK_TRUE);
         fault.pNext = f2.pNext;
         f2.pNext = &fault;
         g.device_fault = true;
     }
     if (g.gpl) {
-        gplf.graphicsPipelineLibrary = VK_TRUE;
+        REQUEST_FEATURE(gplf, graphicsPipelineLibrary, VK_TRUE);
         gplf.pNext = f2.pNext;
         f2.pNext = &gplf;
     }
@@ -1277,14 +1441,23 @@ bool init(HWND hwnd) {
     if (g.quad_control) {
         dext.push_back(VK_KHR_SHADER_QUAD_CONTROL_EXTENSION_NAME);
         dext.push_back(VK_KHR_SHADER_MAXIMAL_RECONVERGENCE_EXTENSION_NAME);
-        qcf.shaderQuadControl = VK_TRUE;
-        mrf.shaderMaximalReconvergence = VK_TRUE;
+        REQUEST_FEATURE(qcf, shaderQuadControl, VK_TRUE);
+        REQUEST_FEATURE(mrf, shaderMaximalReconvergence, VK_TRUE);
         mrf.pNext = f2.pNext;
         qcf.pNext = &mrf;
         f2.pNext = &qcf;
         HLOG("vk", "fragment shaders: full pixel quads (VK_KHR_shader_quad_control), helper pixels take part in votes");
     }
+#undef REQUEST_FEATURE
     if (avec_dlss) dlss::extensions_peripherique(g.inst, g.pd, g.props, exts, dext);   // NGX : toutes ou aucune
+#ifdef __APPLE__
+    cap.query_features(f2, cap.f11, cap.f12, cap.f13, cap.dcc, cap.rb2, cap.gplf,
+                       cap.fsr_cm, cap.fsr_f8, cap.fault, cap.qcf, cap.mrf);
+    if (!cap.finish(exts, dext, hwnd != nullptr)) {
+        HLOG("vk", "Vulkan device preflight rejected this renderer contract (%u unmet requirements)", cap.errors);
+        return false;
+    }
+#endif
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
     qci.queueFamilyIndex = g.qf;

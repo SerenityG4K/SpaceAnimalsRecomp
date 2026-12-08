@@ -1,0 +1,60 @@
+#!/usr/bin/env python3
+"""Exercise the production Vulkan preflight with a locally linked arm64 binary.
+
+Set RECOMP_VK_TEST_EXE to the absolute path to recomp_main. The windowless
+precompile worker does not need a game image, display, or existing shader cache.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+EXE = os.environ.get("RECOMP_VK_TEST_EXE")
+
+
+@unittest.skipUnless(sys.platform == "darwin" and EXE, "requires RECOMP_VK_TEST_EXE on Darwin")
+class DarwinVulkanPreflightTest(unittest.TestCase):
+    def test_windowless_worker_reports_the_actual_device_contract(self):
+        exe = Path(EXE)
+        self.assertTrue(exe.is_absolute() and exe.is_file(), exe)
+        # The runtime looks for settings and shader caches beside its executable.
+        # Keep the test isolated even on devices which pass the preflight.
+        with tempfile.TemporaryDirectory(prefix="recomp-vk-preflight-", dir=exe.parent) as work:
+            isolated_exe = Path(work) / exe.name
+            os.link(exe.resolve(), isolated_exe)
+            log = Path(work) / "precompile.log"
+            env = dict(os.environ, RECOMP_PRECOMPILE_ENFANT="1", MVK_CONFIG_LOG_LEVEL="1")
+            proc = subprocess.run([isolated_exe, "--precompile", "--log", log], cwd=work, env=env,
+                                  text=True, capture_output=True, timeout=10)
+            text = log.read_text(encoding="utf-8", errors="replace")
+        records = [json.loads(line.split("] ", 2)[-1]) for line in text.splitlines()
+                   if re.search(r"\[vkcap\s*\] \{", line)]
+        self.assertTrue(records, text + proc.stderr)
+        results = [r for r in records if r["kind"] == "result"]
+        self.assertEqual(len(results), 1)
+        kinds = {r["kind"] for r in records}
+        self.assertTrue({"device", "extension", "feature", "limit", "format"} <= kinds)
+        self.assertTrue(any(r["kind"] == "feature" and r["name"] == "shaderBufferInt64Atomics"
+                            for r in records))
+        self.assertTrue(any(r["kind"] == "limit" and r["name"] == "samplersPerStage"
+                            for r in records))
+        failures = [r for r in records if r.get("status") == "FAIL" and r["kind"] != "result"]
+        self.assertEqual(results[0]["failures"], len(failures))
+        for row in (r for r in records if r["kind"] == "limit"):
+            self.assertEqual(row["status"] == "FAIL", row["need"] > row["have"], row)
+        if failures:
+            self.assertEqual(results[0]["status"], "FAIL")
+            self.assertEqual(proc.returncode, 1)
+            self.assertNotIn("vkCreateDevice", text + proc.stderr)
+        else:
+            self.assertIn(results[0]["status"], {"REQUIRED_PASS", "DEGRADED"})
+        self.assertNotIn("SDL Vulkan surface created", text)
+
+
+if __name__ == "__main__":
+    unittest.main()
