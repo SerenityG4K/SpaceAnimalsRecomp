@@ -1632,14 +1632,20 @@ inline void spirv_pour_chaque_idref(uint16_t op, const uint32_t* ops, size_t n, 
                                     uint32_t largeur_lit = 1) {
     using namespace vkrscan;
     const EntreeMotif* e = trouve_motif(op);
-    size_t pos = 0;
+    size_t pos = 0, el = 0;
+    // OpSpecConstantOp : les trois opérations composites ont des indices littéraux.
+    // Le motif imbriqué décrit déjà ces opérandes, après le couple type/résultat.
+    if (op == 52 && n >= 3 && (ops[2] == 79 || ops[2] == 81 || ops[2] == 82)) {
+        e = trouve_motif((uint16_t)ops[2]);
+        pos = 3;
+        el = 2;
+    }
     if (!e) {
         for (; pos < n; pos++) visiteur(ops[pos]);   // opcode inconnu : scrutin total
         return;
     }
     const uint8_t* motif = motifs + e->off;
     size_t nel = e->n;
-    size_t el = 0;
     while (pos < n) {
         if (el >= nel) {
             for (; pos < n; pos++) visiteur(ops[pos]);   // queue inattendue : conservateur

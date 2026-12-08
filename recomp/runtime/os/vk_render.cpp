@@ -153,7 +153,7 @@ inline uint64_t hz_ns(std::chrono::steady_clock::time_point t0) {   // ns écoul
     X(vkCmdSetStencilWriteMask) X(vkCmdSetBlendConstants) X(vkDeviceWaitIdle) X(vkCmdSetDepthBias)             \
     X(vkDestroyImageView) X(vkDestroyImage) X(vkFreeMemory) X(vkDestroySemaphore) X(vkDestroyFence) \
     X(vkDestroyBuffer) X(vkUnmapMemory) \
-    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer)            \
+    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) \
     X(vkCmdSetCheckpointNV) X(vkGetQueueCheckpointDataNV) X(vkGetDeviceFaultInfoEXT) X(vkInvalidateMappedMemoryRanges) \
     X(vkGetBufferDeviceAddress) X(vkCreateQueryPool) X(vkResetQueryPool) X(vkCmdWriteTimestamp2) X(vkGetQueryPoolResults) \
     X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue)                                                       \
@@ -255,6 +255,7 @@ struct Vk {
     std::vector<VkImage> scimgs;
     HWND hwnd = nullptr;
     bool sc_stale = false;   // swapchain périmée (fenêtre réduite ou redimensionnée) : recréée à la présentation
+    bool sc_readback = false;                      // capture opt-in, seulement si la surface permet TRANSFER_SRC
     int last_present_w = 0, last_present_h = 0;   // journal de la mise à l'échelle de présentation
     // RECOMP_GPU_PROFILE=N : horodatages GPU de chaque dessin / calcul de l'image N, sommés par programme
     VkQueryPool qpool = VK_NULL_HANDLE;
@@ -355,11 +356,9 @@ struct Vk {
     // reste l'échantillonneur par défaut du préremplissage.
     VkBuffer smtbuf = VK_NULL_HANDLE;
     VkDeviceMemory smtmem = VK_NULL_HANDLE;
-    uint32_t* smtptr = nullptr;   // 4096 mots, un par identifiant du jeu ; zéro = non attribué → défaut
     // État logique des traductions : la valeur que le flux de commandes aura au point d'enregistrement en cours.
-    // C'est l'unique état de comparaison — la mémoire visible du GPU (smtptr) reflète le passé de la file, pas le
-    // flux en cours d'enregistrement ; la lire pour décider désynchronise la table dès qu'une réécriture aller-retour
-    // survient dans la même image. smt_logi est mis à jour à l'enregistrement, jamais à l'exécution.
+    // C'est l'unique état de comparaison : la mémoire GPU reflète le passé de la file, pas le flux en cours
+    // d'enregistrement. smt_logi est mis à jour à l'enregistrement, jamais à l'exécution.
     uint32_t smt_logi[4096] = {};   // SAMP_MAX (déclaré plus bas)
     std::unordered_map<uint64_t, uint32_t> smp_slot;   // objet VkSampler → emplacement compact
     uint32_t smp_next = 1;
@@ -740,6 +739,12 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
     ci.imageExtent = ext;
     ci.imageArrayLayers = 1;
     ci.imageUsage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    const char* capture_dir = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_DIR");
+    g.sc_readback = capture_dir && *capture_dir && (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) &&
+                    (sf.format == VK_FORMAT_B8G8R8A8_SRGB || sf.format == VK_FORMAT_B8G8R8A8_UNORM ||
+                     sf.format == VK_FORMAT_R8G8B8A8_SRGB || sf.format == VK_FORMAT_R8G8B8A8_UNORM);
+    if (g.sc_readback) ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    else if (capture_dir && *capture_dir) HLOG("vk", "swapchain capture unavailable: unsupported format or transfer source");
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
@@ -863,22 +868,17 @@ bool create_layouts() {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &g.dsl_tex;
     VKCHK(vkAllocateDescriptorSets(g.dev, &ai, &g.texset));
-    // table de traduction des échantillonneurs : un mot par identifiant du jeu, en mémoire hôte cohérente.
-    // Après l'initialisation, elle n'est écrite que par vkCmdUpdateBuffer dans le flux de commandes (publication
-    // ordonnancée, voir bind_samp_id) — plus aucune écriture hôte une fois l'amorçage passé.
+    // Table de traduction en mémoire GPU : mise à zéro avec les descripteurs factices avant le premier dessin,
+    // puis écrite uniquement par vkCmdUpdateBuffer dans le flux de commandes (voir bind_samp_id).
     if (!make_buffer(SAMP_MAX * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g.smtbuf, &g.smtmem) ||
-        vkMapMemory(g.dev, g.smtmem, 0, SAMP_MAX * 4, 0, (void**)&g.smtptr) != VK_SUCCESS) {
+                     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &g.smtbuf, &g.smtmem)) {
         HLOG("vk", "sampler translation table unavailable");
-        // make_buffer peut avoir réussi et la projection échoué : ne pas laisser le couple derrière
         if (g.smtbuf != VK_NULL_HANDLE) vkDestroyBuffer(g.dev, g.smtbuf, nullptr);
         if (g.smtmem != VK_NULL_HANDLE) vkFreeMemory(g.dev, g.smtmem, nullptr);
         g.smtbuf = VK_NULL_HANDLE;
         g.smtmem = VK_NULL_HANDLE;
-        g.smtptr = nullptr;
         return false;
     }
-    memset(g.smtptr, 0, SAMP_MAX * 4);
     VkDescriptorBufferInfo smti{g.smtbuf, 0, SAMP_MAX * 4};
     VkWriteDescriptorSet smtw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     smtw.dstSet = g.texset;
@@ -1444,6 +1444,9 @@ bool init(HWND hwnd) {
     // mémoire globale des calculs (LDG/STG/ATOMG) : pointeurs de tampon vers les pools importés
     REQUEST_FEATURE(f12, bufferDeviceAddress, VK_TRUE);
 #ifdef __APPLE__
+    // glslang émet VulkanMemoryModel pour les atomiques cohérentes par adresse (ATOMG).
+    // Elles utilisent la portée QueueFamily : pas besoin de vulkanMemoryModelDeviceScope.
+    REQUEST_FEATURE(f12, vulkanMemoryModel, VK_TRUE);
     REQUEST_FEATURE(f12, shaderBufferInt64Atomics, DARWIN_INT64_ATOMICS);
 #else
     REQUEST_FEATURE(f12, shaderBufferInt64Atomics, VK_TRUE);
@@ -2349,7 +2352,7 @@ void mem_map_log(uint64_t frame) {
              (unsigned long long)g_vk_suivi.nombre[2], gt.c_str());
         HLOG("mem", "  images: %zu alive (%.0f MB orphaned), %zu awaiting destruction, %zu staging buffers pending; "
                     "texture-set writes: %llu in %llu calls",
-             g.images.size(), g.unref_bytes / 1048576.0, g.dead_images.size(), g.staging.size(),
+             g.images.size(), g.unref_bytes / 1048576.0, g.dead_images.size() + g.dead_zombie.size(), g.staging.size(),
              (unsigned long long)g.tex_writes, (unsigned long long)g.tex_write_calls);
         // Textures envoyées au GPU dont les données restent aussi dans la mémoire du jeu (sur la console, c'est la même
         // mémoire) : ce que rendre ces pages à Windows ferait gagner au plus. « pages entières » : les pages de 4 Ko
@@ -2611,6 +2614,8 @@ VkImageView vue_factice(uint32_t binding) {
 }
 
 bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enregistrement
+    // Les identifiants non publiés doivent tous sélectionner le sampler factice (slot 0).
+    vkCmdFillBuffer(g.cb, g.smtbuf, 0, VK_WHOLE_SIZE, 0);
     VkDeviceMemory m1{}, m2{}, m3{}, mc{};
     VkImage i1 = dummy_image(VK_IMAGE_TYPE_1D, 1, false, &m1), i2 = dummy_image(VK_IMAGE_TYPE_2D, 1, false, &m2),
             i3 = dummy_image(VK_IMAGE_TYPE_3D, 1, false, &m3), ic = dummy_image(VK_IMAGE_TYPE_2D, 6, true, &mc);
@@ -3548,6 +3553,7 @@ struct Readback {
     uint32_t w, h;
     std::string path;
     int depth = 0;   // 0 : RGBA8 ; 4 : profondeur 32 bits (flottant ou 24+8), 2 : 16 bits → niveaux de gris
+    bool bgra = false;
     bool dfloat = false;
     uint64_t raw_addr = 0, raw_size = 0;   // gpu_peek : octets bruts vus par le GPU
     bool raw_host = false;                  // raw_addr est un pointeur hôte (diagnostic de l'anneau)
@@ -3747,6 +3753,9 @@ void free_staging() {   // après une attente de la barrière du GPU
                     HLOG("vk", "GPU readback %s (0x%llx +0x%llx): identical to the CPU", r.path.c_str(),
                          (unsigned long long)r.raw_addr, (unsigned long long)r.raw_size);
             } else if (!r.depth) {
+                if (r.bgra)
+                    for (size_t i = 0, end = (size_t)r.w * r.h * 4; i < end; i += 4)
+                        std::swap(p[i], p[i + 2]);
                 write_png(r.path.c_str(), p, r.w, r.h);
             } else {   // profondeur : niveaux de gris étirés entre min et max (hors 0 et 1 exacts)
                 std::vector<float> d((size_t)r.w * r.h);
@@ -4990,6 +4999,10 @@ Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string
     }
     return nullptr;
 }
+// Définie plus bas, avec le cache des liaisons : une traduction publiée dans smt fait tomber l'entrée de
+// l'échantillonneur et invalide le saut d'étage — sans cela, une réécriture depuis un calcul (bind direct,
+// pool différent) laissait les dessins graphiques lire la traduction dépassée toute l'image (revue gate-3 r4).
+void lie_samp_invalide(uint32_t sid);
 void bind_samp_id(uint32_t sid, uint64_t samppool) {
     nvn::SamplerInfo si;
     bool have_s = false;
@@ -5018,6 +5031,7 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
         if (!smp) return;   // No valid sampler; never write a null sampler into the set.
         auto& w = g.samp_written[sid];
         if (w != (uint64_t)smp) {
+            const bool deja_lie = w != 0;
             {
                 static const long sw = getenv("RECOMP_SAMP_WATCH") ? atol(getenv("RECOMP_SAMP_WATCH")) : -1;
                 static int nrw = 0;
@@ -5064,33 +5078,39 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                 // postérieurs. Première publication et réécriture sont le même cas — l'emplacement 0 du
                 // préremplissage n'a rien de spécial : une traduction déjà correcte ne déclenche simplement
                 // rien (la mémoire GPU est nulle à l'initialisation, comme smt_logi).
-                if (g.smt_logi[sid]) {
+                if (deja_lie) {
                     static int nvid = 0;
                     if (nvid++ < 8)
                         HLOG("vk", "sampler slot %u rewritten: in-stream publication ordered with the draws (frame %llu)",
                              sid, (unsigned long long)g.cur_frame + 1);
                 }
                 end_render();
-                VkMemoryBarrier2 mb1{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                VkBufferMemoryBarrier2 mb1{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+                mb1.srcQueueFamilyIndex = mb1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+                mb1.buffer = g.smtbuf;
+                mb1.offset = sid * 4ull;
+                mb1.size = sizeof(slot);
                 mb1.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                mb1.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                // WAR : l'ordre d'exécution suffit ; WAW : rend disponible la dernière écriture.
+                mb1.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
                 mb1.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
                 mb1.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
                 VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-                di1.memoryBarrierCount = 1;
-                di1.pMemoryBarriers = &mb1;
+                di1.bufferMemoryBarrierCount = 1;
+                di1.pBufferMemoryBarriers = &mb1;
                 vkCmdPipelineBarrier2(g.cb, &di1);
-                vkCmdUpdateBuffer(g.cb, g.smtbuf, sid * 4ull, 4, &slot);
-                VkMemoryBarrier2 mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                vkCmdUpdateBuffer(g.cb, g.smtbuf, mb1.offset, sizeof(slot), &slot);
+                VkBufferMemoryBarrier2 mb2 = mb1;
                 mb2.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
                 mb2.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
                 mb2.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
                 mb2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
                 VkDependencyInfo di2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-                di2.memoryBarrierCount = 1;
-                di2.pMemoryBarriers = &mb2;
+                di2.bufferMemoryBarrierCount = 1;
+                di2.pBufferMemoryBarriers = &mb2;
                 vkCmdPipelineBarrier2(g.cb, &di2);
                 g.smt_logi[sid] = slot;
+                lie_samp_invalide(sid);
             }
         }
     }
@@ -5125,6 +5145,13 @@ void lie_raz() { g_lie_raz++; }
 void lie_tombe(uint32_t binding, uint32_t element) {
     g_lie_evt++;
     if (binding < 8 && element < TEX_MAX && !g_lie_tex.empty()) g_lie_tex[element * 8 + binding].tampon = 0;
+}
+
+// la traduction d'un échantillonneur change dans smt (bind_samp_id, publication en flux) : son entrée tombe et
+// les étages ne sont plus sautés — le descripteur compact, lui, ne change pas (lie_tombe ne suffit plus).
+void lie_samp_invalide(uint32_t sid) {
+    g_lie_evt++;
+    if (!g_lie_samp.empty()) g_lie_samp[sid].tampon = 0;
 }
 
 // Générations des pools de l'état, lues une fois par dessin ou calcul
@@ -9582,6 +9609,53 @@ void capture(uint64_t texkey, uint64_t frame, const char* label) {
     g_readbacks.push_back(r);
 }
 
+// Relit l'image de présentation et la rend à son appelant en TRANSFER_DST_OPTIMAL.
+static void capture_swapchain(VkImage image, const char* dir, uint64_t frame, const char* suffix) {
+    Readback r{};
+    r.w = g.scext.width;
+    r.h = g.scext.height;
+    r.bgra = g.scfmt == VK_FORMAT_B8G8R8A8_SRGB || g.scfmt == VK_FORMAT_B8G8R8A8_UNORM;
+    if (!make_buffer((uint64_t)r.w * r.h * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &r.b, &r.m))
+        return;
+    VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    ib.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ib.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+    ib.dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    ib.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    ib.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    ib.srcQueueFamilyIndex = ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = image;
+    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkDependencyInfo dep{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    dep.imageMemoryBarrierCount = 1;
+    dep.pImageMemoryBarriers = &ib;
+    vkCmdPipelineBarrier2(g.cb, &dep);
+    VkBufferImageCopy copy{};
+    copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    copy.imageExtent = {r.w, r.h, 1};
+    vkCmdCopyImageToBuffer(g.cb, image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, r.b, 1, &copy);
+    ib.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    ib.srcAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ib.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    std::swap(ib.oldLayout, ib.newLayout);
+    VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+    bb.srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT;
+    bb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    bb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    bb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.buffer = r.b;
+    bb.size = VK_WHOLE_SIZE;
+    dep.bufferMemoryBarrierCount = 1;
+    dep.pBufferMemoryBarriers = &bb;
+    vkCmdPipelineBarrier2(g.cb, &dep);
+    r.path = std::string(dir) + "/swap_" + std::to_string(frame) + "_" + suffix + ".png";
+    g_readbacks.push_back(std::move(r));
+}
+
 // RECOMP_PERF=1 : temps par étape de la présentation (moyennes et pires cas toutes les 120 images)
 struct PerfAcc {
     double sum[6] = {}, mx[6] = {};
@@ -9784,7 +9858,13 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     }
     // Menu en jeu (menu.h, F1), compteur d'images : par-dessus l'image du jeu, à la taille de la fenêtre. L'image
     // d'écran est en TRANSFER_DST_OPTIMAL avant et après ; rien n'est enregistré quand rien ne se montre.
+    static const char* sc_dir = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_DIR");
+    static const char* sc_every_env = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_EVERY");
+    static const long sc_every = sc_every_env ? atol(sc_every_env) : 300;
+    const bool sc_capture = have && g.sc_readback && sc_every > 0 && frame % (uint64_t)sc_every == 0;
+    if (sc_capture) capture_swapchain(dst, sc_dir, frame, "before");
     if (have) menu::vk::presenter(g.cb, idx, g.scext.width, g.scext.height);
+    if (sc_capture) capture_swapchain(dst, sc_dir, frame, menu::ouvert() ? "open_after" : "closed_after");
     ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
     ib.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;

@@ -67,6 +67,10 @@ parse lines matching `\[vkcap\s*\] \{`).
   A definitive verdict needs a side-by-side frame comparison against a console or
   NVIDIA reference capture at edge-heavy content (fur, silhouettes), possible now
   that colour is correct.
+  The stock Apple Silicon run used 15 shaders whose cache modules declared
+  `QuadControlKHR`, rendered nonblank frames, and presented through four live
+  resizes without a device loss. The console/NVIDIA comparison was not run;
+  the local run verifies the fallback, not cross-platform pixel equivalence.
 
 ## 3. Out-of-range image access — RESOLVED 2026-12-07
 
@@ -140,13 +144,9 @@ multi-channel `sample()` the way the original writeup claimed.
   clean; zero depth=1 T2D contamination; zero duplicate image types. Boot: 0 pipeline
   failures, 0 skipped draws, 0 `[mvk-error]` lines; pipelines.cache embedded MSL holds
   22 `depth2d` T2DSH array declarations and 349 `sample_compare` calls, with zero
-  depth-typed T2D arrays and **zero float4 splats**. Caveat on visual evidence: no
-  close-up capture of a shadowed character (Pepper/James) exists from after `4b87147` —
-  the cited intro/gameplay frames (blue thrusters, orange nebula, green UI) use
-  unshadowed `texture2d` shaders that were never collapsed, so they prove the boot is
-  clean, not that fur albedo recovered. The strongest direct evidence is a distant
-  3-ship `rt_3009` frame with intact blue Arwing wing stripes; a close-up shadowed-character
-  capture remains on the frame-verification list.
+  depth-typed T2D arrays and **zero float4 splats**. Later private close-ups of
+  Pepper and Peppy show multi-channel fur and material color; the captures
+  are visual corroboration, not a side-by-side reference comparison.
 
 ## 6. Vertex attribute type mismatch on integer formats — RESOLVED 2026-12-07
 
@@ -174,7 +174,7 @@ type families (a float shader input cannot be fed by a UInt8 attribute).
   The integer-input pipelines carried the majority of scene geometry; nearly triple the
   draws now reach the GPU with zero drops in every sampled frame.
 - **Verification**: boot with gameplay key script — **28 → 0 pipeline creation
-  failures**; unit suite `recomp/verif/test_darwin_vk_retype.py` 12/12; corpus scan
+  failures**; unit suite `recomp/verif/test_darwin_vk_retype.py` 25/25; corpus scan
   (2026-12-08, hardened scan): **1110/1134** vertex shaders retype clean, **zero
   refusals** — the remaining 24 have no integer inputs at all. The earlier "234
   legitimate refusals" figure was itself mostly false positives: OpMemberDecorate

@@ -532,6 +532,10 @@ class RetypeScanGrammarTest(unittest.TestCase):
         cases = [
             (43, 1, [8, 50, 0, 100], []),                        # OpConstant 64-bit
             (50, 1, [8, 51, 1, 100], []),                        # OpSpecConstant 64-bit
+            (52, 1, [8, 51, 79, 55, 56, 100, 101], [55, 56]),    # SpecConstantOp VectorShuffle
+            (52, 1, [8, 51, 81, 100, 101], [100]),                # CompositeExtract: real ID vs literal
+            (52, 1, [8, 51, 82, 54, 55, 100], [54, 55]),          # CompositeInsert
+            (52, 1, [8, 51, 0x10051, 100, 101], [100, 101]),     # invalid embedded opcode: conservative
             (246, 1, [70, 71, 0x9, 100], [70, 71]),              # Unroll | DependencyLength
             (62, 1, [50, 51, 0x3, 100], [50, 51]),               # Volatile | Aligned
             (63, 1, [50, 51, 0x3, 100, 0x1], [50, 51]),          # two memory-access operands

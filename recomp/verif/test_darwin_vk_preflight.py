@@ -43,6 +43,9 @@ class DarwinVulkanPreflightTest(unittest.TestCase):
         self.assertEqual(features["shaderBufferInt64Atomics"]["need"], 0)
         self.assertEqual(features["shaderInt64"]["need"], 1)
         self.assertEqual(features["bufferDeviceAddress"]["need"], 1)
+        # Coherent buffer-reference LDG/STG/ATOMG output declares VulkanMemoryModel.
+        self.assertIn("vulkanMemoryModel", features)
+        self.assertEqual(features["vulkanMemoryModel"]["need"], 1)
         self.assertEqual(features["nullDescriptor"]["need"], 0)
         # robustness2 is no longer required: constant-bank out-of-range reads are bounded
         # shader-side (glsl.py guard on the pushed bank sizes), never beyond the descriptor.
