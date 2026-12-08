@@ -14,6 +14,10 @@ void* gfx_window_handle();                             // HWND (moteur Vulkan) ;
 // Linux (present.cpp, SDL3) : boucle d'événements du fil principal tant que fini(arg) est faux (run_main_thread) ;
 // extensions d'instance Vulkan et surface de la fenêtre ; taille de la fenêtre en pixels
 void gfx_boucle_principale(bool (*fini)(void*), void* arg);
+#ifdef __APPLE__
+// Loader selected by SDL for the live window; waits for video initialization.
+void (*gfx_vk_get_proc())();
+#endif
 bool gfx_vk_extensions(std::vector<const char*>& ext);
 bool gfx_vk_surface(void* instance, void* gipa, uint64_t* surface);
 void gfx_window_pixels(int* w, int* h);

@@ -728,6 +728,14 @@ void gfx_open_window(int width, int height) {
 
 void* gfx_window_handle() { return g_win.load(); }
 
+#ifdef __APPLE__
+void (*gfx_vk_get_proc())() {
+    std::unique_lock<std::mutex> lk(g_lk);
+    g_cv.wait(lk, [] { return g_video || g_video_echec; });
+    return g_video ? SDL_Vulkan_GetVkGetInstanceProcAddr() : nullptr;
+}
+#endif
+
 bool gfx_vk_extensions(std::vector<const char*>& ext) {
     Uint32 n = 0;
     const char* const* e = SDL_Vulkan_GetInstanceExtensions(&n);
@@ -737,9 +745,26 @@ bool gfx_vk_extensions(std::vector<const char*>& ext) {
 }
 
 bool gfx_vk_surface(void* instance, void*, uint64_t* surface) {
+#ifdef __APPLE__
+    struct SurfaceRequest {
+        VkInstance instance;
+        VkSurfaceKHR surface{};
+        bool ok = false;
+    } request{(VkInstance)instance};
+    // The Cocoa window's Metal layer belongs to the SDL event thread.
+    if (!SDL_RunOnMainThread([](void* data) {
+            auto& r = *static_cast<SurfaceRequest*>(data);
+            if (SDL_Window* window = g_win.load()) {
+                r.ok = SDL_Vulkan_CreateSurface(window, r.instance, nullptr, &r.surface);
+                if (!r.ok) HLOG("gfx", "SDL Vulkan surface: %s", SDL_GetError());
+            }
+        }, &request, true) || !request.ok) return false;
+    *surface = (uint64_t)request.surface;
+#else
     VkSurfaceKHR s = 0;
     if (!g_win.load() || !SDL_Vulkan_CreateSurface(g_win.load(), (VkInstance)instance, nullptr, &s)) return false;
     *surface = (uint64_t)s;
+#endif
     return true;
 }
 

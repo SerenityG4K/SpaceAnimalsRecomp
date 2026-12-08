@@ -22,7 +22,7 @@
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
 #else
-// Linux : surface créée par SDL3 (present.cpp, gfx_vk_surface), libvulkan.so.1 chargée à l'exécution
+// Non-Windows surfaces are created by SDL3 (present.cpp, gfx_vk_surface).
 #include "plat_linux.h"
 #include <dlfcn.h>
 #include <signal.h>
@@ -33,10 +33,21 @@
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 typedef void* HWND;
+#ifdef __APPLE__
+// Only for windowless precompilation, which runs before the SDL event loop.
+HMODULE load_darwin_vulkan_for_precompile() {
+    for (const char* path : {"vulkan.framework/vulkan", "libvulkan.1.dylib",
+                             "MoltenVK.framework/MoltenVK", "libMoltenVK.dylib"}) {
+        if (void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL)) return lib;
+    }
+    return nullptr;
+}
+#else
 inline HMODULE LoadLibraryW(const wchar_t*) {
     void* l = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
     return l ? l : dlopen("libvulkan.so", RTLD_NOW | RTLD_GLOBAL);
 }
+#endif
 inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); }
 #endif
 
@@ -220,7 +231,6 @@ struct ShaderMod {
 
 struct Vk {
     bool ok = false, failed = false;
-    HMODULE lib = nullptr;
     VkInstance inst = VK_NULL_HANDLE;
     VkPhysicalDevice pd = VK_NULL_HANDLE;
     VkPhysicalDeviceProperties props{};
@@ -855,13 +865,47 @@ int choisir_carte(const std::vector<CarteVue>& cartes, bool* nommee) {
     return choix;
 }
 
+PFN_vkGetInstanceProcAddr resolve_vulkan_loader(bool live_window_path) {
+#ifdef __APPLE__
+    if (live_window_path) {
+        // Use the same dispatch library SDL will use for the Metal surface.
+        return reinterpret_cast<PFN_vkGetInstanceProcAddr>(gfx_vk_get_proc());
+    }
+    static const HMODULE lib = load_darwin_vulkan_for_precompile();
+#else
+    (void)live_window_path;
+    static const HMODULE lib = LoadLibraryW(L"vulkan-1.dll");  // Keep dispatch functions valid for process lifetime.
+#endif
+    return lib ? (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr") : nullptr;
+}
+
+#ifdef __APPLE__
+VkInstanceCreateFlags portability_flags(PFN_vkEnumerateInstanceExtensionProperties enumerate,
+                                        std::vector<const char*>& enabled) {
+    const char* name = VK_KHR_PORTABILITY_ENUMERATION_EXTENSION_NAME;
+    if (!enumerate) return 0;
+    uint32_t count = 0;
+    if (enumerate(nullptr, &count, nullptr) != VK_SUCCESS || !count) return 0;
+    std::vector<VkExtensionProperties> available(count);
+    const VkResult result = enumerate(nullptr, &count, available.data());
+    if (result != VK_SUCCESS && result != VK_INCOMPLETE) return 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (strcmp(available[i].extensionName, name) != 0) continue;
+        if (std::none_of(enabled.begin(), enabled.end(), [name](const char* ext) { return strcmp(ext, name) == 0; }))
+            enabled.push_back(name);
+        return VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR;
+    }
+    return 0;  // Direct MoltenVK does not require the loader's enumeration opt-in.
+}
+#endif
+
 }  // namespace
 
 // Carte que init prendra, connue avant lui par une énumération à part : instance Vulkan temporaire et pointeurs de
 // fonction locaux (rien de partagé avec init, qui peut tourner sur un autre fil). Pour le DLSS (dlss.cpp, carte_dlss) :
 // son mode de super résolution règle l'échelle du rendu dès la lecture des variables du moteur, avant init.
 bool carte_prevue(std::string* nom, uint32_t* fabricant) {
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     // Linux : attendre que le fil principal ait fini d'initialiser la vidéo de SDL et d'y charger Vulkan
     // (gfx_screen_size ne revient qu'après). Sans cela, cette énumération (demandée dès la lecture des réglages du
     // moteur quand le DLSS est choisi) tombait pendant SDL_Vulkan_LoadLibrary, et libvulkan.so.1 appelait un pointeur
@@ -872,9 +916,7 @@ bool carte_prevue(std::string* nom, uint32_t* fabricant) {
         gfx_screen_size(&largeur, &hauteur);
     }
 #endif
-    HMODULE lib = LoadLibraryW(L"vulkan-1.dll");   // gardée chargée : le jeu s'en sert ensuite
-    if (!lib) return false;
-    const auto gipa = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(lib, "vkGetInstanceProcAddr");
+    const auto gipa = resolve_vulkan_loader(true);
     const auto creer = gipa ? (PFN_vkCreateInstance)gipa(nullptr, "vkCreateInstance") : nullptr;
     if (!creer) return false;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -882,6 +924,13 @@ bool carte_prevue(std::string* nom, uint32_t* fabricant) {
     app.apiVersion = VK_API_VERSION_1_3;
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+#ifdef __APPLE__
+    std::vector<const char*> iext;
+    const auto enumerate = (PFN_vkEnumerateInstanceExtensionProperties)gipa(nullptr, "vkEnumerateInstanceExtensionProperties");
+    ici.flags = portability_flags(enumerate, iext);
+    ici.enabledExtensionCount = (uint32_t)iext.size();
+    ici.ppEnabledExtensionNames = iext.data();
+#endif
     VkInstance inst = VK_NULL_HANDLE;
     if (creer(&ici, nullptr, &inst) != VK_SUCCESS) return false;
     const auto detruire = (PFN_vkDestroyInstance)gipa(inst, "vkDestroyInstance");
@@ -922,15 +971,15 @@ extern thread_local bool t_vbw_muet;
 namespace {
 
 bool init(HWND hwnd) {
-    g.lib = LoadLibraryW(L"vulkan-1.dll");
-    if (!g.lib) {
-        HLOG("vk", "vulkan-1.dll not found");
+    vkGetInstanceProcAddr = resolve_vulkan_loader(hwnd != nullptr);
+    if (!vkGetInstanceProcAddr) {
+        HLOG("vk", "Vulkan loader unavailable (%s)", hwnd ? "windowed" : "precompile");
         return false;
     }
-    vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(g.lib, "vkGetInstanceProcAddr");
 #define LOADG(n) n = (PFN_##n)vkGetInstanceProcAddr(nullptr, #n);
     VK_GLOBAL(LOADG)
 #undef LOADG
+    if (!vkCreateInstance) return false;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.pApplicationName = "recomp_main";
     app.apiVersion = VK_API_VERSION_1_3;
@@ -954,6 +1003,9 @@ bool init(HWND hwnd) {
     }
     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
     ici.pApplicationInfo = &app;
+#ifdef __APPLE__
+    ici.flags = portability_flags(vkEnumerateInstanceExtensionProperties, iext);
+#endif
     ici.enabledExtensionCount = (uint32_t)iext.size();
     ici.ppEnabledExtensionNames = iext.data();
     VKCHK(vkCreateInstance(&ici, nullptr, &g.inst));
@@ -1001,6 +1053,9 @@ bool init(HWND hwnd) {
             return false;
         }
         g.surf = (VkSurfaceKHR)surf;
+#ifdef __APPLE__
+        HLOG("vk", "SDL Vulkan surface created");
+#endif
 #endif
     }
     vkGetPhysicalDeviceQueueFamilyProperties(g.pd, &n, nullptr);
@@ -1025,7 +1080,14 @@ bool init(HWND hwnd) {
             if (!strcmp(x.extensionName, e)) return true;
         return false;
     };
+#ifdef __APPLE__
+    std::vector<const char*> dext;
+    if (hwnd) dext.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+    // The extension name isn't in the non-beta Vulkan header.
+    if (has("VK_KHR_portability_subset")) dext.push_back("VK_KHR_portability_subset");
+#else
     std::vector<const char*> dext = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+#endif
     if (!has(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME)) {
         HLOG("vk", "VK_EXT_external_memory_host missing: Vulkan rendering disabled");
         return false;
