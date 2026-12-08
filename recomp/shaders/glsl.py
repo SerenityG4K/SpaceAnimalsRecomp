@@ -1038,14 +1038,16 @@ class Emitter:
 
     def tex_ids(self, m, ty, h):
         """Texture et échantillonneur d'une lecture : poignée combinée h (texture | échantillonneur << 20)
-        ou, forme 0xf60/0xf6c, paire de registres uniformes URn (texture) / URn+1 (échantillonneur)."""
+        ou, forme 0xf60/0xf6c, paire de registres uniformes URn (texture) / URn+1 (échantillonneur).
+        L'identifiant d'échantillonneur du jeu (12 bits) passe par la table de traduction smt (liaison 7) :
+        le tableau SMP est compact, les emplacements attribués une fois pour toutes par vk_render.cpp."""
         if "ur" in m:
             n = m["ur"]
             ut = "0u" if n >= 63 else f"UR{n}"
             us = "0u" if n + 1 >= 63 else f"UR{n + 1}"
             return (f"T{ty.upper()}[nonuniformEXT(min({ut} & 0xfffffu, 16383u))]",
-                    f"SMP[nonuniformEXT({us} & 0xfffu)]")
-        return (f"T{ty.upper()}[nonuniformEXT(min({h} & 0xfffffu, 16383u))]", f"SMP[nonuniformEXT({h} >> 20)]")
+                    f"SMP[nonuniformEXT(smt[{us} & 0xfffu])]")
+        return (f"T{ty.upper()}[nonuniformEXT(min({h} & 0xfffffu, 16383u))]", f"SMP[nonuniformEXT(smt[{h} >> 20])]")
 
     IMG_DIMS = {0: ("1D", 1, "int"), 2: ("1DArray", 2, "ivec2"), 3: ("2D", 2, "ivec2"),
                 4: ("2DArray", 3, "ivec3"), 5: ("3D", 3, "ivec3")}
@@ -1580,6 +1582,9 @@ class Emitter:
                 L.append(f"layout(set = {TEX_SET}, binding = {bnd}, r32ui) uniform uimage{ty} IMGU{ty.upper()}[];")
         if used_tex:
             L.append(f"layout(set = {TEX_SET}, binding = 8) uniform sampler SMP[];")
+            # Table de traduction des identifiants d'échantillonneurs du jeu vers les emplacements
+            # compacts de SMP (vk_render.cpp : attribution unique, emplacement 0 = échantillonneur par défaut).
+            L.append(f"layout(set = {TEX_SET}, binding = 7, std430) readonly buffer SMTB {{ uint smt[]; }};")
         if self.kind == "vert":
             # Position invariante : la passe « standard » teste la profondeur en égalité (EQUAL) contre la
             # pré-passe, dessinée avec un AUTRE shader de sommets ; sur la console les deux calculent la

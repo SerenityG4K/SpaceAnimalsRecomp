@@ -342,6 +342,15 @@ struct Vk {
     VkBuffer zerobuf = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkSampler> samplers;   // empreinte → échantillonneur
     std::unordered_map<uint32_t, uint64_t> tex_written, samp_written;   // id → clé écrite dans le jeu de textures
+    // Échantillonneurs compacts : les identifiants du jeu (12 bits) passent par la table smt lue par les
+    // shaders (glsl.py, liaison 7 du jeu de textures) ; les emplacements de SMP sont attribués une fois
+    // pour toutes par objet VkSampler (dédupliqué par paramètres), jamais réécrits — l'emplacement 0
+    // reste l'échantillonneur par défaut du préremplissage.
+    VkBuffer smtbuf = VK_NULL_HANDLE;
+    VkDeviceMemory smtmem = VK_NULL_HANDLE;
+    uint32_t* smtptr = nullptr;   // 4096 mots, un par identifiant du jeu ; zéro = non attribué → défaut
+    std::unordered_map<uint64_t, uint32_t> smp_slot;   // objet VkSampler → emplacement compact
+    uint32_t smp_next = 1;
     // écritures du jeu de textures en attente : faites en un seul appel à la soumission (voir tex_write)
     struct TexWrite { uint32_t binding, element; VkDescriptorType type; VkDescriptorImageInfo ii; };
     std::vector<TexWrite> tex_pending;
@@ -423,6 +432,9 @@ Vk g;
 std::mutex g_vk_lk;
 
 constexpr uint32_t TEX_MAX = 16384, SAMP_MAX = 4096;
+// Emplacements du tableau d'échantillonneurs SMP : les identifiants du jeu (12 bits, 4096) ne tiennent
+// pas dans la limite d'un étage Metal (996) ; la table smt (liaison 7) traduit vers ce tableau compact.
+constexpr uint32_t SAMP_COMPACT = 512;
 constexpr uint32_t BANK_UBOS = 31;
 // Mots de taille poussés par dessin (bloc CBS de glsl.py) : vsz[31] à l'octet 0, fsz[31] à l'octet 128.
 constexpr uint32_t BANK_SIZES_VSZ_OFFSET = 0, BANK_SIZES_FSZ_OFFSET = 128, BANK_SIZES_BYTES = 252;
@@ -782,7 +794,11 @@ bool create_layouts() {
         t.push_back({i, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, TEX_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
         tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     }
-    t.push_back({8, VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_MAX, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    // liaison 7 : table de traduction des identifiants d'échantillonneurs du jeu vers les emplacements
+    // compacts (un mot par identifiant, écrite côté hôte en mémoire cohérente) ; liaison 8 : tableau compact
+    t.push_back({7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
+    tf.push_back((VkDescriptorBindingFlags)0);
+    t.push_back({8, VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_COMPACT, VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr});
     tf.push_back(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
     // images de stockage : 10 + dimension NAK (10 1D, 12 1DArray, 13 2D, 14 2DArray, 15 3D)
     for (uint32_t i : STORAGE_IMAGE_BINDINGS) {
@@ -810,13 +826,14 @@ bool create_layouts() {
     pi.pSetLayouts = sets;
     VKCHK(vkCreatePipelineLayout(g.dev, &pi, nullptr, &g.layout));
     // pools de descripteurs des banques : par emplacement de soumission (new_bank_pool), jeu de textures : unique
-    VkDescriptorPoolSize tps[3] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SAMPLED_TEXTURE_BINDINGS * TEX_MAX},
-                                   {VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_MAX},
-                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, STORAGE_TEXTURE_BINDINGS * TEX_MAX}};
+    VkDescriptorPoolSize tps[4] = {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, SAMPLED_TEXTURE_BINDINGS * TEX_MAX},
+                                   {VK_DESCRIPTOR_TYPE_SAMPLER, SAMP_COMPACT},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, STORAGE_TEXTURE_BINDINGS * TEX_MAX},
+                                   {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}};
     VkDescriptorPoolCreateInfo tci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     tci.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
     tci.maxSets = 1;
-    tci.poolSizeCount = 3;
+    tci.poolSizeCount = 4;
     tci.pPoolSizes = tps;
     VKCHK(vkCreateDescriptorPool(g.dev, &tci, nullptr, &g.tpool));
     VkDescriptorSetAllocateInfo ai{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
@@ -824,6 +841,23 @@ bool create_layouts() {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &g.dsl_tex;
     VKCHK(vkAllocateDescriptorSets(g.dev, &ai, &g.texset));
+    // table de traduction des échantillonneurs : un mot par identifiant du jeu, en mémoire hôte cohérente
+    // (écrite avant la soumission qui s'en sert ; attributions définitives, lectures concurrentes bénignes)
+    if (!make_buffer(SAMP_MAX * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g.smtbuf, &g.smtmem) ||
+        vkMapMemory(g.dev, g.smtmem, 0, SAMP_MAX * 4, 0, (void**)&g.smtptr) != VK_SUCCESS) {
+        HLOG("vk", "sampler translation table unavailable");
+        return false;
+    }
+    memset(g.smtptr, 0, SAMP_MAX * 4);
+    VkDescriptorBufferInfo smti{g.smtbuf, 0, SAMP_MAX * 4};
+    VkWriteDescriptorSet smtw{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    smtw.dstSet = g.texset;
+    smtw.dstBinding = 7;
+    smtw.descriptorCount = 1;
+    smtw.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    smtw.pBufferInfo = &smti;
+    vkUpdateDescriptorSets(g.dev, 1, &smtw, 0, nullptr);
     return true;
 }
 
@@ -1076,11 +1110,12 @@ struct DarwinVkPreflight {
         limit("bankStorageBuffersPerStage", banks_per_stage, l.maxPerStageDescriptorStorageBuffers);
         limit("bankStorageBuffersPerPipeline", 2, l.maxDescriptorSetStorageBuffers);
         limit("bankResourcesPerStage", bank_total, l.maxPerStageResources);
-        // Apple argument-buffer limit, in addition to the Vulkan update-after-bind report.
+        // Apple argument-buffer limit, in addition to the Vulkan update-after-bind report. The sampler
+        // array is compact: guest ids (12 bits) translate through the smt table (one storage buffer).
         constexpr uint32_t metal_sampler_limit = 996;
-        limit("samplersPerStage", SAMP_MAX, std::min(metal_sampler_limit,
+        limit("samplersPerStage", SAMP_COMPACT, std::min(metal_sampler_limit,
               std::max(l.maxPerStageDescriptorSamplers, p.maxPerStageDescriptorUpdateAfterBindSamplers)));
-        limit("samplersPerPipeline", SAMP_MAX,
+        limit("samplersPerPipeline", SAMP_COMPACT,
               std::max(l.maxDescriptorSetSamplers, p.maxDescriptorSetUpdateAfterBindSamplers));
         limit("sampledImagesPerStage", sampled,
               std::max(l.maxPerStageDescriptorSampledImages, p.maxPerStageDescriptorUpdateAfterBindSampledImages));
@@ -1090,9 +1125,10 @@ struct DarwinVkPreflight {
               std::max(l.maxPerStageDescriptorStorageImages, p.maxPerStageDescriptorUpdateAfterBindStorageImages));
         limit("storageImagesPerPipeline", storage,
               std::max(l.maxDescriptorSetStorageImages, p.maxDescriptorSetUpdateAfterBindStorageImages));
-        limit("resourcesPerStage", bank_total + sampled + storage + SAMP_MAX,
+        limit("storageBuffersPerStage", banks_per_stage + 1, l.maxPerStageDescriptorStorageBuffers);
+        limit("resourcesPerStage", bank_total + sampled + storage + SAMP_COMPACT + 1,
               std::max(l.maxPerStageResources, p.maxPerStageUpdateAfterBindResources));
-        limit("updateAfterBindDescriptorsInAllPools", sampled + storage + SAMP_MAX,
+        limit("updateAfterBindDescriptorsInAllPools", sampled + storage + SAMP_COMPACT,
               p.maxUpdateAfterBindDescriptorsInAllPools);
     }
 
@@ -2552,16 +2588,18 @@ bool fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
         ws.pImageInfo = ii.data();
         vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
     }
-    // échantillonneurs (8)
-    std::vector<VkDescriptorImageInfo> si(SAMP_MAX, VkDescriptorImageInfo{smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+    // échantillonneurs (8) : tableau compact prérempli de l'échantillonneur par défaut ; l'emplacement 0
+    // le reste pour toujours (les attributions commencent à 1), les identifiants non traduits y aboutissent
+    std::vector<VkDescriptorImageInfo> si(SAMP_COMPACT, VkDescriptorImageInfo{smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
     VkWriteDescriptorSet ws{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
     ws.dstSet = g.texset;
     ws.dstBinding = 8;
-    ws.descriptorCount = SAMP_MAX;
+    ws.descriptorCount = SAMP_COMPACT;
     ws.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
     ws.pImageInfo = si.data();
     vkUpdateDescriptorSets(g.dev, 1, &ws, 0, nullptr);
-    HLOG("vk", "texture set prefilled: %u slots × 12 arrays + %u dummy samplers", TEX_MAX, SAMP_MAX);
+    HLOG("vk", "texture set prefilled: %u slots × 12 arrays + %u dummy samplers", TEX_MAX, SAMP_COMPACT);
+    g.smp_slot[(uint64_t)smp] = 0;   // les échantillonneurs de paramètres par défaut aboutissent à l'emplacement 0
     return true;
 }
 
@@ -4839,7 +4877,25 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                          si.compare_mode, si.wrap[0], (unsigned long long)w, (unsigned long long)(uint64_t)smp);
             }
             w = (uint64_t)smp;
-            tex_write(8, sid, VK_DESCRIPTOR_TYPE_SAMPLER, {smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+            // emplacement compact de l'objet, attribué une fois pour toutes (dédupliqué par paramètres
+            // via get_sampler : les identifiants de mêmes paramètres partagent l'emplacement)
+            auto emplace = [&]() -> uint32_t {
+                auto it = g.smp_slot.find((uint64_t)smp);
+                if (it != g.smp_slot.end()) return it->second;
+                if (g.smp_next >= SAMP_COMPACT) {
+                    static bool plein = false;
+                    if (!plein) {
+                        plein = true;
+                        HLOG("vk", "compact sampler table full (%u): further samplers fall back to the default", SAMP_COMPACT);
+                    }
+                    return 0;
+                }
+                const uint32_t slot = g.smp_next++;
+                g.smp_slot[(uint64_t)smp] = slot;
+                tex_write(8, slot, VK_DESCRIPTOR_TYPE_SAMPLER, {smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+                return slot;
+            };
+            g.smtptr[sid] = emplace();
         }
     }
 }
@@ -4867,11 +4923,12 @@ std::atomic<uint64_t> g_lie_evites{0}, g_lie_faits{0};   // RECOMP_PERF : liaiso
 // tampon de validité : image affichée en cours et nombre de destructions d'images
 uint64_t lie_tampon() { return ((g.cur_frame + 1) << 16) ^ (g_lie_raz & 0xffff); }
 void lie_raz() { g_lie_raz++; }
-// un descripteur du jeu de textures est réécrit (tex_write) : son entrée tombe
+// un descripteur du jeu de textures est réécrit (tex_write) : son entrée tombe. Les échantillonneurs
+// n'ont plus d'entrée à faire tomber ici : l'élément écrit est un emplacement compact attribué une
+// fois pour toutes (jamais réécrit), pas un identifiant du jeu — la traduction change dans smt.
 void lie_tombe(uint32_t binding, uint32_t element) {
     g_lie_evt++;
     if (binding < 8 && element < TEX_MAX && !g_lie_tex.empty()) g_lie_tex[element * 8 + binding].tampon = 0;
-    else if (binding == 8 && element < SAMP_MAX && !g_lie_samp.empty()) g_lie_samp[element].tampon = 0;
 }
 
 // Générations des pools de l'état, lues une fois par dessin ou calcul
