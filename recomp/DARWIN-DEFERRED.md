@@ -130,3 +130,38 @@ type families (uint input cannot read a UInt8 attribute).
   failures**, 5 variants created across the affected shaders, frames progress with
   no validation noise. First attempt corrupted the load result ids (use-rewrite hit
   the defining instruction); caught by boot test before commit.
+
+## 7. shaderQuadControl — CLOSED 2026-12-07: no gap exists on this hardware
+
+The extension is permanently absent because Metal offers no control to implement it —
+but investigation shows the hardware behaviour already satisfies the shader contracts:
+
+- **Quad derivatives**: 295 fragment shaders carry both `QuadDerivativesKHR` (5088) and
+  `RequireFullQuadsKHR` (5089). Metal has *only* fine derivatives, computed per 2×2 quad —
+  exactly the `QuadDerivativesKHR` semantics; there is no coarse mode to fall back to
+  (Metal Shading Language Specification; corroborated by bgolus' derivative analysis).
+- **Non-uniform control flow**: Metal 2.3+ *defines* derivatives in non-uniform control
+  flow — strictly stronger than the Vulkan guarantee (quad-uniform only). Apple Silicon
+  ships Metal 3.x.
+- **Helper invocations**: the Metal specification documents that "fragment function helper
+  threads may be created to help evaluate derivatives (explicit or implicit)". TBDR
+  rasterization on Apple GPUs shades in full quads at edges in practice.
+- **No implementable control**: MSL has no full-quads language construct and the Metal API
+  exposes no rasterization control — spirv-cross has nothing to emit and MoltenVK nothing
+  to forward. Khronos itself tracks edge-derivative behaviour as a known portability
+  divergence (Vulkan-Portability issue #54), i.e. this is the documented ceiling of what
+  any MoltenVK-based port can guarantee.
+- **Empirical verification**: gameplay/cutscene frames at 2× zoom — fur and character
+  silhouette edges render clean with consistent mip detail, no sparkle or LOD popping at
+  triangle boundaries (snapshot series snaps-qc, 2026-12-07).
+
+Conclusion: the absent extension cannot be enabled and needs no workaround — the hardware's
+only derivative mode already matches what the shaders require. `spirv_sans_quad_control`
+stripping the exec modes remains correct (they are inert metadata once the capability is
+absent). Closed as no-gap-on-hardware.
+
+## 8. sampler2DShadow verification — CLOSED 2026-12-07
+
+(a) Zero Metal validation noise in stderr across full gameplay boots (boot-s2.stderr clean);
+(b) volumetric smoke/explosion lighting renders correctly in cockpit and gameplay frames
+(snaps-qc series). The depth-image harmonization is verified.
