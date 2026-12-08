@@ -327,7 +327,7 @@ struct Vk {
         uint32_t sref = 0, svm = 0, swm = 0;
         float blend[4] = {}, dbias[3] = {};
     } dyn;
-    VkDescriptorSetLayout dsl_banks = VK_NULL_HANDLE, dsl_tex = VK_NULL_HANDLE;
+    VkDescriptorSetLayout dsl_banks[2]{}, dsl_tex = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE, tpool = VK_NULL_HANDLE;
     VkDescriptorSet texset = VK_NULL_HANDLE;
@@ -421,6 +421,15 @@ std::mutex g_vk_lk;
 
 constexpr uint32_t TEX_MAX = 16384, SAMP_MAX = 4096;
 constexpr uint32_t BANK_UBOS = 31;
+constexpr VkShaderStageFlags BANK_ALL_STAGES = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
+#ifdef __APPLE__
+// Match glsl.py STAGE_SET: fragment uses set 1; vertex, compute and other graphics stages use set 0.
+// Metal can expose only one set of 31 constant banks per stage.
+constexpr VkShaderStageFlags BANK_STAGES[2] = {BANK_ALL_STAGES & ~VK_SHADER_STAGE_FRAGMENT_BIT,
+                                               VK_SHADER_STAGE_FRAGMENT_BIT};
+#else
+constexpr VkShaderStageFlags BANK_STAGES[2] = {BANK_ALL_STAGES, BANK_ALL_STAGES};
+#endif
 constexpr uint32_t SAMPLED_TEXTURE_BINDINGS = 7;
 constexpr uint32_t STORAGE_IMAGE_BINDINGS[] = {10, 12, 13, 14, 15};
 constexpr uint32_t STORAGE_TEXTURE_BINDINGS = sizeof STORAGE_IMAGE_BINDINGS / sizeof STORAGE_IMAGE_BINDINGS[0];
@@ -738,8 +747,7 @@ bool create_layouts() {
     // de constantes (glsl.py) ; liaison 31 : tampon de stockage de débogage (RECOMP_DBG_SSBO)
     std::vector<VkDescriptorSetLayoutBinding> b(BANK_UBOS + 1);
     for (uint32_t i = 0; i < b.size(); i++)
-        b[i] = {i, i == BANK_UBOS ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-                VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        b[i] = {i, i == BANK_UBOS ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 0, nullptr};
     std::vector<VkDescriptorBindingFlags> bf(b.size(), VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     bfi.bindingCount = (uint32_t)b.size();
@@ -748,7 +756,14 @@ bool create_layouts() {
     li.pNext = &bfi;
     li.bindingCount = (uint32_t)b.size();
     li.pBindings = b.data();
-    VKCHK(vkCreateDescriptorSetLayout(g.dev, &li, nullptr, &g.dsl_banks));
+    for (uint32_t set = 0; set < 2; ++set) {
+        if (set == 1 && BANK_STAGES[1] == BANK_STAGES[0]) {
+            g.dsl_banks[1] = g.dsl_banks[0];
+            break;
+        }
+        for (auto& binding : b) binding.stageFlags = BANK_STAGES[set];
+        VKCHK(vkCreateDescriptorSetLayout(g.dev, &li, nullptr, &g.dsl_banks[set]));
+    }
     // jeu 2 : tableaux de textures (0..6 : 1D, 2D, 3D, Cube, 1DArray, 2DArray, CubeArray) et
     // d'échantillonneurs (8), indexés par les identifiants des pools NVN
     std::vector<VkDescriptorSetLayoutBinding> t;
@@ -773,7 +788,7 @@ bool create_layouts() {
     ti.bindingCount = (uint32_t)t.size();
     ti.pBindings = t.data();
     VKCHK(vkCreateDescriptorSetLayout(g.dev, &ti, nullptr, &g.dsl_tex));
-    VkDescriptorSetLayout sets[3] = {g.dsl_banks, g.dsl_banks, g.dsl_tex};
+    VkDescriptorSetLayout sets[3] = {g.dsl_banks[0], g.dsl_banks[1], g.dsl_tex};
     VkPipelineLayoutCreateInfo pi{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     pi.setLayoutCount = 3;
     pi.pSetLayouts = sets;
@@ -1035,13 +1050,14 @@ struct DarwinVkPreflight {
         const auto& l = g.props.limits;
         const uint32_t sampled = SAMPLED_TEXTURE_BINDINGS * TEX_MAX;
         const uint32_t storage = STORAGE_TEXTURE_BINDINGS * TEX_MAX;
-        // Two ordinary bank layouts, both visible to every stage, and one update-after-bind layout.
-        const uint32_t bank_ubos = 2 * BANK_UBOS, bank_ssbos = 2, bank_total = bank_ubos + bank_ssbos;
+        // The per-pipeline count includes both layouts. A stage only pays for layouts visible to it.
+        const uint32_t banks_per_stage = (BANK_STAGES[0] & BANK_STAGES[1]) ? 2 : 1;
+        const uint32_t bank_total = banks_per_stage * (BANK_UBOS + 1);
         limit("boundDescriptorSets", 3, l.maxBoundDescriptorSets);
-        limit("bankUniformBuffersPerStage", bank_ubos, l.maxPerStageDescriptorUniformBuffers);
-        limit("bankUniformBuffersPerPipeline", bank_ubos, l.maxDescriptorSetUniformBuffers);
-        limit("bankStorageBuffersPerStage", bank_ssbos, l.maxPerStageDescriptorStorageBuffers);
-        limit("bankStorageBuffersPerPipeline", bank_ssbos, l.maxDescriptorSetStorageBuffers);
+        limit("bankUniformBuffersPerStage", banks_per_stage * BANK_UBOS, l.maxPerStageDescriptorUniformBuffers);
+        limit("bankUniformBuffersPerPipeline", 2 * BANK_UBOS, l.maxDescriptorSetUniformBuffers);
+        limit("bankStorageBuffersPerStage", banks_per_stage, l.maxPerStageDescriptorStorageBuffers);
+        limit("bankStorageBuffersPerPipeline", 2, l.maxDescriptorSetStorageBuffers);
         limit("bankResourcesPerStage", bank_total, l.maxPerStageResources);
         // Apple argument-buffer limit, in addition to the Vulkan update-after-bind report.
         constexpr uint32_t metal_sampler_limit = 996;
@@ -2999,7 +3015,7 @@ void begin_frame() {
 // Pools de descripteurs des banques (jeux 0 / 1) : chaîne par emplacement, allongée à l'épuisement.
 VkDescriptorPool new_bank_pool() {
     constexpr uint32_t SETS = 4096;
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 31 * SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS}};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, BANK_UBOS * SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = SETS;
     pci.poolSizeCount = 2;
@@ -3008,9 +3024,13 @@ VkDescriptorPool new_bank_pool() {
     if (vkCreateDescriptorPool(g.dev, &pci, nullptr, &p) != VK_SUCCESS) return VK_NULL_HANDLE;
     return p;
 }
-bool alloc_bank_sets(uint32_t n, VkDescriptorSet* out) {   // n ≤ 2
+bool alloc_bank_sets(uint32_t set_mask, VkDescriptorSet* out) {
     Vk::Slot& s = g.slots[g.slot];
-    VkDescriptorSetLayout lays[2] = {g.dsl_banks, g.dsl_banks};
+    VkDescriptorSetLayout lays[2];
+    uint32_t n = 0;
+    for (uint32_t set = 0; set < 2; ++set)
+        if (set_mask & (1u << set)) lays[n++] = g.dsl_banks[set];
+    if (!n) return true;
     for (;;) {
         if (s.dcur >= s.dpools.size()) {
             VkDescriptorPool p = new_bank_pool();
@@ -8038,7 +8058,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     }
     {
         VkDescriptorSet neufs[2] = {};
-        const uint32_t besoin = (repris[0] ? 0u : 1u) + (repris[1] ? 0u : 1u);
+        const uint32_t besoin = (repris[0] ? 0u : 1u << 0) | (repris[1] ? 0u : 1u << 1);
         if (besoin && !alloc_bank_sets(besoin, neufs)) {
             skip("descriptors exhausted", prog.label);
             return;
@@ -8391,7 +8411,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     }
     // banques : 0 = pilote (poignées d'images), 3 + k = tampon uniforme k (hypothèse : lue en c[3])
     VkDescriptorSet set;
-    if (!alloc_bank_sets(1, &set)) {
+    if (!alloc_bank_sets(1u << 0, &set)) {  // compute constant banks use set 0
         skip("compute descriptors exhausted", prog.label);
         return;
     }

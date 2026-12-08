@@ -47,6 +47,11 @@ class DarwinVulkanPreflightTest(unittest.TestCase):
         self.assertEqual(results[0]["failures"], len(failures))
         for row in (r for r in records if r["kind"] == "limit"):
             self.assertEqual(row["status"] == "FAIL", row["need"] > row["have"], row)
+        limits = {r["name"]: r for r in records if r["kind"] == "limit"}
+        # The vertex and fragment layouts each retain all 31 NVN constant banks,
+        # but must not charge both layouts to the same stage.
+        self.assertEqual(limits["bankUniformBuffersPerStage"]["need"], 31)
+        self.assertEqual(limits["bankUniformBuffersPerPipeline"]["need"], 62)
         if failures:
             self.assertEqual(results[0]["status"], "FAIL")
             self.assertEqual(proc.returncode, 1)
