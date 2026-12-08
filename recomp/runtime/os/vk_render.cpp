@@ -5972,6 +5972,10 @@ size_t warm_up(const std::function<void(size_t, size_t)>& avance) {
     travail(true);
     for (auto& t : th) t.join();
     avance(jobs.size(), jobs.size());
+    for (Job& j : jobs)
+        if (!j.out)
+            HLOG("vk", "pipeline preparation failed: %s shader %s", j.sm->model == 0 ? "vertex" : j.sm->model == 4 ? "fragment" : "compute",
+                 j.sm->hash.c_str());
     size_t ko = 0, nvs = 0, nfs = 0, ncs = 0;
     for (Job& j : jobs) {
         ko += !j.out;

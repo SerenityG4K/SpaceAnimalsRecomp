@@ -1601,7 +1601,11 @@ class Emitter:
                 if f"fout{rt}" in self.uses:
                     L.append(f"layout(location = {rt}) out vec4 fout{rt};")
         if "shared" in self.uses:
-            L.append("shared uint SMEM[12288];")
+            # RECOMP_SHADER_SMEM_WORDS : taille du tableau de mémoire partagée. 12288 mots (48 Ko) couvre le maximum
+            # de la console ; les GPU Apple plafonnent la mémoire de groupe à 32 Ko (8192 mots) — les shaders qui en
+            # demandent plus ne peuvent pas mieux fonctionner sur ce matériel (accès bornés par la robustesse).
+            smem = int(os.environ.get("RECOMP_SHADER_SMEM_WORDS", "12288"))
+            L.append(f"shared uint SMEM[{smem}];")
         if "prmt" in self.uses:
             L.append("uint prmt(uint a, uint s, uint b) { uint r = 0u; for (uint k = 0u; k < 4u; k++) {"
                      " uint n = (s >> (4u * k)) & 15u; uint idx = n & 7u; uint w = idx < 4u ? a : b;"
