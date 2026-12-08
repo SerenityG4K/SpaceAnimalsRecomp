@@ -8,6 +8,10 @@
 # résultat (OpReturnValue, OpCopyMemorySized, OpAtomicStore...).
 #
 # Usage : python3 shaders/spirv_scan_table.py > runtime/os/vk_spirv_scan.h
+#
+# spirv.core.grammar.json : copie non modifiée de la grammaire Khronos (SPIRV-Headers,
+# Copyright 2014-2024 The Khronos Group Inc., licence MIT — voir le champ « copyright » du
+# fichier lui-même ; la version normative est à https://www.khronos.org/registry/).
 import json
 import os
 import sys
@@ -24,7 +28,7 @@ def charge_grammaire():
 KINDS_ID = {'IdRef', 'IdScope', 'IdMemorySemantics'}
 # kinds littéraux ou énumérés simples — jamais des références
 KINDS_LIT = {'LiteralInteger', 'LiteralExtInstInteger', 'LiteralSpecConstantOpInteger',
-             'LiteralContextDependentNumber', 'LiteralFloat'}
+             'LiteralFloat'}
 
 
 def classe_kind(kind, enums_avec_params):
@@ -35,8 +39,12 @@ def classe_kind(kind, enums_avec_params):
         return 'ID'
     if kind == 'LiteralString':
         return 'STR'
+    if kind == 'LiteralContextDependentNumber':
+        return 'VAR'    # littéral de largeur dépendante du type (1 ou 2 mots) — toujours final
     if kind == 'PairLiteralIntegerIdRef':
         return 'PLID'
+    if kind == 'PairIdRefLiteralInteger':
+        return 'PIDL'
     if kind == 'PairIdRefIdRef':
         return 'PIDI'
     if kind in KINDS_LIT:
@@ -62,9 +70,11 @@ def genere():
     for nom, k in enums_avec_params.items():
         entrees = {}
         for e in k.get('enumerants', []):
-            params = e.get('parameters')
-            if params is None:
-                continue
+            # énumérants SANS paramètres inclus avec une suite vide : sans entrée, leur valeur
+            # tomberait sur le repli conservateur (« inconnu ») et les opérandes restants de
+            # l'instruction seraient scrutés comme des références — faux positifs massifs
+            # (LoopControl::Unroll, MemoryAccess::Volatile, ImageOperands::SignExtend...)
+            params = e.get('parameters') or []
             val = e['value']
             if isinstance(val, str):
                 val = int(val, 0)
@@ -96,8 +106,15 @@ def genere():
                     abandon = True
                     break
             else:
-                code = {'SKP': 1, 'ID': 2, 'STR': 3, 'PLID': 4, 'PIDI': 5}[c]
-            if q == '*':
+                code = {'SKP': 1, 'ID': 2, 'STR': 3, 'PLID': 4, 'PIDI': 5, 'PIDL': 6, 'VAR': 7}[c]
+            if c == 'VAR':
+                # largeur dépendante du type (32 bits : 1 mot ; 64 bits : 2) — la répétition finale
+                # consomme exactement les mots restants. Non final : alignement impossible.
+                if j != len(ops) - 1 or q:
+                    abandon = True
+                    break
+                code |= 0x40
+            elif q == '*':
                 if j != len(ops) - 1:
                     abandon = True     # '*' non final : alignement impossible — repli conservateur
                     break
@@ -123,7 +140,9 @@ def genere():
             off = len(pblob)
             n = 0
             for pk in pkinds:
-                pblob.append(2 if pk in KINDS_ID else 1)
+                # 1=mot littéral, 2=mot de référence, 3=chaîne littérale (longueur variable) :
+                # LinkageAttributes, UserSemantic et autres décorations à paramètre chaîne
+                pblob.append(2 if pk in KINDS_ID else 3 if pk == 'LiteralString' else 1)
                 n += 1
             pblob.append(0)
             entrees.append((val, off, n))
@@ -140,6 +159,7 @@ def genere():
     out.append('//   2=ID  un mot de référence (scruté)')
     out.append('//   3=STR chaîne littérale (longueur variable, terminée par un mot à octet nul)')
     out.append('//   4=PLID paire littéral+identifiant (OpSwitch) ; 5=PIDI paire identifiant+identifiant (OpPhi)')
+    out.append('//   6=PIDL paire identifiant+littéral (OpGroupMemberDecorate) ; 7=VAR littéral à largeur de type, final')
     out.append('//   8+n enum à paramètres, table n ; 0x40=répétition finale ; 0x80=optionnel (informatif)')
     out.append('// Opcode absent de la table (extension inconnue) ou motif épuisé avant la fin des opérandes :')
     out.append('// repli conservateur — tous les mots restants sont scrutés comme des références.')
@@ -161,7 +181,7 @@ def genere():
         out.append('    ' + ','.join(str(b) for b in blob[i:i + 20]) + ',')
     out.append('};')
     out.append('')
-    out.append('// paramètres des énumérations : 1=mot littéral, 2=mot de référence, 0=fin')
+    out.append('// paramètres des énumérations : 1=mot littéral, 2=mot de référence, 3=chaîne littérale, 0=fin')
     out.append('static const uint8_t params_blob[] = {')
     for i in range(0, len(pblob), 20):
         out.append('    ' + ','.join(str(b) for b in pblob[i:i + 20]) + ',')
@@ -200,8 +220,12 @@ def genere():
     out.append('// Appelle visiteur(id) pour chaque position d\'opérande qui est une référence d\'identifiant.')
     out.append('// Les positions littérales et énumérées ne sont jamais rapportées ; les positions de définition')
     out.append('// (type et identifiant résultat) non plus, par construction de la table.')
+    out.append('// largeur_lit : largeur en mots des littéraux des paires d\'OpSwitch — celle du type du')
+    out.append('// sélecteur (1 jusqu\'à 32 bits, 2 pour 64 bits). Le seul élément dont la largeur dépend du')
+    out.append('// type ; l\'appelant la déduit d\'OpTypeInt s\'il veut scruter les étiquettes exactement.')
     out.append('template <typename F>')
-    out.append('inline void spirv_pour_chaque_idref(uint16_t op, const uint32_t* ops, size_t n, F&& visiteur) {')
+    out.append('inline void spirv_pour_chaque_idref(uint16_t op, const uint32_t* ops, size_t n, F&& visiteur,')
+    out.append('                                    uint32_t largeur_lit = 1) {')
     out.append('    using namespace vkrscan;')
     out.append('    const EntreeMotif* e = trouve_motif(op);')
     out.append('    size_t pos = 0;')
@@ -228,6 +252,7 @@ def genere():
     out.append('            if (pos >= n) return;')
     out.append('            switch (kind) {')
     out.append('            case 1:   // SKP')
+    out.append('            case 7:   // VAR : littéral à largeur de type — la répétition finale épuise les mots')
     out.append('                pos++;')
     out.append('                break;')
     out.append('            case 2:   // ID')
@@ -242,13 +267,18 @@ def genere():
     out.append('                }')
     out.append('                break;')
     out.append('            }')
-    out.append('            case 4:   // PLID : littéral puis référence')
-    out.append('                if (pos < n) pos++;')
+    out.append('            case 4: { // PLID : littéral (largeur_lit mots, type du sélecteur) puis référence')
+    out.append('                for (uint32_t w = 0; w < largeur_lit && pos < n; w++) pos++;')
     out.append('                if (pos < n) visiteur(ops[pos++]);')
     out.append('                break;')
+    out.append('            }')
     out.append('            case 5:   // PIDI : deux références')
     out.append('                if (pos < n) visiteur(ops[pos++]);')
     out.append('                if (pos < n) visiteur(ops[pos++]);')
+    out.append('                break;')
+    out.append('            case 6:   // PIDL : référence puis littéral (OpGroupMemberDecorate)')
+    out.append('                if (pos < n) visiteur(ops[pos++]);')
+    out.append('                if (pos < n) pos++;')
     out.append('                break;')
     out.append('            default: {  // 8+n : énumération à paramètres')
     out.append('                if (kind < 8) { pos++; break; }')
@@ -264,6 +294,15 @@ def genere():
     out.append('                            if (it->valeur == (1u << b)) break;')
     out.append('                        if (it == te.fin) { inconnu = true; break; }')
     out.append('                        for (const uint8_t* pp = params_blob + it->off; *pp && pos < n; pp++) {')
+    out.append('                            if (*pp == 3) {   // chaîne littérale : jusqu\'au mot qui porte un octet nul')
+    out.append('                                while (pos < n) {')
+    out.append('                                    uint32_t w = ops[pos++];')
+    out.append('                                    if ((w & 0xFF000000u) == 0 || (w & 0x00FF0000u) == 0 ||')
+    out.append('                                        (w & 0x0000FF00u) == 0 || (w & 0x000000FFu) == 0)')
+    out.append('                                        break;')
+    out.append('                                }')
+    out.append('                                continue;')
+    out.append('                            }')
     out.append('                            if (*pp == 2) visiteur(ops[pos]);')
     out.append('                            pos++;')
     out.append('                        }')
@@ -281,6 +320,15 @@ def genere():
     out.append('                        return;')
     out.append('                    }')
     out.append('                    for (const uint8_t* pp = params_blob + it->off; *pp && pos < n; pp++) {')
+    out.append('                        if (*pp == 3) {   // chaîne littérale : jusqu\'au mot qui porte un octet nul')
+    out.append('                            while (pos < n) {')
+    out.append('                                uint32_t w = ops[pos++];')
+    out.append('                                if ((w & 0xFF000000u) == 0 || (w & 0x00FF0000u) == 0 ||')
+    out.append('                                    (w & 0x0000FF00u) == 0 || (w & 0x000000FFu) == 0)')
+    out.append('                                    break;')
+    out.append('                            }')
+    out.append('                            continue;')
+    out.append('                        }')
     out.append('                        if (*pp == 2) visiteur(ops[pos]);')
     out.append('                        pos++;')
     out.append('                    }')
@@ -295,6 +343,8 @@ def genere():
     out.append('    }')
     out.append('}')
     out.append('')
+    while out and not out[-1]:
+        out.pop()   # pas de lignes vides en fin de fichier (git diff --check)
     sys.stdout.write('\n'.join(out) + '\n')
     if conservateurs:
         sys.stderr.write('opcodes en repli conservateur (structure inattendue) : %r\n' % conservateurs)

@@ -99,7 +99,12 @@ inline SpirvContract check_spirv_contract(const void* bytes, std::size_t size, b
         auto it = dec_set.find(id);
         if (it == dec_set.end() || it->second != 2) continue;
         if (b == 1 && depth_of(id) == 1) return SpirvContract::StaleDepthImageAbi;   // couleur recibée en depth : corruption
-        if (b == 9 && depth_of(id) == 0) return SpirvContract::StaleDepthImageAbi;   // miroir non recibé : shadow lu en couleur
+        // Depth == 2 (« aucune indication ») n'est pas une preuve de profondeur : seul depth == 1
+        // garantit le miroir. -1 (chaîne de types inconnue) reste admis — hors de ce contrat.
+        if (b == 9) {
+            const int d = depth_of(id);
+            if (d >= 0 && d != 1) return SpirvContract::StaleDepthImageAbi;   // miroir non recibé : shadow lu en couleur
+        }
     }
     // texture depth 2D non tableaux présente sans le miroir liaisons 9 : artefact d'avant la séparation
     // (la lecture shadow s'effondrerait en niveaux de gris). Restreint au 2D simple : les formes futures

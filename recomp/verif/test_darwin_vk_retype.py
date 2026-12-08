@@ -31,9 +31,11 @@ SPIRV_CROSS = "/opt/homebrew/bin/spirv-cross"
 
 def build_harness():
     hdr = os.path.join(RECOMP, "runtime", "os", "vk_retype.h")
+    scan = os.path.join(RECOMP, "runtime", "os", "vk_spirv_scan.h")   # généré : la scrutation y est compilée
     if (os.path.exists(HARNESS_BIN)
             and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(HARNESS_SRC)
-            and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(hdr)):
+            and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(hdr)
+            and os.path.getmtime(HARNESS_BIN) > os.path.getmtime(scan)):
         return
     r = subprocess.run(["clang++", "-std=c++17", "-O1", "-o", HARNESS_BIN, HARNESS_SRC,
                         "-I", "/opt/homebrew/include"],
@@ -427,8 +429,6 @@ void main() {
             self.assertEqual(r.returncode, 0, r.stderr[:500])
             self.assertIn("int4", r.stdout)
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 def synth_module(extra_insns, cible=100):
@@ -549,3 +549,6 @@ class RetypeScanGrammarTest(unittest.TestCase):
             out, err = self._run(spv, tmp)
         self.assertTrue(out, "surgery refused on execution-mode param collision: " + err)
 
+
+if __name__ == "__main__":
+    unittest.main()

@@ -184,6 +184,10 @@ int main() {
         auto w = build(0, 0, true, true, false);
         assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleDepthImageAbi);
     }
+    {   // Depth = 2 (« no indication ») is not proof of depth either — the mirror is unretargeted
+        auto w = build(0, 2, true, true, false);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleDepthImageAbi);
+    }
     {   // dual-depth corruption: binding1 depth=1 — reject
         auto w = build(1, 1, true, false, false);
         assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleDepthImageAbi);
@@ -209,6 +213,63 @@ int main() {
             self.assertEqual(result.returncode, 0, result.stderr)
             subprocess.run([exe], check=True, timeout=5)
 
+    def test_spirv_admission_sampler_abi(self):
+        # StaleSamplerAbi: a shader indexing SMP (set 2 binding 8) without the smt translation
+        # table (set 2 binding 7) reads outside the compact array — a pre-47b1e8c cache artifact.
+        # The table must be in the SAME descriptor set: binding 7 elsewhere does not count.
+        cxx, flags = darwin_runtime_compile_flags()
+        probe = r"""
+#include "spirv_contract.h"
+#include <cassert>
+#include <vector>
+using hos::vkr::SpirvContract;
+using hos::vkr::check_spirv_contract;
+static void emit(std::vector<uint32_t>& w, uint32_t op, std::vector<uint32_t> ops) {
+    w.push_back(((uint32_t)ops.size() + 1) << 16 | op);
+    for (uint32_t x : ops) w.push_back(x);
+}
+// Minimal modules: the contract reads decorations only — set 2 bindings 7 (smt) and 8 (SMP).
+static std::vector<uint32_t> build(bool smt, bool smp, uint32_t smt_set) {
+    std::vector<uint32_t> w = {0x07230203, 0x00010600, 0, 0, 0};
+    if (smt) {
+        emit(w, 71, {400, 34, smt_set});   // set
+        emit(w, 71, {400, 33, 7});         // binding 7
+    }
+    if (smp) {
+        emit(w, 71, {401, 34, 2});
+        emit(w, 71, {401, 33, 8});         // binding 8
+    }
+    return w;
+}
+int main() {
+    {   // SMP without smt — stale artifact, reject
+        auto w = build(false, true, 2);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleSamplerAbi);
+    }
+    {   // smt in another descriptor set does not count — reject
+        auto w = build(true, true, 1);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::StaleSamplerAbi);
+    }
+    {   // smt + SMP in set 2 — current ABI
+        auto w = build(true, true, 2);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::Compatible);
+    }
+    {   // smt alone, no SMP indexing — compatible
+        auto w = build(true, false, 2);
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::Compatible);
+    }
+    {   // a bare header is not a cache artifact at all — framing rejects it before any ABI check
+        std::vector<uint32_t> w = {0x07230203, 0x00010600, 0, 0, 0};
+        assert(check_spirv_contract(w.data(), w.size() * 4, false) == SpirvContract::Malformed);
+    }
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="recomp-spirv-sampabi-") as scratch:
+            exe = os.path.join(scratch, "probe")
+            cmd = [cxx, *flags, "-I" + os.path.join(build.RUNTIME, "os"), "-x", "c++", "-", "-o", exe]
+            result = subprocess.run(cmd, input=probe, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([exe], check=True, timeout=5)
 
 
 if __name__ == "__main__":

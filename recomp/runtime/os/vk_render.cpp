@@ -153,7 +153,7 @@ inline uint64_t hz_ns(std::chrono::steady_clock::time_point t0) {   // ns écoul
     X(vkCmdSetStencilWriteMask) X(vkCmdSetBlendConstants) X(vkDeviceWaitIdle) X(vkCmdSetDepthBias)             \
     X(vkDestroyImageView) X(vkDestroyImage) X(vkFreeMemory) X(vkDestroySemaphore) X(vkDestroyFence) \
     X(vkDestroyBuffer) X(vkUnmapMemory) \
-    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch)            \
+    X(vkCmdCopyImageToBuffer) X(vkCmdCopyBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer)            \
     X(vkCmdSetCheckpointNV) X(vkGetQueueCheckpointDataNV) X(vkGetDeviceFaultInfoEXT) X(vkInvalidateMappedMemoryRanges) \
     X(vkGetBufferDeviceAddress) X(vkCreateQueryPool) X(vkResetQueryPool) X(vkCmdWriteTimestamp2) X(vkGetQueryPoolResults) \
     X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue)                                                       \
@@ -356,14 +356,11 @@ struct Vk {
     VkBuffer smtbuf = VK_NULL_HANDLE;
     VkDeviceMemory smtmem = VK_NULL_HANDLE;
     uint32_t* smtptr = nullptr;   // 4096 mots, un par identifiant du jeu ; zéro = non attribué → défaut
-    bool smt_once[4096] = {};   // SAMP_MAX (déclaré plus bas) : identifiant déjà publié ; sa réécriture exige l'ordre du GPU
-    // Réécritures différées (sid → emplacement compact). Une réécriture en cours d'image n'est pas publiée tout de
-    // suite : les dessins déjà enregistrés liraient la nouvelle traduction à leur exécution. Soumettre et vider au
-    // milieu de l'image coupe le passage de rendu en cours (end_render dans submit_locked) et faisait planter le jeu
-    // (amorçage instrumenté, génération de mipmaps à ≈ 94 s) ; la publication est donc différée à la fin de l'image,
-    // après la fin GPU de sa dernière soumission — les dessins de l'image qui suivent la réécriture dans la même image
-    // utilisent l'ancienne traduction (imperceptible : deux réécritures par amorçage, en chargement).
-    std::vector<std::pair<uint32_t, uint32_t>> smt_differe;
+    // État logique des traductions : la valeur que le flux de commandes aura au point d'enregistrement en cours.
+    // C'est l'unique état de comparaison — la mémoire visible du GPU (smtptr) reflète le passé de la file, pas le
+    // flux en cours d'enregistrement ; la lire pour décider désynchronise la table dès qu'une réécriture aller-retour
+    // survient dans la même image. smt_logi est mis à jour à l'enregistrement, jamais à l'exécution.
+    uint32_t smt_logi[4096] = {};   // SAMP_MAX (déclaré plus bas)
     std::unordered_map<uint64_t, uint32_t> smp_slot;   // objet VkSampler → emplacement compact
     uint32_t smp_next = 1;
     // écritures du jeu de textures en attente : faites en un seul appel à la soumission (voir tex_write)
@@ -866,9 +863,10 @@ bool create_layouts() {
     ai.descriptorSetCount = 1;
     ai.pSetLayouts = &g.dsl_tex;
     VKCHK(vkAllocateDescriptorSets(g.dev, &ai, &g.texset));
-    // table de traduction des échantillonneurs : un mot par identifiant du jeu, en mémoire hôte cohérente
-    // (écrite avant la soumission qui s'en sert ; attributions définitives, lectures concurrentes bénignes)
-    if (!make_buffer(SAMP_MAX * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    // table de traduction des échantillonneurs : un mot par identifiant du jeu, en mémoire hôte cohérente.
+    // Après l'initialisation, elle n'est écrite que par vkCmdUpdateBuffer dans le flux de commandes (publication
+    // ordonnancée, voir bind_samp_id) — plus aucune écriture hôte une fois l'amorçage passé.
+    if (!make_buffer(SAMP_MAX * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &g.smtbuf, &g.smtmem) ||
         vkMapMemory(g.dev, g.smtmem, 0, SAMP_MAX * 4, 0, (void**)&g.smtptr) != VK_SUCCESS) {
         HLOG("vk", "sampler translation table unavailable");
@@ -5048,33 +5046,51 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                 return slot;
             };
             const uint32_t slot = emplace();
-            if (g.smtptr[sid] != slot) {
-                // Réécriture d'une traduction vivante : les dessins lisent smt à leur exécution, pas à
-                // leur enregistrement — la publier tout de suite changerait la traduction des dessins
-                // déjà enregistrés dans l'enregistrement en cours. La soumission+vidage au milieu de
-                // l'image (première version de ce correctif) coupait le passage de rendu en cours dans
-                // submit_locked et faisait planter le jeu à la génération de mipmaps (amorçage
-                // instrumenté, ≈ 94 s, violation d'accès invité à 0x8). La publication est donc différée
-                // à la fin de l'image (present) : la fin GPU de la dernière soumission de l'image couvre
-                // tous les dessins enregistrés avant la réécriture, la traduction nouvelle est alors
-                // sans danger pour eux. L'emplacement 0 n'est pas « vierge » : c'est l'échantillonneur
-                // par défaut, vivant lui aussi — la première publication est suivie par smt_once, la
-                // seule distinction correcte (elle est immédiate : aucun dessin antérieur n'utilise cet
-                // identifiant, sa première liaison en est la cause). En différé, smtptr garde l'ancienne
-                // valeur et la comparaison ci-dessus se redéclenche à chaque liaison : l'entrée en file
-                // est simplement remplacée, dernière valeur gagnante.
-                if (g.smt_once[sid]) {
+            if (g.smt_logi[sid] != slot) {
+                // Publication ordonnancée dans le flux de commandes. Les dessins lisent smt à leur exécution,
+                // pas à leur enregistrement : une écriture hôte directe (première version) changerait la traduction
+                // des dessins déjà enregistrés — et soumettre+vider pour la publier coupait l'enregistrement en
+                // cours au milieu d'un dessin, qui reprenait dans un tampon de commandes terminé (plantage à la
+                // génération de mipmaps, ≈ 94 s d'amorçage instrumenté). La version différée à la fin de l'image,
+                // elle, laissait les dessins de la même image — mipmaps cuites incluses, tracées dans la même
+                // image que leur texture source — utiliser la traduction périmée, et sa comparaison dans la
+                // mémoire visible du GPU se désynchronisait dès un aller-retour dans la même image. La mise à
+                // jour est donc enregistrée ici, en ordre avec les dessins : ceux qui précèdent lisent l'ancienne
+                // traduction (leurs emplacements compacts, jamais réutilisés, sont toujours valides), ceux qui
+                // suivent lisent la nouvelle. vkCmdUpdateBuffer copie la donnée à l'enregistrement ; il ne peut
+                // pas paraître dans une passe de rendu, d'où end_render — la passe est rouverte automatiquement
+                // plus bas avec LOAD, son contenu préservé. Deux barrières encadrent l'écriture : les lectures
+                // des dessins antérieurs doivent finir avant elle, et elle doit être visible des dessins
+                // postérieurs. Première publication et réécriture sont le même cas — l'emplacement 0 du
+                // préremplissage n'a rien de spécial : une traduction déjà correcte ne déclenche simplement
+                // rien (la mémoire GPU est nulle à l'initialisation, comme smt_logi).
+                if (g.smt_logi[sid]) {
                     static int nvid = 0;
-                    if (nvid++ < 4)
-                        HLOG("vk", "sampler slot %u rewritten while frames are in flight: publication deferred to end of frame", sid);
-                    bool trouve = false;
-                    for (auto& d : g.smt_differe)
-                        if (d.first == sid) { d.second = slot; trouve = true; break; }
-                    if (!trouve) g.smt_differe.emplace_back(sid, slot);
-                } else {
-                    g.smtptr[sid] = slot;
+                    if (nvid++ < 8)
+                        HLOG("vk", "sampler slot %u rewritten: in-stream publication ordered with the draws (frame %llu)",
+                             sid, (unsigned long long)g.cur_frame + 1);
                 }
-                g.smt_once[sid] = true;
+                end_render();
+                VkMemoryBarrier2 mb1{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb1.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb1.srcAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                mb1.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                mb1.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di1.memoryBarrierCount = 1;
+                di1.pMemoryBarriers = &mb1;
+                vkCmdPipelineBarrier2(g.cb, &di1);
+                vkCmdUpdateBuffer(g.cb, g.smtbuf, sid * 4ull, 4, &slot);
+                VkMemoryBarrier2 mb2{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb2.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                mb2.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                mb2.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb2.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+                VkDependencyInfo di2{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di2.memoryBarrierCount = 1;
+                di2.pMemoryBarriers = &mb2;
+                vkCmdPipelineBarrier2(g.cb, &di2);
+                g.smt_logi[sid] = slot;
             }
         }
     }
@@ -9793,19 +9809,6 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     auto t_sub = std::chrono::steady_clock::now();
     g.cur_frame = frame;
     const uint64_t serial = submit_cb("presentation", have ? sl.sem_acq : VK_NULL_HANDLE, done_sem);
-    // Publications différées des traductions d'échantillonneurs réécrites en cours d'image (bind_samp_id).
-    // La soumission qui vient d'être faite est la dernière de l'image : sur une file en ordre, attendre sa
-    // fin couvre tous les dessins enregistrés avant les réécritures — la nouvelle traduction ne peut plus
-    // les atteindre. Sans réécriture (le cas universel), rien n'est attendu ni publié.
-    if (!g.smt_differe.empty()) {
-        wait_serial(serial, "sampler rewrite publication");
-        static int npub = 0;
-        if (npub++ < 4)
-            HLOG("vk", "frame %llu: %zu deferred sampler publication(s) applied after GPU drain",
-                 (unsigned long long)frame, g.smt_differe.size());
-        for (const auto& d : g.smt_differe) g.smtptr[d.first] = d.second;
-        g.smt_differe.clear();
-    }
     double d_sub = ms_since(t_sub);
     VkPresentInfoKHR pi{VK_STRUCTURE_TYPE_PRESENT_INFO_KHR};
     pi.waitSemaphoreCount = 1;

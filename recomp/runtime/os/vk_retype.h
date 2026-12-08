@@ -141,6 +141,11 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
     for (const Ins& x : ins) {
         if (x.op == 15 || x.op == 5 || x.op == 71 || x.op == 61 || x.op == 65 || x.op == 59) continue;
         bool touche = false;
+        // largeur_lit non passée (défaut 32 bits) : les paires d'OpSwitch seraient mal alignées sur
+        // un sélecteur 64 bits, mais sans effet ici — la scrutation cherche des identifiants de
+        // VALEURS (variables, chaînes) ; dans OpSwitch seul le sélecteur en est un, à une position
+        // indépendante de la largeur. Étiquettes et littéraux de cas ne peuvent jamais être des
+        // cibles (les identifiants sont uniques dans le module).
         spirv_pour_chaque_idref(x.op, x.ops.data(), x.ops.size(), [&](uint32_t id) {
             if (cibles.count(id)) touche = true;
         });
@@ -238,7 +243,7 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
                 return {};
         // le résultat d'une chaîne retypée ne doit servir qu'à OpLoad (les noms et décorations de
         // débogage sont sans effet) : toute autre consommation laisserait des types incohérents.
-        // Même scrutation grammaticale que pour les cibles.
+        // Même scrutation grammaticale que pour les cibles (même remarque OpSwitch, plus haut).
         for (const Ins& x : ins) {
             if (x.op == 61 || x.op == 5 || x.op == 71) continue;
             bool touche = false;
