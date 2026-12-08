@@ -108,3 +108,25 @@ warm-up; the fragment ones would have failed the same way at first use.
   boots. (b) Visual check of volumetric lighting/shadows in gameplay frames.
 - **Rollback**: delete the harmonization call in shaderc.py work() and regenerate;
   degraded shadows return but no other system depends on the flip.
+
+## 6. Vertex attribute type mismatch on integer formats — RESOLVED 2026-12-07
+
+28 graphics pipelines failed creation ("pipeline not created"): every material whose
+vertex layout carries integer attributes (bone indices `VK_FORMAT_R8G8B8A8_UINT` —
+windshield glass, fur, standard character materials). The translators declare all
+vertex inputs as `vec4` float and consume integer data through `floatBitsToUint`,
+a bit-transparency design valid on NVN/desktop Vulkan but rejected under MoltenVK:
+spirv-cross forwards integer host formats as type hints and Metal hard-validates
+type families (uint input cannot read a UInt8 attribute).
+
+- **Fix**: `retype_entrees_entieres` (vk_render.cpp, commit 1333b09) rewrites the vertex
+  shader SPIR-V at pipeline creation: input variables at integer-format locations are
+  retyped `vec4float`→`vec4uint` (uint32 scalar type already present in every observed
+  module), access chains and loads follow, and each retyped load is followed by a
+  bitcast back to float so downstream consumers — including the `floatBitsToUint`
+  pattern — are bit-identical. Variants are cached per (shader hash, integer-location
+  set); shaders without integer attributes are untouched.
+- **Verification**: boot with gameplay key script — **28 → 0 pipeline creation
+  failures**, 5 variants created across the affected shaders, frames progress with
+  no validation noise. First attempt corrupted the load result ids (use-rewrite hit
+  the defining instruction); caught by boot test before commit.
