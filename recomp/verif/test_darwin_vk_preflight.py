@@ -47,7 +47,10 @@ class DarwinVulkanPreflightTest(unittest.TestCase):
         # robustness2 is no longer required: constant-bank out-of-range reads are bounded
         # shader-side (glsl.py guard on the pushed bank sizes), never beyond the descriptor.
         self.assertEqual(features["robustBufferAccess2"]["need"], 0)
-        self.assertEqual(features["robustImageAccess2"]["need"], 0)
+        # robustBufferAccess2 stays unrequested (covered shader-side), but
+        # robustImageAccess2 is available on MoltenVK and requested again: image
+        # accesses outside the bound image are then defined instead of unguarded.
+        self.assertEqual(features["robustImageAccess2"]["need"], 1)
         self.assertTrue(any(r["kind"] == "limit" and r["name"] == "samplersPerStage"
                             for r in records))
         failures = [r for r in records if r.get("status") == "FAIL" and r["kind"] != "result"]

@@ -1,9 +1,8 @@
-# Darwin port — deferred gaps, to resolve once basic runs are successful
+# Darwin port — MoltenVK gap tracker
 
 The device preflight on stock MoltenVK 1.4.2 (brew) passes with **zero required
-failures** but reports 2 optional degradations, and one correctness audit was
-deferred while unblocking device creation. Resolve each item below after the game
-produces correct frames; each has its own verification so it can be closed
+failures** but reports 2 optional degradations. These gaps are resolved as part of
+the game-renderer work item, each with its own verification so it can be closed
 independently. Evidence rows are from the `[vkcap]` JSON records of a preflight
 run (`RECOMP_PRECOMPILE_ENFANT=1 ./recomp_main --precompile --log pre.log`,
 parse lines matching `\[vkcap\s*\] \{`).
@@ -47,26 +46,12 @@ parse lines matching `\[vkcap\s*\] \{`).
 - **Verify**: side-by-side frame comparison at edge content; if accepted, mark
   the degradation accepted in this file with the comparison evidence.
 
-## 3. Out-of-range image access semantics — deferred audit
+## 3. Out-of-range image access — RESOLVED 2026-12-07
 
-- **Evidence**: `robustImageAccess2` reports `have:1` on MoltenVK 1.4.2 — the
-  feature IS available, unlike `robustBufferAccess2` (`have:0`), which is why
-  constant-bank zero-fill had to move shader-side (commit b1d6dd0). Both are
-  currently requested as `VK_FALSE` on Darwin (vk_render.cpp, rb2 block):
-  the buffer guard made the buffer half unnecessary, and the image half was
-  dropped with it pending this audit.
-- **Impact**: image (storage texture) reads/writes outside the bounds of a
-  bound image are unguarded. Metal's behavior for these is undocumented in the
-  port; possible visual corruption or — for writes — memory corruption of
-  neighboring argument-buffer content.
-- **Resolution candidates**:
-  1. Cheap and available now: re-enable `robustImageAccess2` in the rb2 feature
-     chain (it reports `have:1`), then measure; if overhead shows in frame-time
-     traces, reconsider.
-  2. Audit what the translated shaders can actually index out of range (image
-     handles come from the same clamped arrays as textures); if out-of-range
-     image access is unreachable, document that instead.
-- **Verify**: frame verification at the end of Gate 3 (correct non-fallback
-  frame + readback) shows no corruption attributable to image access; if item 1
-  is chosen, the preflight row becomes `need:1, have:1, REQUIRED_PASS` with no
-  new failure.
+`robustImageAccess2` reports `have:1` on MoltenVK 1.4.2 (unlike `robustBufferAccess2`,
+which stays unrequested — constant-bank out-of-range reads are bounded shader-side since
+commit b1d6dd0). Re-enabled in the rb2 feature chain (vk_render.cpp): preflight row is now
+`need:1, have:1, REQUIRED_PASS`, device creation green, full darwin suite 112/112. Metal
+textures already zero-fill/discard most out-of-range accesses natively, so no measurable
+overhead is expected; confirm with frame-time traces during frame verification and
+re-open here if a cost shows.

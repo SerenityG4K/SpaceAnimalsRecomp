@@ -1361,12 +1361,12 @@ bool init(HWND hwnd) {
     REQUEST_FEATURE(rb2, nullDescriptor, VK_TRUE);
 #endif
 #ifdef __APPLE__
-    // MoltenVK n'a pas VK_EXT_robustness_2 : les lectures de constantes hors plage sont bornées par
+    // MoltenVK exposes VK_EXT_robustness2 but not robustBufferAccess2 : les lectures de constantes hors plage sont bornées par
     // le shader même (glsl.py, sélecteur sur la taille poussée de la banque), jamais au-delà du
-    // descripteur — plus besoin de robustBufferAccess2. Accès images hors plage : sans garde pour
-    // l'instant (à auditer sur les images rendues).
+    // descripteur — plus besoin de robustBufferAccess2. robustImageAccess2 est offert, en revanche, et
+    // correspond au comportement naturel des textures Metal : activé.
     REQUEST_FEATURE(rb2, robustBufferAccess2, VK_FALSE);
-    REQUEST_FEATURE(rb2, robustImageAccess2, VK_FALSE);
+    REQUEST_FEATURE(rb2, robustImageAccess2, VK_TRUE);
 #else
     // Lectures hors plage bornées à la plage du descripteur et renvoyant 0, comme LDC sur une banque
     // constante du matériel. Sans cela (robustesse v1), une lecture au-delà d'un petit tampon uniforme
