@@ -12,6 +12,7 @@ remains a real compiler check.
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -71,6 +72,36 @@ class DarwinRuntimeCompileTest(unittest.TestCase):
         symbols = {line.split()[-1] for line in r.stdout.splitlines() if line.split()}
         self.assertNotIn("_memcmp", symbols)
         self.assertNotIn("_bcmp", symbols)
+
+    def test_spirv_admission_distinguishes_int64_arithmetic_and_atomics(self):
+        cxx, flags = darwin_runtime_compile_flags()
+        probe = r"""
+#include "spirv_contract.h"
+#include <cassert>
+using hos::vkr::SpirvContract;
+using hos::vkr::check_spirv_contract;
+int main() {
+    constexpr uint32_t cap = (2u << 16) | 17u;
+    uint32_t words[] = {0x07230203, 0x00010600, 0, 8, 0, cap, 11, cap, 1};
+    assert(check_spirv_contract(words, sizeof words, false) == SpirvContract::Compatible);
+    words[8] = 12;
+    assert(check_spirv_contract(words, sizeof words, false) == SpirvContract::NeedsInt64Atomics);
+    assert(check_spirv_contract(words, sizeof words, true) == SpirvContract::Compatible);
+    assert(check_spirv_contract(words, sizeof words - 1, true) == SpirvContract::Malformed);
+    words[7] = (3u << 16) | 17u;
+    assert(check_spirv_contract(words, sizeof words, true) == SpirvContract::Malformed);
+    words[7] = 17;
+    assert(check_spirv_contract(words, sizeof words, true) == SpirvContract::Malformed);
+    words[0] ^= 0xff;
+    assert(check_spirv_contract(words, sizeof words, true) == SpirvContract::Malformed);
+}
+"""
+        with tempfile.TemporaryDirectory(prefix="recomp-spirv-contract-") as scratch:
+            exe = os.path.join(scratch, "probe")
+            cmd = [cxx, *flags, "-I" + os.path.join(build.RUNTIME, "os"), "-x", "c++", "-", "-o", exe]
+            result = subprocess.run(cmd, input=probe, capture_output=True, text=True, timeout=20)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            subprocess.run([exe], check=True, timeout=5)
 
 
 if __name__ == "__main__":

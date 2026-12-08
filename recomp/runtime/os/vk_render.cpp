@@ -54,6 +54,9 @@ inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); 
 #include "gfx.h"
 #include "nvn_exec.h"
 #include "vk_render.h"
+#ifdef __APPLE__
+#include "spirv_contract.h"
+#endif
 #include "record.h"
 #include "settings.h"
 #include "dlss.h"
@@ -427,6 +430,8 @@ constexpr VkShaderStageFlags BANK_ALL_STAGES = VK_SHADER_STAGE_ALL_GRAPHICS | VK
 // Metal can expose only one set of 31 constant banks per stage.
 constexpr VkShaderStageFlags BANK_STAGES[2] = {BANK_ALL_STAGES & ~VK_SHADER_STAGE_FRAGMENT_BIT,
                                                VK_SHADER_STAGE_FRAGMENT_BIT};
+// The Darwin shader contract has 64-bit addresses, but no 64-bit atomic operations.
+constexpr VkBool32 DARWIN_INT64_ATOMICS = VK_FALSE;
 #else
 constexpr VkShaderStageFlags BANK_STAGES[2] = {BANK_ALL_STAGES, BANK_ALL_STAGES};
 #endif
@@ -1347,7 +1352,11 @@ bool init(HWND hwnd) {
     REQUEST_FEATURE(f12, scalarBlockLayout, VK_TRUE);   // banques de constantes : tableau serré de mots
     // mémoire globale des calculs (LDG/STG/ATOMG) : pointeurs de tampon vers les pools importés
     REQUEST_FEATURE(f12, bufferDeviceAddress, VK_TRUE);
+#ifdef __APPLE__
+    REQUEST_FEATURE(f12, shaderBufferInt64Atomics, DARWIN_INT64_ATOMICS);
+#else
     REQUEST_FEATURE(f12, shaderBufferInt64Atomics, VK_TRUE);
+#endif
     REQUEST_FEATURE(f12, hostQueryReset, VK_TRUE);   // profileur GPU (RECOMP_GPU_PROFILE, RECOMP_PERF)
     REQUEST_FEATURE(f12, timelineSemaphore, VK_TRUE);   // soumissions asynchrones (Vk::Slot)
     f12.pNext = &f13;
@@ -4966,6 +4975,14 @@ ShaderMod* get_shader(const std::string& hash) {
         return nullptr;
     }
     std::vector<char> code((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+#ifdef __APPLE__
+    const auto contract = check_spirv_contract(code.data(), code.size(), DARWIN_INT64_ATOMICS);
+    if (contract != SpirvContract::Compatible) {
+        HLOG("vk", "cached shader %s rejected: %s", hash.c_str(),
+             contract == SpirvContract::NeedsInt64Atomics ? "SPIR-V Int64Atomics is not enabled" : "malformed SPIR-V word stream");
+        return nullptr;
+    }
+#endif
     std::string line;
     while (std::getline(mf, line)) {
         std::istringstream ss(line);

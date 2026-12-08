@@ -39,8 +39,10 @@ class DarwinVulkanPreflightTest(unittest.TestCase):
         self.assertEqual(len(results), 1)
         kinds = {r["kind"] for r in records}
         self.assertTrue({"device", "extension", "feature", "limit", "format"} <= kinds)
-        self.assertTrue(any(r["kind"] == "feature" and r["name"] == "shaderBufferInt64Atomics"
-                            for r in records))
+        features = {r["name"]: r for r in records if r["kind"] == "feature"}
+        self.assertEqual(features["shaderBufferInt64Atomics"]["need"], 0)
+        self.assertEqual(features["shaderInt64"]["need"], 1)
+        self.assertEqual(features["bufferDeviceAddress"]["need"], 1)
         self.assertTrue(any(r["kind"] == "limit" and r["name"] == "samplersPerStage"
                             for r in records))
         failures = [r for r in records if r.get("status") == "FAIL" and r["kind"] != "result"]
