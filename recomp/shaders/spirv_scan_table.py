@@ -89,9 +89,12 @@ def genere():
     lignes_motifs = []     # (opcode, bytes du motif)
     blob = bytearray()
     entrees_table = []
+    opcodes_resultat_type = []
     conservateurs = []     # opcodes repliés en scrutin total (structure inattendue)
     for ins in sorted(g['instructions'], key=lambda x: x['opcode']):
         ops = ins.get('operands', [])
+        if [o['kind'] for o in ops[:2]] == ['IdResultType', 'IdResult']:
+            opcodes_resultat_type.append(ins['opcode'])
         if not ops:
             entrees_table.append((ins['opcode'], 0, 0))   # pas d'opérandes : rien à scruter
             continue
@@ -164,10 +167,20 @@ def genere():
     out.append('// Opcode absent de la table (extension inconnue) ou motif épuisé avant la fin des opérandes :')
     out.append('// repli conservateur — tous les mots restants sont scrutés comme des références.')
     out.append('#pragma once')
+    out.append('#include <algorithm>')
     out.append('#include <cstdint>')
     out.append('#include <cstddef>')
     out.append('')
     out.append('namespace vkrscan {')
+    out.append('')
+    out.append('// Instructions dont les deux premiers opérandes sont IdResultType et IdResult.')
+    out.append('inline bool a_resultat_type(uint16_t op) {')
+    out.append('    static constexpr uint16_t opcodes[] = {')
+    for i in range(0, len(opcodes_resultat_type), 12):
+        out.append('        ' + ', '.join(map(str, opcodes_resultat_type[i:i + 12])) + ',')
+    out.append('    };')
+    out.append('    return std::binary_search(opcodes, opcodes + sizeof(opcodes) / sizeof(opcodes[0]), op);')
+    out.append('}')
     out.append('')
     out.append('// (opcode, décalage dans motifs, nombre d\'éléments) — trié par opcode')
     out.append('struct EntreeMotif { uint16_t opcode; uint16_t n; uint32_t off; };')

@@ -23,6 +23,18 @@ static std::set<uint32_t> csv(const char* s) {
 }
 
 int main(int argc, char** argv) {
+    // Exerce aussi le parcours grammatical indépendamment des exemptions du retypage
+    // (notamment OpDecorate, ignoré par la chirurgie mais pas par le parcours).
+    if (argc >= 4 && std::string(argv[1]) == "--scan") {
+        const auto op = static_cast<uint16_t>(strtoul(argv[2], nullptr, 0));
+        const auto largeur = static_cast<uint32_t>(strtoul(argv[3], nullptr, 0));
+        std::vector<uint32_t> ops;
+        for (int i = 4; i < argc; ++i) ops.push_back(static_cast<uint32_t>(strtoul(argv[i], nullptr, 0)));
+        spirv_pour_chaque_idref(op, ops.data(), ops.size(), [](uint32_t id) {
+            std::cout << id << '\n';
+        }, largeur);
+        return 0;
+    }
     if (argc < 5) {
         std::cerr << "usage: retype_harness <in.spv> <out.spv> <locs_ns csv> <locs_sg csv>\n";
         return 2;

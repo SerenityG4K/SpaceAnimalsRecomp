@@ -128,6 +128,37 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
     // décoration Component sur une cible : l'emplacement ne couvre pas l'entrée entière — refus
     for (const Ins& x : ins)
         if (x.op == 71 && x.ops.size() >= 2 && x.ops[1] == 31 && cibles.count(x.ops[0])) return {};
+    // Les littéraux d'OpSwitch suivent la largeur du sélecteur. Ne résout les types
+    // des résultats que pour les modules contenant un switch ; une largeur inconnue
+    // ou une paire tronquée fait refuser le module au lieu de décaler le parcours.
+    std::map<uint32_t, uint32_t> mots_switch;
+    for (const Ins& x : ins) {
+        if (x.op != 251) continue;
+        if (x.ops.size() < 2) return {};
+        mots_switch.emplace(x.ops[0], 0);
+    }
+    if (!mots_switch.empty()) {
+        std::map<uint32_t, uint32_t> bits_entiers;
+        for (const Ins& x : ins)
+            if (x.op == 21 && x.ops.size() == 3) bits_entiers[x.ops[0]] = x.ops[1];
+        for (const Ins& x : ins) {
+            if (x.ops.size() < 2) continue;
+            auto largeur = mots_switch.find(x.ops[1]);
+            if (largeur == mots_switch.end() || !vkrscan::a_resultat_type(x.op)) continue;
+            auto bits = bits_entiers.find(x.ops[0]);
+            if (largeur->second || bits == bits_entiers.end() || !bits->second) return {};
+            largeur->second = 1 + (bits->second - 1) / 32;
+        }
+        for (const Ins& x : ins) {
+            if (x.op != 251) continue;
+            const uint32_t mots = mots_switch.at(x.ops[0]);
+            if (!mots || (x.ops.size() - 2) % (1 + mots)) return {};
+        }
+    }
+    auto scrute_refs = [&](const Ins& x, auto&& visiteur) {
+        const uint32_t mots = x.op == 251 ? mots_switch.at(x.ops[0]) : 1;
+        spirv_pour_chaque_idref(x.op, x.ops.data(), x.ops.size(), visiteur, mots);
+    };
     // référence d'une cible par autre chose qu'OpEntryPoint (15), OpName (5), OpDecorate (71),
     // OpLoad (61) ou OpAccessChain (65) : OpInBoundsAccessChain (66), OpPtrAccessChain (67),
     // OpInBoundsPtrAccessChain (70), OpCopyObject (83) ou toute autre forme — refus, la cohérence
@@ -141,12 +172,7 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
     for (const Ins& x : ins) {
         if (x.op == 15 || x.op == 5 || x.op == 71 || x.op == 61 || x.op == 65 || x.op == 59) continue;
         bool touche = false;
-        // largeur_lit non passée (défaut 32 bits) : les paires d'OpSwitch seraient mal alignées sur
-        // un sélecteur 64 bits, mais sans effet ici — la scrutation cherche des identifiants de
-        // VALEURS (variables, chaînes) ; dans OpSwitch seul le sélecteur en est un, à une position
-        // indépendante de la largeur. Étiquettes et littéraux de cas ne peuvent jamais être des
-        // cibles (les identifiants sont uniques dans le module).
-        spirv_pour_chaque_idref(x.op, x.ops.data(), x.ops.size(), [&](uint32_t id) {
+        scrute_refs(x, [&](uint32_t id) {
             if (cibles.count(id)) touche = true;
         });
         if (touche) return {};
@@ -243,11 +269,11 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
                 return {};
         // le résultat d'une chaîne retypée ne doit servir qu'à OpLoad (les noms et décorations de
         // débogage sont sans effet) : toute autre consommation laisserait des types incohérents.
-        // Même scrutation grammaticale que pour les cibles (même remarque OpSwitch, plus haut).
+        // Même scrutation grammaticale que pour les cibles.
         for (const Ins& x : ins) {
             if (x.op == 61 || x.op == 5 || x.op == 71) continue;
             bool touche = false;
-            spirv_pour_chaque_idref(x.op, x.ops.data(), x.ops.size(), [&](uint32_t id) {
+            scrute_refs(x, [&](uint32_t id) {
                 if (chaine_signe.count(id)) touche = true;
             });
             if (touche) return {};

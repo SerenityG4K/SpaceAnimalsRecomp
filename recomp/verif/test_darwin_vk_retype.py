@@ -492,11 +492,59 @@ class RetypeScanGrammarTest(unittest.TestCase):
 
     def test_switch_case_literals_are_not_references(self):
         spv = synth_module([
-            (251, [60, 70, 100, 71, 2, 72]),   # OpSwitch — case literal 100, labels 70/71/72
+            (21, [8, 32, 0]),                 # OpTypeInt %8 32 0
+            (43, [8, 55, 2]),                 # OpConstant %8 %55 2
+            (251, [55, 70, 100, 71, 2, 72]),  # OpSwitch — literal 100, labels 70/71/72
         ])
         with tempfile.TemporaryDirectory() as tmp:
             out, err = self._run(spv, tmp)
         self.assertTrue(out, "surgery refused on switch-literal collision: " + err)
+
+    def test_switch_64_bit_case_words_are_not_references(self):
+        for case_words in ([1, 100, 71], [1, 0, 71, 100, 0, 72]):
+            with self.subTest(case_words=case_words), tempfile.TemporaryDirectory() as tmp:
+                spv = synth_module([
+                    (21, [8, 64, 0]), (43, [8, 55, 1, 0]),
+                    (251, [55, 70, *case_words]),
+                ])
+                out, err = self._run(spv, tmp)
+                self.assertTrue(out, "surgery refused on a 64-bit switch case word: " + err)
+                self.assertIn((251, [55, 70, *case_words]), parse_spv(out)[1])
+
+    def test_switch_64_bit_case_word_matching_retyped_chain_is_not_a_reference(self):
+        spv = synth_module([
+            (21, [8, 64, 0]), (43, [8, 55, 1, 0]),
+            (21, [9, 32, 0]), (43, [9, 56, 0]), (32, [13, 1, 10]),
+            (65, [13, 101, 100, 56]), (61, [10, 62, 101]),
+            (251, [55, 70, 1, 0, 71, 101, 0, 72]),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, err = self._run(spv, tmp)
+        self.assertTrue(out, "surgery refused on a 64-bit switch case word matching a chain: " + err)
+
+    def test_switch_unknown_selector_width_fails_closed(self):
+        spv = synth_module([(251, [55, 70, 1, 71])])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, _ = self._run(spv, tmp)
+        self.assertFalse(out, "surgery guessed the operand width for an unknown selector")
+
+    def test_operand_walker_context_dependent_and_enum_cases(self):
+        cases = [
+            (43, 1, [8, 50, 0, 100], []),                        # OpConstant 64-bit
+            (50, 1, [8, 51, 1, 100], []),                        # OpSpecConstant 64-bit
+            (246, 1, [70, 71, 0x9, 100], [70, 71]),              # Unroll | DependencyLength
+            (62, 1, [50, 51, 0x3, 100], [50, 51]),               # Volatile | Aligned
+            (63, 1, [50, 51, 0x3, 100, 0x1], [50, 51]),          # two memory-access operands
+            (75, 1, [19, 100, 0, 90, 100], [19, 100, 90]),       # group member targets vs indexes
+            (71, 1, [50, 41, 0x64636261, 0x00656766, 0], [50]),   # LinkageAttributes "abcdefg"
+            (71, 1, [50, 5635, 0x64636261, 0], [50]),            # UserSemantic "abcd"
+            (251, 2, [60, 70, 1, 100, 71, 100, 0, 72], [60, 70, 71, 72]),
+        ]
+        for opcode, width, operands, expected in cases:
+            with self.subTest(opcode=opcode, operands=operands):
+                output = subprocess.check_output(
+                    [HARNESS_BIN, "--scan", *map(str, (opcode, width, *operands))], text=True)
+                self.assertEqual([int(i) for i in output.split()], expected)
 
     def test_returnvalue_referencing_target_refuses(self):
         """OpReturnValue has no result type/id: its FIRST operand is the reference. The fixed
