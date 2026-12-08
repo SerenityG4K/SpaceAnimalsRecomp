@@ -674,8 +674,20 @@ bool make_buffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags 
         uint32_t t = mem_type(mr.memoryTypeBits, props | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
         if (t != UINT32_MAX) ai.memoryTypeIndex = t;
     }
-    VKCHK(vkAllocateMemory(g.dev, &ai, nullptr, m));
-    VKCHK(vkBindBufferMemory(g.dev, *b, *m, 0));
+    if (vkAllocateMemory(g.dev, &ai, nullptr, m) != VK_SUCCESS) {
+        HLOG("vk", "vkAllocateMemory failed for a %llu-byte buffer", (unsigned long long)size);
+        vkDestroyBuffer(g.dev, *b, nullptr);
+        *b = VK_NULL_HANDLE;
+        return false;
+    }
+    if (vkBindBufferMemory(g.dev, *b, *m, 0) != VK_SUCCESS) {
+        HLOG("vk", "vkBindBufferMemory failed for a %llu-byte buffer", (unsigned long long)size);
+        vkFreeMemory(g.dev, *m, nullptr);
+        *m = VK_NULL_HANDLE;
+        vkDestroyBuffer(g.dev, *b, nullptr);
+        *b = VK_NULL_HANDLE;
+        return false;
+    }
     return true;
 }
 
@@ -1443,10 +1455,10 @@ bool init(HWND hwnd) {
     REQUEST_FEATURE(f12, scalarBlockLayout, VK_TRUE);   // banques de constantes : tableau serré de mots
     // mémoire globale des calculs (LDG/STG/ATOMG) : pointeurs de tampon vers les pools importés
     REQUEST_FEATURE(f12, bufferDeviceAddress, VK_TRUE);
-#ifdef __APPLE__
-    // glslang émet VulkanMemoryModel pour les atomiques cohérentes par adresse (ATOMG).
-    // Elles utilisent la portée QueueFamily : pas besoin de vulkanMemoryModelDeviceScope.
+    // glslang émet VulkanMemoryModel pour les atomiques cohérentes par adresse (ATOMG), sur toutes
+    // les plateformes ; elles utilisent la portée QueueFamily, pas vulkanMemoryModelDeviceScope.
     REQUEST_FEATURE(f12, vulkanMemoryModel, VK_TRUE);
+#ifdef __APPLE__
     REQUEST_FEATURE(f12, shaderBufferInt64Atomics, DARWIN_INT64_ATOMICS);
 #else
     REQUEST_FEATURE(f12, shaderBufferInt64Atomics, VK_TRUE);
@@ -9858,12 +9870,14 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     }
     // Menu en jeu (menu.h, F1), compteur d'images : par-dessus l'image du jeu, à la taille de la fenêtre. L'image
     // d'écran est en TRANSFER_DST_OPTIMAL avant et après ; rien n'est enregistré quand rien ne se montre.
-    static const char* sc_dir = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_DIR");
+    const char* sc_dir = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_DIR");
     static const char* sc_every_env = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_EVERY");
     static const long sc_every = sc_every_env ? atol(sc_every_env) : 300;
     const bool sc_capture = have && g.sc_readback && sc_every > 0 && frame % (uint64_t)sc_every == 0;
     if (sc_capture) capture_swapchain(dst, sc_dir, frame, "before");
     if (have) menu::vk::presenter(g.cb, idx, g.scext.width, g.scext.height);
+    // « closed_after » signifie menu fermé : le compteur d'images (show_fps) peut encore dessiner par-dessus.
+    // Les comparaisons avant/après doivent le désactiver (RECOMP_SHOW_FPS=false), comme le harnais de vérification.
     if (sc_capture) capture_swapchain(dst, sc_dir, frame, menu::ouvert() ? "open_after" : "closed_after");
     ib.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     ib.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;

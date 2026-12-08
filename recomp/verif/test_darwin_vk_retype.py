@@ -528,6 +528,19 @@ class RetypeScanGrammarTest(unittest.TestCase):
             out, _ = self._run(spv, tmp)
         self.assertFalse(out, "surgery guessed the operand width for an unknown selector")
 
+    def test_duplicate_optypeint_result_id_fails_closed(self):
+        # Malformed SPIR-V: SSA result ids are unique. Overwriting the first width
+        # with the second silently re-parsed 64-bit switch pairs at 32-bit stride.
+        spv = synth_module([
+            (21, [8, 64, 0]), (21, [8, 32, 0]), (43, [8, 55, 1, 0]),
+            (21, [9, 32, 0]), (43, [9, 56, 0]), (32, [13, 1, 10]),
+            (65, [13, 101, 100, 56]), (61, [10, 62, 101]),
+            (251, [55, 70, 1, 71, 100, 72]),
+        ])
+        with tempfile.TemporaryDirectory() as tmp:
+            out, _ = self._run(spv, tmp)
+        self.assertFalse(out, "surgery accepted a module with duplicate OpTypeInt result ids")
+
     def test_operand_walker_context_dependent_and_enum_cases(self):
         cases = [
             (43, 1, [8, 50, 0, 100], []),                        # OpConstant 64-bit

@@ -77,8 +77,8 @@ parse lines matching `\[vkcap\s*\] \{`).
 `robustImageAccess2` reports `have:1` on MoltenVK 1.4.2 (unlike `robustBufferAccess2`,
 which stays unrequested — constant-bank out-of-range reads are bounded shader-side since
 commit b1d6dd0). Re-enabled in the rb2 feature chain (vk_render.cpp): preflight row is now
-`need:1, have:1, REQUIRED_PASS`, device creation green, full darwin suite 124/124
-(1 environment-dependent skip). Metal
+`need:1, have:1, REQUIRED_PASS`, device creation green, full darwin suite 124/124 at the
+time (139/139 with RECOMP_VK_TEST_EXE at Gate-3 close, 2026-12-08). Metal
 textures already zero-fill/discard most out-of-range accesses natively, so no measurable
 overhead is expected; confirm with frame-time traces during frame verification and
 re-open here if a cost shows.
@@ -196,3 +196,12 @@ is silent even under `MTL_DEBUG_LAYER=1`, and the snaps-qc frames it cited were
 themselves flattened. The verification that actually holds is the item-5 T2DSH one:
 zero float4 splats in the pipeline cache, correct multi-channel colour in frame
 captures, 349 valid `sample_compare` calls across 22 depth-typed mirror arrays.
+
+## 8. Vertex stream from unimportable memory — upstream limitation, recorded 2026-12-08
+
+`find_import()` rounds a misaligned NVN pool outward to host pages (tested in the Gate-3
+runtime fixture: a 4 KiB-misaligned pool base imports at the rounded 16 KiB window with the
+correct offset). If a vertex stream's memory cannot be imported at all, the draw binds the
+constants ring at offset 0 and logs "vertex buffer not found" — no staging copy. Upstream
+behavior on every host, not a Darwin regression; a staging fallback would be a
+cross-platform feature change outside Gate 3.

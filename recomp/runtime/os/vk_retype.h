@@ -140,7 +140,7 @@ inline std::vector<char> retype_entrees_entieres(const std::vector<char>& spv,
     if (!mots_switch.empty()) {
         std::map<uint32_t, uint32_t> bits_entiers;
         for (const Ins& x : ins)
-            if (x.op == 21 && x.ops.size() == 3) bits_entiers[x.ops[0]] = x.ops[1];
+            if (x.op == 21 && x.ops.size() == 3 && !bits_entiers.emplace(x.ops[0], x.ops[1]).second) return {};
         for (const Ins& x : ins) {
             if (x.ops.size() < 2) continue;
             auto largeur = mots_switch.find(x.ops[1]);
