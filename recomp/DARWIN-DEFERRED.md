@@ -126,6 +126,10 @@ type families (uint input cannot read a UInt8 attribute).
   bitcast back to float so downstream consumers — including the `floatBitsToUint`
   pattern — are bit-identical. Variants are cached per (shader hash, integer-location
   set); shaders without integer attributes are untouched.
+- **Draw impact**: same-scene frame statistics before/after — frame 3600 pre-fix:
+  171 draws / **422 skipped**; frame 3000 post-fix: 478 draws / **0 skipped** (boot-vis.log).
+  The integer-input pipelines carried the majority of scene geometry; nearly triple the
+  draws now reach the GPU with zero drops in every sampled frame.
 - **Verification**: boot with gameplay key script — **28 → 0 pipeline creation
   failures**, 5 variants created across the affected shaders, frames progress with
   no validation noise. First attempt corrupted the load result ids (use-rewrite hit
