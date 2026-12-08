@@ -9936,6 +9936,22 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         }
         avant = t_pr;
     }
+    // RECOMP_FRAME_CSV=chemin : intervalle réel de présentation par image (ms) + temps GPU de la dernière
+    // image bilan, pour les percentiles p50/p95/p99 hors profilage. Indépendant de RECOMP_PERF (qui fausse
+    // la cadence). N'écrit rien tant que la variable n'est pas posée.
+    {
+        static const char* csv = getenv("RECOMP_FRAME_CSV");
+        static FILE* fcsv = nullptr;
+        static bool csv_init = false;
+        static std::chrono::steady_clock::time_point prev_pr;
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms\n"); }
+        if (fcsv && prev_pr.time_since_epoch().count()) {
+            const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
+            fprintf(fcsv, "%llu,%.4f,%.4f\n", (unsigned long long)frame, iv, g_ft_last);
+            if (frame % 120 == 0) fflush(fcsv);
+        }
+        if (csv) prev_pr = t_pr;
+    }
     if (have) {
         Phase ph("vkQueuePresentKHR (handing the frame to the display)");
         VkResult pr = vkQueuePresentKHR(g.q, &pi);
