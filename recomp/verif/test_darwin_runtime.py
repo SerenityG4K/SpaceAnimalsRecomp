@@ -163,6 +163,54 @@ int main() {
 }
 '''
 
+# Sonde de déchirure du cache d'appels indirects (g_cibles, seqlock). Deux cibles chaudes du jeu
+# partagent la même case (cible_case(main+0xbae89d0) == cible_case(GetTlsValue) == 0x2dda) : sur
+# ARM64 faiblement ordonné, un lecteur peut voir addr d'une époque et fn d'une autre et rendre la
+# mauvaise fonction hôte. Des fils qui appellent chacun leur cible font ping-pong la case ; toute
+# réponse croisée est une déchirure. Doit rendre 0 après le correctif de barrières.
+SEQLOCK_PROBE = r'''
+#include "cpu.h"
+#include <atomic>
+#include <cstdio>
+#include <cstdint>
+#include <thread>
+#include <vector>
+
+void rt_dispatch_finalize();
+
+static void fn_a(CPUState*) {}
+static void fn_b(CPUState*) {}
+
+static size_t cible_case(uint64_t addr) { return (size_t)((addr >> 2) ^ (addr >> 16)) & ((1 << 14) - 1); }
+
+int main() {
+    const uint64_t A = 0x710fae89d0ull;  // main+0xbae89d0
+    const uint64_t B = 0x714016b730ull;  // sdk!nn::os::GetTlsValue
+    if (cible_case(A) != cible_case(B)) { std::fprintf(stderr, "FAIL no collision\n"); return 2; }
+    const uint64_t addrs[2] = {A, B};
+    const RecompFn fns[2] = {fn_a, fn_b};
+    rt_register_functions(addrs, fns, 2);
+    rt_dispatch_finalize();
+
+    std::atomic<uint64_t> torn{0};
+    const int kIters = 3000000;
+    auto worker = [&](uint64_t addr, RecompFn want) {
+        uint64_t local = 0;
+        for (int i = 0; i < kIters; i++) {
+            RecompFn got = rt_lookup(addr);
+            if (got != want) local++;
+        }
+        torn.fetch_add(local, std::memory_order_relaxed);
+    };
+    std::vector<std::thread> ts;
+    for (int k = 0; k < 2; k++) { ts.emplace_back(worker, A, fn_a); ts.emplace_back(worker, B, fn_b); }
+    for (auto& t : ts) t.join();
+    uint64_t n = torn.load();
+    std::printf("TORN %llu\n", (unsigned long long)n);
+    return n ? 1 : 0;
+}
+'''
+
 
 @unittest.skipUnless(sys.platform == "darwin", "Darwin-only native runtime")
 class DarwinRuntimeTest(unittest.TestCase):
@@ -200,6 +248,31 @@ class DarwinRuntimeTest(unittest.TestCase):
             r = subprocess.run(["objdump", "-d", obj], capture_output=True, text=True)
             self.assertEqual(0, r.returncode, r.stderr)
             self.assertIn("crc32cb", r.stdout)
+
+    def test_indirect_call_cache_seqlock_no_torn_read(self):
+        # Régression du crash Gate-4 : lecture déchirée du seqlock g_cibles sur ARM64.
+        cxx, _, _ = build.compilateur_genere()
+        target = plateforme.cible_darwin(cxx)
+        common = build.BASE_FLAGS + ["-O2", "-w"] + target
+        with tempfile.TemporaryDirectory() as td:
+            probe = os.path.join(td, "seqlock.cpp")
+            runtime_o = os.path.join(td, "runtime.o")
+            fp_o = os.path.join(td, "fp.o")
+            probe_o = os.path.join(td, "seqlock.o")
+            exe = os.path.join(td, "seqlock")
+            with open(probe, "w", encoding="utf-8") as f:
+                f.write(SEQLOCK_PROBE)
+            for src, obj in ((os.path.join(build.RUNTIME, "runtime.cpp"), runtime_o),
+                             (os.path.join(build.RUNTIME, "fp.cpp"), fp_o),
+                             (probe, probe_o)):
+                r = subprocess.run([cxx, *common, "-c", src, "-o", obj], capture_output=True, text=True)
+                self.assertEqual(0, r.returncode, r.stderr)
+            r = subprocess.run([cxx, *target, "-o", exe, runtime_o, fp_o, probe_o],
+                               capture_output=True, text=True)
+            self.assertEqual(0, r.returncode, r.stderr)
+            r = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(0, r.returncode, "torn seqlock reads: " + r.stdout + r.stderr)
+            self.assertIn("TORN 0", r.stdout)
 
 
 if __name__ == "__main__":
