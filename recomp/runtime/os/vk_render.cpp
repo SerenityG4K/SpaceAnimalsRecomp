@@ -5475,6 +5475,61 @@ size_t spirv_minmax_nan(std::vector<char>& code) {
     return changes;
 }
 namespace {
+// FP16 (essai, RECOMP_FP16=1) : décore RelaxedPrecision les variables flottantes des shaders de fragments et de calcul,
+// que MoltenVK traduit en `half` (débit ~double sur Apple). Opt-in : la précision réduite peut changer le rendu.
+void spirv_fp16(std::vector<char>& code) {
+    if (code.size() < 20 || code.size() % 4) return;
+    const uint32_t* w = (const uint32_t*)code.data();
+    const size_t n = code.size() / 4;
+    const int model = spirv_model(code);
+    if (model != 4 && model != 5) return;   // fragments et calcul seulement
+    std::set<uint32_t> flottants;
+    std::map<uint32_t, uint32_t> pointe, compose;
+    std::set<uint32_t> deja;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) return;
+        if (op == 22) flottants.insert(w[i + 1]);
+        else if ((op == 23 || op == 24) && wc >= 3) compose[w[i + 1]] = w[i + 2];
+        else if (op == 32 && wc >= 4) pointe[w[i + 1]] = w[i + 3];
+        else if (op == 71 && wc >= 3 && w[i + 2] == 0) deja.insert(w[i + 1]);
+        i += wc;
+    }
+    auto est_flottant = [&](uint32_t t) {
+        if (flottants.count(t)) return true;
+        auto c = compose.find(t);
+        if (c != compose.end()) return flottants.count(c->second) > 0;
+        auto p = pointe.find(t);
+        if (p != pointe.end()) {
+            const uint32_t b = p->second;
+            if (flottants.count(b)) return true;
+            auto cb = compose.find(b);
+            return cb != compose.end() && flottants.count(cb->second) > 0;
+        }
+        return false;
+    };
+    std::vector<uint32_t> vars;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) return;
+        if (op == 59 && wc >= 4 && est_flottant(w[i + 1]) && !deja.count(w[i + 3])) vars.push_back(w[i + 3]);
+        i += wc;
+    }
+    if (vars.empty()) return;
+    std::vector<uint32_t> out(w, w + 5);
+    bool insere = false;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) return;
+        if (!insere && op >= 19 && op <= 39) {   // première instruction de type : les décorations vont avant
+            for (uint32_t id : vars) { out.push_back((3u << 16) | 71); out.push_back(id); out.push_back(0); }
+            insere = true;
+        }
+        out.insert(out.end(), w + i, w + i + wc);
+        i += wc;
+    }
+    if (insere) code.assign((const char*)out.data(), (const char*)out.data() + out.size() * 4);
+}
 
 ShaderMod* get_shader(const std::string& hash) {
     auto it = g.shaders.find(hash);
@@ -5548,6 +5603,15 @@ ShaderMod* get_shader(const std::string& hash) {
             HLOG("vk", "shaders: min, max and clamp return the operand that is not a NaN (RECOMP_NAN_MINMAX)");
         }
         if (sans_nan) spirv_minmax_nan(code);
+    }
+    {
+        static const bool fp16 = getenv("RECOMP_FP16") != nullptr;   // essai, désactivé par défaut
+        static bool dit = false;
+        if (fp16 && !dit) {
+            dit = true;
+            HLOG("vk", "shaders: RelaxedPrecision (FP16) on fragment/compute float variables (RECOMP_FP16)");
+        }
+        if (fp16) spirv_fp16(code);
     }
     sm.model = spirv_model(code);
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
