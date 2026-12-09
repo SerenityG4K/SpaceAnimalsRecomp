@@ -3355,6 +3355,22 @@ void barrier_all() {
     vkCmdPipelineBarrier2(g.cb, &di);
 }
 
+// Barrière ciblée après un envoi de texture (Classe C) : la copie (TRANSFER) doit être visible des lectures
+// shader suivantes, sans synchroniser TOUTES les commandes comme barrier_all(). Moins de ruptures d'encodeur
+// Metal lors des envois groupés (changements de scène). RECOMP_FAST_UPLOAD_BARRIER=1 l'active.
+void barrier_upload() {
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    mb.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT |
+                      VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    mb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    vkCmdPipelineBarrier2(g.cb, &di);
+}
+
 void end_render() {
     if (g.in_render) {
         vkCmdEndRendering(g.cb);
@@ -4508,7 +4524,8 @@ bool upload_packaged(Image& im) {
     }
     pas(2);
     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
-    barrier_all();
+    static const bool fast_barrier = getenv("RECOMP_FAST_UPLOAD_BARRIER") != nullptr;
+    if (fast_barrier) barrier_upload(); else barrier_all();
     g.staging.push_back(st);
     g.staging_bytes += st.taille;
     g.tex_uploads++;
