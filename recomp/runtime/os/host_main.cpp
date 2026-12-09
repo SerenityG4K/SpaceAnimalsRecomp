@@ -884,6 +884,10 @@ int main(int argc, char** argv) {
     // démarrage mono-fil avant SDL/Vulkan : init() tourne sur le fil GPU après SDL_Vulkan_LoadLibrary (trop tard,
     // et en concurrence avec getenv). overwrite=0 : une valeur explicite de l'utilisateur passe devant.
     setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+    // Math rapides du compilateur MSL : regagne la régression ~4 ms sur M1 (MoltenVK issue 1209) et accélère les
+    // shaders de fragments limités par le débit. overwrite=0 : une valeur explicite passe devant.
+    // RECOMP_NO_MVK_FAST_MATH=1 : laisse le défaut du pilote (ON_DEMAND sur MoltenVK récent).
+    if (!getenv("RECOMP_NO_MVK_FAST_MATH")) setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
 #endif
     dpi_compatible();   // avant toute fenêtre (et avant SDL)
 #ifdef _WIN32
