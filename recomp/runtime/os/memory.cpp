@@ -1764,26 +1764,35 @@ void mem_decommit(uint64_t addr, uint64_t size) {
         std::sort(pins.begin(), pins.end());
 #ifdef __APPLE__
         engage_retirer(a, b);
+        // Runs de pages !vivant contiguës : un seul mmap(PROT_NONE) par run au lieu d'un par page hôte de 16 Ko
+        // (un démap de 34 Mo = 2176 appels système, 3 ms sous le verrou exclusif ; revue agy classe C).
+        uint64_t run_s = 0; bool run_open = false;
+        auto flush_run = [&](uint64_t end) {
+            if (run_open && end > run_s) {
+                void* r = mmap((void*)(uintptr_t)run_s, (size_t)(end - run_s), PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                if (r != (void*)(uintptr_t)run_s)
+                    HLOG("mem", "decommit remap failed at host 0x%llx+%llu (error %d)",
+                         (unsigned long long)run_s, (unsigned long long)(end - run_s), errno);
+            }
+            run_open = false;
+        };
         for (uint64_t hp = ha; hp < hb; hp += page) {
             const uint64_t gs = hp - decal, ge = gs + page;
             bool vivant = engage_chevauche(gs, ge);
             for (auto& [s, e] : pins)
-                if (s < ge && gs < e) {
-                    vivant = true;
-                    break;
-                }
+                if (s < ge && gs < e) { vivant = true; break; }
             const uint64_t z0 = std::max<uint64_t>(hp, hote_adresse(a));
             const uint64_t z1 = std::min<uint64_t>(hp + page, hote_adresse(b));
-            if (z0 >= z1) continue;
+            if (z0 >= z1) { flush_run(hp); continue; }
             if (vivant) {
+                flush_run(hp);   // ferme le run !vivant avant la page vivante (mise à zéro de la partie demandée)
                 memset((void*)(uintptr_t)z0, 0, (size_t)(z1 - z0));
-            } else {
-                void* r = mmap((void*)(uintptr_t)hp, (size_t)page, PROT_NONE,
-                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
-                if (r != (void*)(uintptr_t)hp)
-                    HLOG("mem", "decommit remap failed at host 0x%llx (error %d)", (unsigned long long)hp, errno);
+            } else if (!run_open) {
+                run_s = hp; run_open = true;
             }
         }
+        flush_run(hb);   // run trailing
 #else
         uint64_t c = a;
         auto rendre = [](uint64_t s, uint64_t e) {

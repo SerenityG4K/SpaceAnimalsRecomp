@@ -29,6 +29,9 @@
 #ifndef __APPLE__
 #include <sys/sysinfo.h>
 #endif
+#ifdef __APPLE__
+#include <pthread.h>   // pthread_set_qos_class_self_np : QoS des fils de désentrelacement
+#endif
 #include <sys/wait.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
@@ -3492,21 +3495,29 @@ void deswizzle_level(const uint8_t* src, uint8_t* dst, uint32_t wbytes, uint32_t
 // lignes désentrelacées, puis une seconde lecture complète de la source pour l'empreinte ; la mémoire était le
 // facteur limitant (runs 23-24 : ≈ 0,15 à 0,23 ms/Mo sur 4 fils, quel que soit le type mémoire du tampon). Banc
 // d'essai, 320 Mo sur 4 fils : 56 → 31 ms, mêmes octets et mêmes empreintes. RECOMP_DESWIZZLE_OLD=1 : ancien chemin.
-struct Hacheur {   // hash_bloc par étapes (mêmes résultats) : suite() par multiples de 32 octets, fin() pour le reste
-    uint64_t h;
-    explicit Hacheur(uint64_t n) : h(0x9E3779B97F4A7C15ull ^ n) {}
-    inline void suite(const uint8_t* p, uint64_t n) {
-        uint64_t a, b, c, d;
+struct Hacheur {   // 4 accumulateurs indépendants (revue agy) : brise la chaîne scalaire série (~17 -> ~5 cycles/32 o).
+    uint64_t h0, h1, h2, h3;   // suite() par multiples de 32 o : la phase de lane revient à 0 à chaque frontière 32 o
+    explicit Hacheur(uint64_t n)               // (donc pas de décalage entre les appels par GOB de 512 o et hash_bloc).
+        : h0(0x9E3779B97F4A7C15ull ^ n), h1(0x87C37B91114253D5ull ^ n),
+          h2(0x4CF5AD432745937Full ^ n), h3(0x52DCE729DA3ED6A5ull ^ n) {}
+    inline void suite(const uint8_t* p, uint64_t n) {   // précondition : (n & 31) == 0
+        uint64_t r0 = h0, r1 = h1, r2 = h2, r3 = h3;
         for (uint64_t i = 0; i < n; i += 32) {
-            memcpy(&a, p + i, 8), memcpy(&b, p + i + 8, 8), memcpy(&c, p + i + 16, 8), memcpy(&d, p + i + 24, 8);
-            h = (h ^ (a * 0x87C37B91114253D5ull)) * 0x4CF5AD432745937Full;
-            h = (h ^ (b * 0x52DCE729DA3ED6A5ull)) * 0x87C37B91114253D5ull;
-            h = (h ^ (c * 0x4CF5AD432745937Full)) * 0x52DCE729DA3ED6A5ull;
-            h = (h ^ (d * 0x9E3779B97F4A7C15ull)) * 0x4CF5AD432745937Full;
-            h ^= h >> 29;
+            uint64_t a, b, c, d;
+            memcpy(&a, p + i, 8); memcpy(&b, p + i + 8, 8); memcpy(&c, p + i + 16, 8); memcpy(&d, p + i + 24, 8);
+            r0 = (r0 ^ (a * 0x87C37B91114253D5ull)) * 0x4CF5AD432745937Full;
+            r1 = (r1 ^ (b * 0x52DCE729DA3ED6A5ull)) * 0x87C37B91114253D5ull;
+            r2 = (r2 ^ (c * 0x4CF5AD432745937Full)) * 0x52DCE729DA3ED6A5ull;
+            r3 = (r3 ^ (d * 0x9E3779B97F4A7C15ull)) * 0x4CF5AD432745937Full;
+            r0 ^= r0 >> 29; r1 ^= r1 >> 29; r2 ^= r2 >> 29; r3 ^= r3 >> 29;   // diffusion vers le bas (anti-annulation bit 63)
         }
+        h0 = r0, h1 = r1, h2 = r2, h3 = r3;
     }
-    uint64_t fin(const uint8_t* p, uint64_t n) {
+    uint64_t fin(const uint8_t* p, uint64_t n) const {
+        uint64_t h = (h0 ^ (h1 * 0x87C37B91114253D5ull)) * 0x4CF5AD432745937Full;
+        h = (h ^ (h2 * 0x52DCE729DA3ED6A5ull)) * 0x87C37B91114253D5ull;
+        h = (h ^ (h3 * 0x9E3779B97F4A7C15ull)) * 0x4CF5AD432745937Full;
+        h ^= h >> 29;
         for (uint64_t i = 0; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
         return h ^ (h >> 31);
     }
@@ -3527,11 +3538,13 @@ inline void gob_vers_lignes(const RegionBL& R, const uint8_t* q, uint32_t x, uin
             const uint8x16_t a1 = vld1q_u8(s + 64);
             const uint8x16_t b0 = vld1q_u8(s + 256);
             const uint8x16_t b1 = vld1q_u8(s + 320);
-            vst1q_u8(d, a0);
-            vst1q_u8(d + 16, a1);
-            vst1q_u8(d + 32, b0);
-            vst1q_u8(d + 48, b1);
-            (void)nt;
+            static const bool stnp_on = getenv("RECOMP_DESWIZZLE_STNP") != nullptr;   // essai non temporel (revue agy : à comparer, peut être neutre/négatif)
+            if (nt && stnp_on) {
+                asm volatile("stnp %q0, %q1, [%4]\n\t" "stnp %q2, %q3, [%4, #32]"
+                             :: "w"(a0), "w"(a1), "w"(b0), "w"(b1), "r"(d) : "memory");
+            } else {
+                vst1q_u8(d, a0); vst1q_u8(d + 16, a1); vst1q_u8(d + 32, b0); vst1q_u8(d + 48, b1);
+            }
 #else
             const __m256i a = _mm256_inserti128_si256(_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)s)),
                                                       _mm_loadu_si128((const __m128i*)(s + 64)), 1);
@@ -3871,6 +3884,9 @@ struct Ouvriers {
         }
     }
     void boucle() {
+#ifdef __APPLE__
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);   // cœurs P pendant les chargements (revue agy, classe C)
+#endif
         uint32_t vu = 0;
         for (;;) {
             uint32_t lt, nn;
@@ -3930,18 +3946,10 @@ Ouvriers& ouvriers() {
 // l'ordre, calculées en parallèle (avec le désentrelacement à l'envoi) ; jamais gardée hors de la partie.
 constexpr uint64_t HASH_MORCEAU = 1ull << 20;
 uint64_t hash_bloc(const uint8_t* p, uint64_t n) {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ n, a, b, c, d;
-    uint64_t i = 0;
-    for (; i + 32 <= n; i += 32) {
-        memcpy(&a, p + i, 8), memcpy(&b, p + i + 8, 8), memcpy(&c, p + i + 16, 8), memcpy(&d, p + i + 24, 8);
-        h = (h ^ (a * 0x87C37B91114253D5ull)) * 0x4CF5AD432745937Full;
-        h = (h ^ (b * 0x52DCE729DA3ED6A5ull)) * 0x87C37B91114253D5ull;
-        h = (h ^ (c * 0x4CF5AD432745937Full)) * 0x52DCE729DA3ED6A5ull;
-        h = (h ^ (d * 0x9E3779B97F4A7C15ull)) * 0x4CF5AD432745937Full;
-        h ^= h >> 29;
-    }
-    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
-    return h ^ (h >> 31);
+    Hacheur H(n);   // délégué à Hacheur : aucune duplication de la boucle, donc aucune dérive possible (revue agy)
+    const uint64_t r = n & ~31ull;
+    if (r) H.suite(p, r);
+    return H.fin(p + r, n - r);
 }
 size_t hash_morceaux(uint64_t n) { return n > HASH_MORCEAU ? (size_t)((n + HASH_MORCEAU - 1) / HASH_MORCEAU) : 0; }
 uint64_t hash_morceau(const uint8_t* p, uint64_t n, size_t k) {
@@ -4510,7 +4518,7 @@ bool upload_packaged(Image& im) {
         const std::function<void(size_t)> run = [&](size_t k) {
             hm[k] = envoi_morceau_source(src0, rg.data(), rg.size(), k * HASH_MORCEAU, std::min(src_total, (k + 1) * HASH_MORCEAU));
         };
-        if (NT == 1 || nmc < 4) {
+        if (NT == 1 || nmc < 2) {   // nmc<2 (avant <4) : les textures de 2-3 Mo se parallélisent aussi (revue agy, classe C)
             for (size_t k = 0; k < nmc; k++) run(k);
         } else {
             ouvriers().lancer(nmc, run);

@@ -11,6 +11,9 @@
 #else
 #include "plat_linux.h"
 #endif
+#ifdef __APPLE__
+#include <pthread.h>   // pthread_set_qos_class_self_np (QoS du fil GPU, accordée aux ouvriers)
+#endif
 
 #include "nvn_exec.h"
 #include "gfx.h"
@@ -191,6 +194,9 @@ void run_item(Item& it) {
 }
 
 void gpu_thread() {
+#ifdef __APPLE__
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);   // même QoS que les ouvriers : pas d'inversion sur les handoffs mutex (revue agy)
+#endif
     for (;;) {
         Item it;
         {
