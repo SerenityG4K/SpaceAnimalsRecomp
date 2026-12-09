@@ -178,9 +178,10 @@ struct Image {
     std::map<uint64_t, VkImageView> views;      // vues d'échantillonnage par type et vue NVN du descripteur
     std::map<uint32_t, VkImageView> sviews;     // vues de stockage par dimension (niveau 0)
     bool storage = false;                       // VK_IMAGE_USAGE_STORAGE_BIT
+    bool storage_failed = false;                // promotion STORAGE_BIT refusée : ne pas retenter (revue agy)
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
-    uint32_t w = 1, h = 1, layers = 1, levels = 1, nvnfmt = 0, target = 1;
+    uint32_t w = 1, h = 1, layers = 1, levels = 1, nvnfmt = 0, target = 1, depth = 1;   // depth : volumes 3D (promotion)
     bool initialized = false;
     // contenu écrit par le processeur (texture « packagée » du jeu) : désentrelacé au premier usage
     uint64_t addr = 0;
@@ -4803,6 +4804,7 @@ Image* get_image(uint64_t texkey) {
     bool is3d = t.b.target == 2;
     im.layers = arr ? std::max(1, t.b.d) : 1;
     if (t.b.target == 8) im.layers = 6;
+    im.depth = is3d ? (uint32_t)std::max(1, t.b.d) : 1u;
     im.levels = std::max(1u, std::min<uint32_t>(t.b.levels, 16));
     im.addr = t.addr;
     im.packaged = t.b.packaged;
@@ -4815,7 +4817,7 @@ Image* get_image(uint64_t texkey) {
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = is3d ? VK_IMAGE_TYPE_3D : (t.b.target == 0 || t.b.target == 3 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
     ci.format = fi.vk;
-    ci.extent = {im.w, ci.imageType == VK_IMAGE_TYPE_1D ? 1u : im.h, is3d ? (uint32_t)std::max(1, t.b.d) : 1u};
+    ci.extent = {im.w, ci.imageType == VK_IMAGE_TYPE_1D ? 1u : im.h, im.depth};
     ci.mipLevels = im.levels;
     ci.arrayLayers = im.layers;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -4823,6 +4825,12 @@ Image* get_image(uint64_t texkey) {
     ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                (is_depth(fi.vk) ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                                 : is_compressed(fi.vk) ? 0 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+#ifdef __APPLE__
+    // AGX : STORAGE_BIT désactive la compression sans perte du framebuffer ; on le diffère à la première liaison
+    // en image de stockage (promote_storage), sauf les volumes 3D et le secours RECOMP_EAGER_STORAGE=1 (revue agy).
+    static const bool eager_storage = getenv("RECOMP_EAGER_STORAGE") != nullptr;
+    if (eager_storage || is3d)
+#endif
     if (!is_depth(fi.vk) && !is_compressed(fi.vk)) {
         VkFormatProperties fp{};
         vkGetPhysicalDeviceFormatProperties(g.pd, fi.vk, &fp);
@@ -8868,6 +8876,166 @@ int img_dim_code(const std::string& d) {
     if (d == "3d") return 5;
     return -1;
 }
+// Promotion paresseuse vers STORAGE_BIT (revue agy) : recrée l'image avec STORAGE_BIT à la première liaison en
+// image de stockage, en copiant l'ancien contenu. Les cibles couleur restent sans STORAGE_BIT tant qu'elles ne
+// servent pas au calcul, ce qui garde la compression sans perte AGX. Les volumes 3D et RECOMP_EAGER_STORAGE gardent
+// STORAGE_BIT dès la création. Mute Image en place (Image*/alias/by_addr restent valides) ; l'ancienne poignée part
+// dans g.dead_images (retraite après la soumission qui peut encore la lire).
+bool promote_storage(Image& im) {
+    if (im.storage) return true;
+    if (im.storage_failed || is_depth(im.fmt) || is_compressed(im.fmt)) return false;
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(g.pd, im.fmt, &fp);
+    if (!(fp.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT)) {
+        im.storage_failed = true;
+        return false;
+    }
+    const bool is3d = im.target == 2;
+    VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    ci.imageType = is3d ? VK_IMAGE_TYPE_3D : (im.target == 0 || im.target == 3 ? VK_IMAGE_TYPE_1D : VK_IMAGE_TYPE_2D);
+    ci.format = im.fmt;
+    ci.extent = {im.w, ci.imageType == VK_IMAGE_TYPE_1D ? 1u : im.h, is3d ? std::max(1u, im.depth) : 1u};
+    ci.mipLevels = im.levels;
+    ci.arrayLayers = im.layers;
+    ci.samples = VK_SAMPLE_COUNT_1_BIT;
+    ci.tiling = VK_IMAGE_TILING_OPTIMAL;
+    ci.usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+               VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if (im.target == 8 || im.target == 9) ci.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+    ci.flags |= VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+    VkImage nimg = VK_NULL_HANDLE;
+    if (vkCreateImage(g.dev, &ci, nullptr, &nimg) != VK_SUCCESS) {
+        im.storage_failed = true;
+        return false;
+    }
+    VkMemoryRequirements mr{};
+    vkGetImageMemoryRequirements(g.dev, nimg, &mr);
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    VkDeviceMemory nmem = VK_NULL_HANDLE;
+    if (ai.memoryTypeIndex == UINT32_MAX || vkAllocateMemory(g.dev, &ai, nullptr, &nmem) != VK_SUCCESS) {
+        vkDestroyImage(g.dev, nimg, nullptr);
+        im.storage_failed = true;
+        return false;
+    }
+    vkBindImageMemory(g.dev, nimg, nmem, 0);
+    VkImageViewCreateInfo vi{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    vi.image = nimg;
+    vi.viewType = is3d ? VK_IMAGE_VIEW_TYPE_3D
+                       : (ci.imageType == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_2D_ARRAY);
+    vi.format = im.fmt;
+    vi.subresourceRange = {im.aspect, 0, 1, 0, im.layers};
+    if (!is3d && im.layers == 1) vi.viewType = ci.imageType == VK_IMAGE_TYPE_1D ? VK_IMAGE_VIEW_TYPE_1D : VK_IMAGE_VIEW_TYPE_2D;
+    VkImageView nview = VK_NULL_HANDLE;
+    if (vkCreateImageView(g.dev, &vi, nullptr, &nview) != VK_SUCCESS) {
+        vkDestroyImage(g.dev, nimg, nullptr);
+        vkFreeMemory(g.dev, nmem, nullptr);
+        im.storage_failed = true;
+        return false;
+    }
+    const bool was_init = im.initialized;
+    const bool had_views = !im.views.empty() || !im.sviews.empty();
+    // tex_write() met à jour g.texset sur l'hôte aussitôt (sans RECOMP_TEX_WRITE_BATCH) : vider et attendre le GPU
+    // avant de retirer/remplacer les vues existantes évite tout prélèvement sur nimg avant sa copie.
+    if (was_init || had_views) {
+        flush_locked("promote storage");
+        begin_frame();
+        if (!g.ok) {
+            vkDestroyImageView(g.dev, nview, nullptr);
+            vkDestroyImage(g.dev, nimg, nullptr);
+            vkFreeMemory(g.dev, nmem, nullptr);
+            return false;
+        }
+    }
+    if (g.in_render) end_render();
+    if (was_init) {
+        VkImageMemoryBarrier2 prep{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        prep.srcStageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT;
+        prep.srcAccessMask = 0;
+        prep.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        prep.dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        prep.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        prep.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        prep.image = nimg;
+        prep.subresourceRange = {im.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        VkDependencyInfo di0{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di0.imageMemoryBarrierCount = 1;
+        di0.pImageMemoryBarriers = &prep;
+        vkCmdPipelineBarrier2(g.cb, &di0);
+        std::vector<VkImageCopy> cps;
+        cps.reserve(im.levels);
+        for (uint32_t l = 0; l < im.levels; l++) {
+            VkImageCopy c{};
+            c.srcSubresource = {im.aspect, l, 0, im.layers};
+            c.dstSubresource = {im.aspect, l, 0, im.layers};
+            c.extent = {std::max(1u, im.w >> l),
+                        ci.imageType == VK_IMAGE_TYPE_1D ? 1u : std::max(1u, im.h >> l),
+                        is3d ? std::max(1u, im.depth >> l) : 1u};
+            cps.push_back(c);
+        }
+        vkCmdCopyImage(g.cb, im.img, VK_IMAGE_LAYOUT_GENERAL, nimg, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)cps.size(), cps.data());
+        VkImageMemoryBarrier2 post{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+        post.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+        post.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        post.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        post.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        post.oldLayout = post.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        post.image = nimg;
+        post.subresourceRange = {im.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        VkDependencyInfo di1{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+        di1.imageMemoryBarrierCount = 1;
+        di1.pImageMemoryBarriers = &post;
+        vkCmdPipelineBarrier2(g.cb, &di1);
+    }
+    Image old{};
+    old.img = im.img;
+    old.mem = im.mem;
+    old.bloc = im.bloc;
+    old.moff = im.moff;
+    old.mtaille = im.mtaille;
+    old.view = im.view;
+    old.views = std::move(im.views);
+    old.sviews = std::move(im.sviews);
+    im.views.clear();
+    im.sviews.clear();
+    old.bytes = im.bytes;
+    if (im.refs == 0) {
+        g.unref_bytes -= std::min(g.unref_bytes, old.bytes);
+        g.unref_bytes += mr.size;
+    }
+    im.img = nimg;
+    im.mem = nmem;
+    im.view = nview;
+    im.bloc = -1;
+    im.moff = 0;
+    im.mtaille = 0;
+    im.bytes = mr.size;
+    im.storage = true;
+    if (old.img) {
+        if (auto it = g_dl.mv_prof.find(old.img); it != g_dl.mv_prof.end()) {
+            uint64_t dk = it->second;
+            g_dl.mv_prof.erase(it);
+            g_dl.mv_prof[im.img] = dk;
+        }
+        if (auto it = g_dl.cameras.find(old.img); it != g_dl.cameras.end()) {
+            DlssPasses::Camera cam = std::move(it->second);
+            g_dl.cameras.erase(it);
+            g_dl.cameras.emplace(im.img, std::move(cam));
+        }
+        const uint64_t retire = g.submitted + (g.recording ? 1 : 0);
+        g.dead_images.emplace_back(retire, std::move(old));
+        g.tex_written.clear();
+        g.img_written.clear();
+        lie_raz();
+        g_lie_evt++;
+    }
+    static int nlog = 0;
+    if (nlog++ < 16)
+        HLOG("vk", "promoted %ux%u fmt %u to STORAGE_BIT (was_init=%d, frame %llu)", im.w, im.h, im.nvnfmt, (int)was_init,
+             (unsigned long long)g.cur_frame + 1);
+    return true;
+}
 VkImageView storage_view(Image& im, int dim) {
     auto it = im.sviews.find(dim);
     if (it != im.sviews.end()) return it->second;
@@ -8908,6 +9076,8 @@ void bind_image(uint64_t handle, uint64_t texpool, int dim) {
             HLOG("vk", "3D storage image %ux%u fmt %u (texture %u) bound, frame %llu, last program '%s'", im->w, im->h,
                  im->nvnfmt, tid, (unsigned long long)g.cur_frame + 1, g.last_label.c_str());
     }
+    const bool is3d_bind = im->target == 2;
+    if (dim >= 0 && dim <= 5 && (dim == 5) == is3d_bind) promote_storage(*im);   // promotion paresseuse (revue agy)
     image_to_general(*im);
     VkImageView v = storage_view(*im, dim);
     if (!v) {

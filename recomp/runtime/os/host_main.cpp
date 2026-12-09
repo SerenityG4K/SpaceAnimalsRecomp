@@ -860,6 +860,12 @@ int main(int argc, char** argv) {
         setlocale(LC_NUMERIC, "C");
     }
 #endif
+#ifdef __APPLE__
+    // MoltenVK : compilation des pipelines sur plusieurs cœurs (réduit les gels classe B ; revue agy). Posé au
+    // démarrage mono-fil avant SDL/Vulkan : init() tourne sur le fil GPU après SDL_Vulkan_LoadLibrary (trop tard,
+    // et en concurrence avec getenv). overwrite=0 : une valeur explicite de l'utilisateur passe devant.
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+#endif
     dpi_compatible();   // avant toute fenêtre (et avant SDL)
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
