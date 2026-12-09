@@ -355,9 +355,14 @@ std::shared_ptr<Service> make_romfs_storage() {
 
 // ---------------------------------------------------------------- systèmes de fichiers hôtes
 fs::path host_root(const char* sub) {
-    char exe[MAX_PATH];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    fs::path p = fs::path(exe).parent_path() / sub;
+    fs::path base;
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) base = fs::path(e);
+    else {
+        char exe[MAX_PATH];
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        base = fs::path(exe).parent_path();
+    }
+    fs::path p = base / sub;
     std::error_code ec;
     fs::create_directories(p, ec);
     return p;

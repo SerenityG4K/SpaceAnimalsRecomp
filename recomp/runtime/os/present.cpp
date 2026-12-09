@@ -406,10 +406,18 @@ SDL_Surface* g_icone_jeu = nullptr;   // icône du jeu (fenêtre), nullptr sans 
 // Icône du jeu : build/full/icone_jeu.jpg, à côté de recomp_main (preparer.py, tirée de votre copie du jeu ; elle
 // reste sur ce PC). C'est l'icône de recomp_main.exe sous Windows. nullptr si elle manque ou ne se décode pas.
 SDL_Surface* icone_jeu() {
-    const char* base = SDL_GetBasePath();
-    if (!base) return nullptr;
     int w = 0, h = 0, n = 0;
-    unsigned char* px = stbi_load((std::string(base) + "icone_jeu.jpg").c_str(), &w, &h, &n, 4);
+    unsigned char* px = nullptr;
+    // RECOMP_DATA_DIR d'abord (paquet .app : SDL_GetBasePath vaut Contents/Resources, vide), puis le dossier hôte.
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+        std::string d = e;
+        if (d.back() != '/' && d.back() != '\\') d += '/';
+        px = stbi_load((d + "icone_jeu.jpg").c_str(), &w, &h, &n, 4);
+    }
+    if (!px) {
+        const char* base = SDL_GetBasePath();
+        if (base) px = stbi_load((std::string(base) + "icone_jeu.jpg").c_str(), &w, &h, &n, 4);
+    }
     if (!px) return nullptr;
     SDL_Surface* s = SDL_CreateSurface(w, h, SDL_PIXELFORMAT_RGBA32);
     if (s)

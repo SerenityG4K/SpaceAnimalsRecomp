@@ -3048,7 +3048,8 @@ bool gpu_profile_auto() {
     return on;
 }
 bool ft_enabled() {
-    static const bool on = getenv("RECOMP_PERF") || gpu_profile_auto() || getenv("RECOMP_FRAME_CSV");
+    static const char* csv = getenv("RECOMP_FRAME_CSV");
+    static const bool on = getenv("RECOMP_PERF") || gpu_profile_auto() || (csv && *csv);
     return on;
 }
 double frame_budget_ms() { return 1000.0 / std::max(1, settings().refresh_rate); }

@@ -12,7 +12,7 @@ Usage, from recomp/:
     python3 paquet_macos.py [--out ../build/SpaceAnimalsRecomp.app] [--exe build/full/recomp_main]
 
 Verified: dyld loads Contents/Frameworks/libSDL3.0.dylib and libMoltenVK.dylib (DYLD_PRINT_LIBRARIES),
-the pipeline cache loads from the local shader cache, and frames render with 0 missing shaders.
+the pipeline cache loads from the local data dir (RECOMP_DATA_DIR), and frames render with 0 missing shaders.
 """
 import argparse
 import os
@@ -31,10 +31,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 FRAMEWORKS=$(cd "$HERE/../Frameworks" && pwd)
 export SDL_VULKAN_LIBRARY="$FRAMEWORKS/libMoltenVK.dylib"
 DATA="${RECOMP_DATA_DIR:-$PWD}"
-DATA=$(cd "$DATA" 2>/dev/null && pwd) || { echo "SpaceAnimalsRecomp: data dir not found." >&2; exit 1; }
 if [ ! -f "$DATA/manifest.txt" ]; then
-  echo "SpaceAnimalsRecomp: no manifest.txt in '$DATA'." >&2
-  echo "Run from the game's build/full directory, or set RECOMP_DATA_DIR to it." >&2
+  DATA="$HOME/Library/Application Support/SpaceAnimalsRecomp"
+fi
+DATA=$(cd "$DATA" 2>/dev/null && pwd)
+if [ -z "$DATA" ] || [ ! -f "$DATA/manifest.txt" ]; then
+  MSG="SpaceAnimalsRecomp needs the local game data (manifest.txt). Set RECOMP_DATA_DIR to your build/full directory, or run the launcher from it."
+  echo "$MSG" >&2
+  osascript >/dev/null 2>&1 <<EOF
+display dialog "$MSG" buttons {"OK"} default button 1 with icon stop
+EOF
   exit 1
 fi
 export RECOMP_DATA_DIR="$DATA"
@@ -107,7 +113,8 @@ def main():
     sdl_src = sdl_ref if (sdl_ref and os.path.isabs(sdl_ref) and os.path.exists(sdl_ref)) else None
     if not sdl_src:
         _, sdl_lib = plateforme.sdl3()
-        cands = ([os.path.join(sdl_lib, "libSDL3.0.dylib")] if sdl_lib else []) + [
+        cands = ([os.environ["RECOMP_SDL3"]] if os.environ.get("RECOMP_SDL3") else []) + \
+                ([os.path.join(sdl_lib, "libSDL3.0.dylib")] if sdl_lib else []) + [
             "/opt/homebrew/opt/sdl3/lib/libSDL3.0.dylib", "/usr/local/opt/sdl3/lib/libSDL3.0.dylib"]
         sdl_src = next((c for c in cands if os.path.exists(c)), None)
     mvk = moltenvk_path()

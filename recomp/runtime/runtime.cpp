@@ -124,7 +124,7 @@ namespace {
 // la recherche complète, un écrivain qui ne prend pas l'entrée du premier coup renonce. Vidé à chaque inscription de
 // fonction (une fonction native peut remplacer une cible déjà mise en cache). RECOMP_NO_CALL_CACHE=1 : sans cache.
 namespace {
-struct alignas(64) CibleCache {
+struct alignas(128) CibleCache {   // 128 o : granule de cohérence du M2 Pro (évite le faux partage)
     std::atomic<uint64_t> version{0};
     std::atomic<uint64_t> addr{0};
     std::atomic<RecompFn> fn{nullptr};
@@ -190,7 +190,7 @@ const std::vector<std::pair<uint64_t, RecompFn>>& rt_dispatch_table() { return d
 RECOMP_EXPORT uint64_t recomp_cible_case(uint64_t addr) { return cible_case(addr); }
 
 RecompFn rt_lookup(uint64_t addr) {
-    static const bool sans_cache = getenv("RECOMP_NO_CALL_CACHE") != nullptr;
+    static const bool sans_cache = [] { const char* e = getenv("RECOMP_NO_CALL_CACHE"); return e && *e && !(e[0] == '0' && e[1] == '\0'); }();
     CibleCache& c = g_cibles[cible_case(addr)];
     if (!sans_cache) {
         const uint64_t v1 = c.version.load(std::memory_order_acquire);
@@ -408,22 +408,27 @@ void rt_stall_end() {
 }
 // ms de blocage cachées au jeu depuis le démarrage (journal du rendu)
 uint64_t rt_stall_cache_ms() { return (uint64_t)(g_stall_retire.load(std::memory_order_relaxed) / 1000000); }
+// Lecture unique du seqlock d'horloge (motif de Boehm partagé par rt_cntvct et la sonde de test, pour
+// qu'une modification future du motif soit couverte par le test). Vrai si version paire et stable.
+static bool stall_try_read(uint64_t* seq, int64_t* d, int64_t* g, int64_t* r) {
+    const uint64_t c = g_stall_seq.load(std::memory_order_acquire);
+    *d = g_stall_debut.load(std::memory_order_relaxed);
+    *g = g_stall_grace.load(std::memory_order_relaxed);
+    *r = g_stall_retire.load(std::memory_order_relaxed);
+    // Barrière acquire : les lectures de payload doivent précéder la relecture de version (ARM64).
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t c2 = g_stall_seq.load(std::memory_order_relaxed);
+    *seq = c;
+    return c2 == c && !(c & 1);
+}
 
 uint64_t rt_cntvct() {
 #ifdef RECOMP_BENCH
     return 0x123456789ull;
 #else
-    int64_t ns, debut, grace, retire;
-    for (;;) {
-        const uint64_t c = g_stall_seq.load(std::memory_order_acquire);
-        debut = g_stall_debut.load(std::memory_order_relaxed);
-        grace = g_stall_grace.load(std::memory_order_relaxed);
-        retire = g_stall_retire.load(std::memory_order_relaxed);
-        ns = host_ns();
-        // Barrière acquire : les lectures de payload doivent précéder la relecture de version (ARM64).
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (!(c & 1) && g_stall_seq.load(std::memory_order_relaxed) == c) break;
-    }
+    uint64_t seq; int64_t debut, grace, retire;
+    while (!stall_try_read(&seq, &debut, &grace, &retire)) {}
+    int64_t ns = host_ns();
     if (debut && ns > debut + grace) ns = debut + grace;   // blocage en cours, crédit épuisé : compteur arrêté
     ns -= retire;
     return (uint64_t)((unsigned __int128)ns * rt_cntfrq() / 1000000000ull);
@@ -433,14 +438,7 @@ uint64_t rt_cntvct() {
 // Sonde de test : une lecture du seqlock d'horloge (même motif que rt_cntvct). Rend 1 si la version
 // est paire et stable ; le payload n'est alors garanti cohérent qu'avec les barrières de Boehm.
 RECOMP_EXPORT int recomp_stall_snapshot(uint64_t* seq, int64_t* d, int64_t* g, int64_t* r) {
-    const uint64_t c = g_stall_seq.load(std::memory_order_acquire);
-    *d = g_stall_debut.load(std::memory_order_relaxed);
-    *g = g_stall_grace.load(std::memory_order_relaxed);
-    *r = g_stall_retire.load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const uint64_t c2 = g_stall_seq.load(std::memory_order_relaxed);
-    *seq = c;
-    return (c2 == c && !(c & 1)) ? 1 : 0;
+    return stall_try_read(seq, d, g, r) ? 1 : 0;
 }
 
 // CRC32 / CRC32C d'AArch64 (polynôme réfléchi, sans inversion avant ni après). Le profil d'une cinématique

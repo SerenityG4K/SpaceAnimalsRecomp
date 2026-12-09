@@ -886,14 +886,20 @@ int main(int argc, char** argv) {
         }
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--precompile")) {   // shaders compilés pour ce GPU, sans le jeu (launcher : premier lancement)
-            char exe[MAX_PATH];
-            GetModuleFileNameA(nullptr, exe, MAX_PATH);
-            std::string d = exe;
+            std::string d;
+            if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+                d = e;
+                if (d.back() != '/' && d.back() != '\\') d += PSEP;
+            } else {
+                char exe[MAX_PATH];
+                GetModuleFileNameA(nullptr, exe, MAX_PATH);
+                d = exe;
+                d = d.substr(0, d.find_last_of("\\/") + 1);
+            }
             // le travail se fait dans un processus enfant (precompile.log) ; le parent, qui le surveille et isole un
             // shader qui ferait planter le pilote, écrit precompile_controle.log
             if (logpath == "recomp_run.log")
-                logpath = d.substr(0, d.find_last_of("\\/") + 1) +
-                          (getenv("RECOMP_PRECOMPILE_ENFANT") ? "precompile.log" : "precompile_controle.log");
+                logpath = d + (getenv("RECOMP_PRECOMPILE_ENFANT") ? "precompile.log" : "precompile_controle.log");
             g_logfile = fopen(logpath.c_str(), "w");
             // recomp.ini et RECOMP_* : sans eux, « gpu = … » était ignoré ici et la précompilation se faisait pour la
             // carte du choix automatique, pas pour celle que le jeu utilise ensuite

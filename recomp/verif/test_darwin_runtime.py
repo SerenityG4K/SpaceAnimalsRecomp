@@ -230,35 +230,40 @@ STALL_PROBE = r'''
 #include <cstdint>
 #include <thread>
 #include <vector>
+#include <unistd.h>
 
 void rt_stall_begin();
 void rt_stall_end();
 extern "C" int recomp_stall_snapshot(uint64_t*, int64_t*, int64_t*, int64_t*);
 
 int main() {
+    // Épuise le crédit (5 s) pour que g_stall_retire devienne non nul et varie : une lecture déchirée
+    // du tuple (debut, grace, retire) est alors observable, pas seulement debut/grace.
+    for (int i = 0; i < 30000; i++) { rt_stall_begin(); usleep(200); rt_stall_end(); }
     std::atomic<bool> stop{false};
-    std::atomic<uint64_t> torn{0};
+    std::atomic<uint64_t> torn{0}, pairs{0};
     std::vector<std::thread> ws;
     for (int k = 0; k < 2; k++) ws.emplace_back([&] {
         while (!stop.load(std::memory_order_relaxed)) { rt_stall_begin(); rt_stall_end(); }
     });
     std::vector<std::thread> rs;
     for (int k = 0; k < 2; k++) rs.emplace_back([&] {
-        uint64_t local = 0;
+        uint64_t lt = 0, lp = 0;
         for (int i = 0; i < 3000000; i++) {
             uint64_t s1, s2; int64_t d1, g1, r1, d2, g2, r2;
             if (!recomp_stall_snapshot(&s1, &d1, &g1, &r1)) continue;
             if (!recomp_stall_snapshot(&s2, &d2, &g2, &r2)) continue;
-            if (s1 == s2 && (d1 != d2 || g1 != g2 || r1 != r2)) local++;
+            if (s1 == s2) { lp++; if (d1 != d2 || g1 != g2 || r1 != r2) lt++; }
         }
-        torn.fetch_add(local, std::memory_order_relaxed);
+        torn.fetch_add(lt, std::memory_order_relaxed);
+        pairs.fetch_add(lp, std::memory_order_relaxed);
     });
     for (auto& t : rs) t.join();
     stop.store(true);
     for (auto& t : ws) t.join();
-    uint64_t n = torn.load();
-    std::printf("TORN %llu\n", (unsigned long long)n);
-    return n ? 1 : 0;
+    uint64_t n = torn.load(), p = pairs.load();
+    std::printf("TORN %llu PAIRS %llu\n", (unsigned long long)n, (unsigned long long)p);
+    return (n || !p) ? 1 : 0;   // !p : sonde vacue (aucune paire stable observée) = échec
 }
 '''
 

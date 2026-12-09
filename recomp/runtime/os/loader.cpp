@@ -321,6 +321,7 @@ void load_modules(const std::string& manifest) {
                 m.imports.emplace_back(name);
                 continue;
             }
+            if ((s.info >> 4) == 0 /*STB_LOCAL*/) continue;   // un symbole local n'est pas une exportation dynamique
             m.exports.emplace_back(name, m.base + s.value);
         }
         HLOG("loader", "%-8s 0x%llx  %6.1f MB  %zu exports", m.name.c_str(), (unsigned long long)m.base,
