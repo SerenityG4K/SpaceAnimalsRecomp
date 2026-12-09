@@ -3570,9 +3570,14 @@ uint64_t envoi_morceau_source(const uint8_t* src, const RegionBL* rg, size_t nrg
         const uint64_t rel = a - R.soff;
         uint32_t br = (uint32_t)(rel / lb), c = (uint32_t)(rel % lb / col), gg = (uint32_t)(rel % col / 512);
         for (uint64_t off = a; off < b; off += 512) {   // GOB par GOB, dans l'ordre de la source
-            const uint8_t* q = src + off;
-            gob_vers_lignes(R, q, c * 64, br * 8 * R.bh + gg * 8, nt);
-            H.suite(q, 512);
+            // Lecture unique de la RAM invitée : le jeu peut réécrire ce GOB pendant l'envoi. Sans copie,
+            // gob_vers_lignes et H.suite relisaient q deux fois ; une écriture entre les deux donnait un
+            // tampon désentrelacé périmé mais une empreinte du nouveau contenu -> corruption permanente
+            // indétectable (le contrôle à l'usage compare hash(neuf) == hash(neuf)). On copie une fois.
+            alignas(64) uint8_t gob[512];
+            memcpy(gob, src + off, 512);
+            gob_vers_lignes(R, gob, c * 64, br * 8 * R.bh + gg * 8, nt);
+            H.suite(gob, 512);
             if (++gg == R.bh) {
                 gg = 0;
                 if (++c == wg) c = 0, br++;
@@ -4229,6 +4234,10 @@ void tex_release_pending(uint64_t budget_us) {
 std::mutex g_flush_mx;
 std::map<uint64_t, std::pair<uint64_t, uint64_t>> g_flush;   // début → (fin, numéro)
 std::atomic<uint64_t> g_flush_serial{0}, g_flush_bytes{0};
+// Diagnostic RECOMP_LEAD_PROBE : image affichée de création (nvnTextureInitialize) et de vidage par adresse, pour
+// mesurer le délai création/vidage -> premier envoi (viabilité du pré-désentrelacement asynchrone, classe C).
+std::map<uint64_t, uint64_t> g_probe_init, g_probe_flush;   // addr -> image (sous g_flush_mx)
+bool probe_lead_actif() { static const bool a = getenv("RECOMP_LEAD_PROBE") != nullptr; return a; }
 void flush_note(uint64_t a, uint64_t b) {
     std::lock_guard<std::mutex> lk(g_flush_mx);
     const uint64_t s = ++g_flush_serial;
@@ -4533,6 +4542,14 @@ bool upload_packaged(Image& im) {
     im.src_bytes = src_total;
     pas(3);
     im.content_hash = !desw_ancien ? hash_source : nm ? hash_combiner(hm.data(), nm, src_total) : hash_bloc(src0, src_total);
+    if (probe_lead_actif() && im.up_frame == 0) {
+        std::lock_guard<std::mutex> lk(g_flush_mx);
+        auto ii = g_probe_init.find(im.addr), ff = g_probe_flush.find(im.addr);
+        long long li = ii == g_probe_init.end() ? -1 : (long long)g.cur_frame - (long long)ii->second;
+        long long lf = ff == g_probe_flush.end() ? -1 : (long long)g.cur_frame - (long long)ff->second;
+        HLOG("lead", "addr %llx frame %llu init_lead %lld flush_lead %lld bytes %llu",
+             (unsigned long long)im.addr, (unsigned long long)g.cur_frame, li, lf, (unsigned long long)src_total);
+    }
     im.up_frame = g.cur_frame;
     pas(4);
     tex_release_later(im);
@@ -5729,6 +5746,16 @@ bool available() { return g.ok; }
 
 void pool_flushed(uint64_t addr, uint64_t size) {
     if (size) flush_note(addr, addr + size);
+    if (size && probe_lead_actif()) {
+        std::lock_guard<std::mutex> lk(g_flush_mx);
+        g_probe_flush[addr] = g.cur_frame;
+    }
+}
+
+void probe_tex_init(uint64_t addr) {
+    if (!addr || !probe_lead_actif()) return;
+    std::lock_guard<std::mutex> lk(g_flush_mx);
+    g_probe_init.emplace(addr, g.cur_frame);   // première création seulement
 }
 
 void pools_released(uint64_t addr, uint64_t size) {

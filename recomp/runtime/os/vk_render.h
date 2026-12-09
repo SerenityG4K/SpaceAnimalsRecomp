@@ -42,6 +42,9 @@ void pools_released(uint64_t addr, uint64_t size);
 // packagées dont la source touche cette plage sont comparées à leur dernier envoi au prochain usage, et renvoyées
 // au GPU si elles ont changé.
 void pool_flushed(uint64_t addr, uint64_t size);
+// Diagnostic RECOMP_LEAD_PROBE : note l'image de création d'un objet texture (nvnTextureInitialize) pour mesurer le
+// délai création/vidage -> premier envoi au GPU (viabilité du pré-désentrelacement asynchrone).
+void probe_tex_init(uint64_t addr);
 // nvnTextureFinalize : l'image de cet objet texture perd une référence (détruite plus tard si plus personne ne
 // l'utilise, au-delà d'un cache de réemploi plafonné)
 void texture_released(uint64_t texkey);

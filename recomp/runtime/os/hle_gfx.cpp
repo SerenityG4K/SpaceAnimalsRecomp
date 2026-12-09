@@ -491,6 +491,7 @@ NVN(nvnTextureInitialize) {   // (texture, builder)
     Tex& t = g_tex.create(A(0));
     t.b = b;
     t.addr = pool_ptr(b.pool, b.offset);
+    vkr::probe_tex_init(t.addr);   // diagnostic RECOMP_LEAD_PROBE (délai création -> premier envoi)
     HDBG("nvn", "texture 0x%llx: %dx%dx%d, format %u, target %u", (unsigned long long)A(0), b.w, b.h,
          b.d, b.format, b.target);
     static const bool texlog = getenv("RECOMP_TEX_LOG") != nullptr;

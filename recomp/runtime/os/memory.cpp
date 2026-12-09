@@ -1683,10 +1683,14 @@ void mem_noyau_fin() {}
 bool mem_noyau_essayer() { return true; }   // garde du noyau sans objet sous Linux (comme mem_noyau_debut)
 void mem_noyau_liberer() {}
 void mem_epingler(uint64_t addr, uint64_t size) {
+    // Ordre de verrous g_engage_lk -> g_epingle_mx, comme mem_decommit : un épinglage ne peut pas s'intercaler
+    // pendant un décommit (qui tient g_engage_lk en exclusif), sinon la page serait rendue PROT_NONE sous le lecteur.
+    std::shared_lock<std::shared_mutex> glk(g_engage_lk);
     std::lock_guard<std::mutex> lk(g_epingle_mx);
     g_epingles[{addr, addr + size}]++;
 }
 void mem_desepingler(uint64_t addr, uint64_t size) {
+    std::shared_lock<std::shared_mutex> glk(g_engage_lk);
     std::lock_guard<std::mutex> lk(g_epingle_mx);
     auto it = g_epingles.find({addr, addr + size});
     if (it != g_epingles.end() && --it->second <= 0) g_epingles.erase(it);
@@ -1725,6 +1729,11 @@ void mem_decommit(uint64_t addr, uint64_t size) {
 #else
         const uint64_t ga = a, gb = b;
 #endif
+        // g_engage_lk EN EXCLUSIF AVANT l'instantané des pins : les épinglages (mem_epingler, qui le prend en
+        // partagé) sont bloqués pendant tout le décommit, donc l'instantané reste valide jusqu'au mmap(PROT_NONE).
+        // L'ancien ordre (g_epingle_mx relâché avant g_engage_lk) laissait un épinglage concurrent passer entre les
+        // deux : la page nouvellement épinglée était rendue sans accès -> SIGSEGV sur le fil qui la lit (classe C).
+        std::unique_lock<std::shared_mutex> lk(g_engage_lk);
         std::vector<std::pair<uint64_t, uint64_t>> pins;   // parties importées de la projection concernée
         if (!g_unmap_pinned_old) {
             std::lock_guard<std::mutex> lk(g_epingle_mx);
@@ -1735,7 +1744,6 @@ void mem_decommit(uint64_t addr, uint64_t size) {
             }
         }
         std::sort(pins.begin(), pins.end());
-        std::unique_lock<std::shared_mutex> lk(g_engage_lk);
 #ifdef __APPLE__
         engage_retirer(a, b);
         for (uint64_t hp = ha; hp < hb; hp += page) {
