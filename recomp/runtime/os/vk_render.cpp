@@ -784,9 +784,17 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
             if (pm == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = true;
             if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = true;
         }
+        // macOS : IMMEDIATE par défaut (MoltenVK sans MAILBOX ; FIFO bloque ~1 s sur CAMetalDrawable quand le
+        // WindowServer le retient, et le WindowServer composite toujours donc pas de déchirure). RECOMP_HOST_FIFO
+        // force FIFO ; sur les autres plateformes RECOMP_HOST_IMMEDIATE active IMMEDIATE (comportement inchangé).
+#ifdef __APPLE__
+        const bool host_immediate = true;
+#else
+        const bool host_immediate = getenv("RECOMP_HOST_IMMEDIATE") != nullptr;
+#endif
         if (!getenv("RECOMP_HOST_FIFO")) {
             if (has_mailbox) ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
-            else if (has_immediate && getenv("RECOMP_HOST_IMMEDIATE")) ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+            else if (has_immediate && host_immediate) ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
         }
         HLOG("vk", "present mode: %s", ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox"
              : ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo");
