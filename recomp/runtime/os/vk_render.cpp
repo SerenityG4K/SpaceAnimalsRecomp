@@ -3388,6 +3388,17 @@ void barrier_upload() {
     vkCmdPipelineBarrier2(g.cb, &di);
 }
 
+// Essai RECOMP_OPTIMAL_LAYOUTS=1 : dispositions optimales pour les cibles PENDANT la passe (laisse AGX compresser),
+// GENERAL au repos (échantillonnage/copies). Expérimental : un feedback (cible relue dans la même passe) verrait GENERAL
+// alors qu'elle est optimale ; défaut GENERAL partout, comme avant.
+bool optimal_layouts() {
+    static const bool v = getenv("RECOMP_OPTIMAL_LAYOUTS") != nullptr;
+    return v;
+}
+VkImageLayout att_optimal(VkImageAspectFlags a) {
+    return (a & VK_IMAGE_ASPECT_COLOR_BIT) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                           : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+}
 void end_render() {
     if (!g.in_render) return;
     vkCmdEndRendering(g.cb);
@@ -3464,7 +3475,8 @@ void end_render() {
                                VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
                                VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
                                VK_ACCESS_2_TRANSFER_WRITE_BIT;
-            ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.oldLayout = optimal_layouts() ? att_optimal(aspect) : VK_IMAGE_LAYOUT_GENERAL;
+            ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
             ib.image = img;
             ib.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
         }
@@ -8910,7 +8922,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         for (int i = 0; i < nrt; i++) {
             ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
             ca[i].imageView = rts[i] ? render_view(*rts[i], s.rt_level[i], s.rt_layer[i]) : VK_NULL_HANDLE;
-            ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ca[i].imageLayout = optimal_layouts() ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
@@ -8921,7 +8933,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         }
         VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = ds ? render_view(*ds, s.depth_level, s.depth_layer) : VK_NULL_HANDLE;
-        da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+        da.imageLayout = optimal_layouts() ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         // profondeur : seulement si on efface profondeur ET (stencil ou pas de stencil) — loadOp CLEAR efface les deux
@@ -8931,6 +8943,41 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
             da.clearValue.depthStencil = {d.depth, (uint32_t)d.stencil};
             load_cleared_depth = true;
+        }
+        if (optimal_layouts()) {   // GENERAL -> disposition optimale avant la passe
+            VkImageMemoryBarrier2 pb[9];
+            int npb = 0;
+            for (int i = 0; i < nrt && npb < 9; i++)
+                if (rts[i]) {
+                    VkImageMemoryBarrier2& b = pb[npb++];
+                    b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                    b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                    b.dstStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                    b.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT;
+                    b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                    b.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                    b.image = rts[i]->img;
+                    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+                }
+            if (ds && npb < 9) {
+                VkImageMemoryBarrier2& b = pb[npb++];
+                b = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+                b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                b.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                b.dstStageMask = VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                b.dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
+                b.oldLayout = VK_IMAGE_LAYOUT_GENERAL;
+                b.newLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                b.image = ds->img;
+                b.subresourceRange = {ds->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+            }
+            if (npb) {
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.imageMemoryBarrierCount = npb;
+                di.pImageMemoryBarriers = pb;
+                vkCmdPipelineBarrier2(g.cb, &di);
+            }
         }
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {W, H}};
