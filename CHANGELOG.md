@@ -1,5 +1,14 @@
 # Changelog
 
+## macOS ARM64 port (experimental, fork branch — unreleased)
+
+Native Apple Silicon support on the fork's `port/macos-arm64` branch (MoltenVK → Metal, no Rosetta, no x86 build).
+Tested on an Apple M2 Pro: boot → tutorial → gameplay, save / restart / reload, audio and controller verified;
+mission completion, alternate routes and credits still need an interactive play session. Loading hitches reduced: a
+`mem_ensure` fast path removes an IPC memory-commit storm that stalled texture uploads, and an optional in-game
+**Texture upload (test)** toggle overlaps texture copies with deswizzling on heavy loads. Built from source; no
+release package yet. Details in `docs/plans/`.
+
 ## 1.2.0 — Linux, mouse mode, in-game menu, smoother loading
 
 A big one, and most of it comes from contributors: thanks to Elenedeath, sKuhLight and razzamatazm!
