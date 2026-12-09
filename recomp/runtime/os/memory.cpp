@@ -1562,6 +1562,16 @@ bool engage_chevauche(uint64_t a, uint64_t b) {   // verrou partagé ou exclusif
     if (it != g_engage.begin() && std::prev(it)->second > a) return true;
     return it != g_engage.end() && it->first < b;
 }
+bool engage_couvre(uint64_t a, uint64_t b) {   // verrou partagé ou exclusif tenu : [a, b) entièrement engagé ?
+    while (a < b) {
+        auto it = g_engage.upper_bound(a);
+        if (it == g_engage.begin()) return false;
+        --it;
+        if (it->second <= a) return false;
+        a = it->second;
+    }
+    return true;
+}
 }  // namespace
 
 void mem_init() {
@@ -1665,7 +1675,15 @@ bool mem_ensure(uint64_t addr, uint64_t size) {
     // ce sont des pages zéro, ce qu'on y lirait de toute façon, et ce port ne réduit jamais les
     // permissions invitées (mem_set_perm est purement comptable sur POSIX) — aucune page en lecture
     // seule n'existe dont la protection serait perdue.
+    // Chemin rapide : déjà engagé ? Un verrou partagé suffit — ni mprotect ni verrou exclusif XNU. Les tampons IPC
+    // (ipc.cpp) sont presque toujours dans des pools déjà engagés ; ceci évite la tempête de mprotect + TLB
+    // shootdowns qui bloquait le mem_valid du fil GPU (à-coups source de 26-84 ms, classe C, revue agy 2026-12-08).
+    {   // VB_VRAM (pages PROT_READ gardées dans g_engage) est Windows seulement (vbv_actif faux sous macOS/Linux) : sans objet ici
+        std::shared_lock<std::shared_mutex> lk(g_engage_lk);
+        if (engage_couvre(a, b)) return true;
+    }
     std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+    if (engage_couvre(a, b)) return true;   // recontrôle sous le verrou exclusif : un autre fil a pu engager entre-temps
     if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
         HLOG("mem", "ensure failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
         return false;

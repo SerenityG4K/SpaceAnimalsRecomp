@@ -106,6 +106,10 @@ struct Settings {
     // textures sautés, caches d'enregistrement et d'appels indirects, attente active entre fils du jeu) : false les
     // coupe toutes d'un coup (comme la 1.0.3), à essayer si un défaut d'image ou un plantage apparaît.
     bool fast_rendering = true;
+    // Envoi des textures en chevauchement (essai, classe C, macOS) : soumet les copies GPU des textures par morceaux
+    // (128 Mo) entre deux dessins, pendant que le CPU désentrelace les suivantes, au lieu d'un seul lot soumis à la fin.
+    // false : envoi synchrone (défaut). Lu à chaque envoi (vk_render.cpp) ; RECOMP_OVERLAP_UPLOAD passe devant.
+    bool overlap_upload = false;
     // Cadence régulière (2026-11-19, issue n° 41) : chaque image est montrée à l'instant de son vblank virtuel, comme
     // dans la file d'affichage de la console, au lieu de l'être dès qu'elle est prête (nvn_gpu.cpp, Item::Present).
     bool frame_pacing = true;

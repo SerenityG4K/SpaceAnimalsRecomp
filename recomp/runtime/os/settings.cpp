@@ -223,6 +223,9 @@ staging_pool_mb = 512
 deswizzle_threads = auto
 vertex_buffers_vram = false
 vertex_buffers_vram_mb = 2048
+; overlap_upload : essai (macOS), soumet les copies GPU des textures par morceaux pendant le désentrelacement CPU.
+; overlap_upload: test (macOS), submits texture GPU copies in chunks while the CPU deswizzles the rest.
+overlap_upload = false
 )";
 
 // (kNomsActions, PAD_ENTREES, kLanguages : dans settings.h depuis le menu en jeu, partagés avec settings_ecrire.cpp)
@@ -409,6 +412,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.fast_rendering = b;
         else HLOG("cfg", "%s: fast_rendering = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "overlap_upload") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.overlap_upload = b;
+        else HLOG("cfg", "%s: overlap_upload = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "mouse_keyboard") {
         bool b;
         if (parse_bool(v, &b)) g_settings.mouse_keyboard = b;
@@ -737,6 +744,7 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_ZERO_PAGE_RELEASE")) apply("zero_page_release", e, "RECOMP_ZERO_PAGE_RELEASE");
     if (const char* e = getenv("RECOMP_COLD_PAGE_RELEASE")) apply("cold_page_release", e, "RECOMP_COLD_PAGE_RELEASE");
     if (const char* e = getenv("RECOMP_FAST_RENDERING")) apply("fast_rendering", e, "RECOMP_FAST_RENDERING");
+    if (const char* e = getenv("RECOMP_OVERLAP_UPLOAD")) apply("overlap_upload", e, "RECOMP_OVERLAP_UPLOAD");
     if (const char* e = getenv("RECOMP_FRAME_PACING")) apply("frame_pacing", e, "RECOMP_FRAME_PACING");
     if (const char* e = getenv("RECOMP_VOLUMETRIC_FOG")) apply("volumetric_fog", e, "RECOMP_VOLUMETRIC_FOG");
     if (const char* e = getenv("RECOMP_SHOW_FPS")) apply("show_fps", e, "RECOMP_SHOW_FPS");

@@ -46,6 +46,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"vibration", std::to_string(s.vibration)},
         {"show_fps", s.show_fps ? "true" : "false"},
         {"frame_pacing", s.frame_pacing ? "true" : "false"},
+        {"overlap_upload", s.overlap_upload ? "true" : "false"},
         {"volumetric_fog", s.volumetric_fog ? "true" : "false"},
         {"mouse_speed", std::to_string(s.mouse_speed)},
         {"menu_size", s.menu_size == 1 ? "small" : s.menu_size == 3 ? "large" : "medium"},

@@ -6751,6 +6751,23 @@ void flush_locked(const char* where) {
 // Borne relevée au niveau de mémoire 0 (2026-11-18) : les classes de tampons vont jusqu'à 256 Mo (arrondi à la
 // puissance de 2), et à 256 Mo un chargement de 300 Mo soumettait et attendait le GPU au milieu de son image.
 void borner_transit() {
+    // Chevauchement (essai overlap_upload, macOS) : soumet les tampons de transit par morceaux de 128 Mo entre deux
+    // dessins, SANS attendre : le GPU copie les premiers morceaux pendant que le CPU désentrelace les suivants, au lieu
+    // de tout garder dans un seul lot soumis à la fin (à-coup GPU + débordement de l'arène de 512 Mo). Chemin async
+    // existant (submit_locked, anneau à 6 emplacements), jamais au milieu d'un dessin. RECOMP_OVERLAP_MB : seuil (128).
+    if (settings().overlap_upload && g.async) {
+        static const uint64_t seuil = [] {
+            const char* e = getenv("RECOMP_OVERLAP_MB");
+            const unsigned long long mb = e && atoi(e) > 0 ? (unsigned long long)atoi(e) : 128ull;
+            return mb << 20;
+        }();
+        if (g.staging_bytes >= seuil) {
+            submit_locked("upload overlap");
+            g.morceaux++;
+            free_done_staging();
+            return;
+        }
+    }
     const uint64_t TRANSIT_MAX = g_memoire_niveau == 0 && transit_reserve_n0() > TRANSIT_RESERVE_MAX ? 768ull << 20 : 256ull << 20;
     if (g.staging_bytes <= TRANSIT_MAX || !settings().memory_saver) return;
     flush_locked("texture uploads");

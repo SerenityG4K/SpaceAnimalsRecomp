@@ -67,6 +67,9 @@ const Texte TEXTES[] = {
     {"cadence", "Cadence régulière", "Frame pacing"},
     {"cadence_aide", "Chaque image est montrée à un instant fixe, pour un défilement régulier. À désactiver si l'image saccade.",
      "Each frame is shown at a fixed instant, for smooth scrolling. Turn it off if the picture stutters."},
+    {"overlap", "Envoi textures (essai)", "Texture upload (test)"},
+    {"overlap_aide", "Expérimental (macOS) : envoie les copies de textures à la carte graphique par morceaux pendant le calcul, au lieu d'un seul bloc à la fin. À tester si les chargements saccadent.",
+     "Experimental (macOS): sends texture copies to the graphics card in chunks during computation instead of one block at the end. Try it if loading stutters."},
     {"brouillard", "Brouillard", "Fog"},
     {"brouillard_aide", "Brouillard volumétrique du jeu. Désactivé : bien plus rapide sur une petite carte graphique (Steam Deck).",
      "The game's volumetric fog. Off: much faster on a small graphics card (Steam Deck)."},
@@ -274,6 +277,7 @@ struct Choix {
     int nettete = 0;       // 0 à 100
     int carte = 0;         // 0 automatique, puis les cartes de g_cartes
     int vibration = 100;   // 0 à 100
+    int overlap = 0;       // Settings::overlap_upload (essai macOS)
     int volume = 100;      // 0 à 100
     int langue = 0;        // 0 auto, puis kLanguages
     int fps = 0;           // compteur d'images
@@ -320,6 +324,7 @@ Choix choix_de(const Settings& s) {
     c.fps = s.show_fps;
     c.taille = std::clamp(s.menu_size, 1, 3) - 1;
     c.cadence = s.frame_pacing;
+    c.overlap = s.overlap_upload;
     c.brouillard = s.volumetric_fog;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
     return c;
@@ -340,6 +345,7 @@ void vers(const Choix& c, Settings& s) {
     s.show_fps = c.fps != 0;
     s.menu_size = c.taille + 1;
     s.frame_pacing = c.cadence != 0;
+    s.overlap_upload = c.overlap != 0;
     s.volumetric_fog = c.brouillard != 0;
     s.mouse_speed = c.souris_vitesse;
 }
@@ -385,6 +391,7 @@ void ap_volume(int v) { audio_out::set_volume(v); }
 void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
 void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
+void ap_overlap(int v) { settings_vivants().overlap_upload = v != 0; }   // lu à chaque envoi (vk_render.cpp)
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 
 // ---------------------------------------------------------------- lignes
@@ -430,6 +437,9 @@ void lignes_init() {
     choix(V_GRAPHISMES, "fsr_version", &Choix::fsr_version, 2, tx_fsr_version, true, "fsr_version");
     curseur(V_GRAPHISMES, "nettete", &Choix::nettete, 10, tx_nettete, "fsr_sharpness", ap_nettete);
     choix(V_GRAPHISMES, "carte", &Choix::carte, (int)g_cartes.size(), tx_carte, true, "gpu");
+#ifndef _WIN32   // envoi des textures en chevauchement : essai macOS (vk_render.cpp), comme le brouillard sous Linux
+    choix(V_GRAPHISMES, "overlap", &Choix::overlap, 1, tx_oui_non, false, "overlap_upload", ap_overlap);
+#endif
     curseur(V_CONTROLES, "vib", &Choix::vibration, 10, tx_vib, "vibration", ap_vib);
     if (settings().mouse_keyboard) {   // mode souris (lu au démarrage) : sa vitesse, qui vaut tout de suite
         Ligne l{V_CONTROLES, G_CURSEUR, "souris_vitesse", &Choix::souris_vitesse, 10, std::max(500, g_c.souris_vitesse), 10,
