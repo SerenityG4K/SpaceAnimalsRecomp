@@ -58,6 +58,8 @@ extern void (*g_dump_host_thread)(void* handle, uint64_t id);
 namespace {
 std::mutex g_log_lock;
 FILE* g_logfile = nullptr;
+std::string g_logpath;   // chemin du journal courant (rotation continue : le volume ne dépasse pas le plafond)
+size_t g_log_bytes = 0;  // octets écrits dans le journal courant depuis la dernière rotation
 const auto g_t0 = std::chrono::steady_clock::now();
 
 // Chemin du profil Windows (le dossier personnel, qui porte le nom d'utilisateur) remplacé par %USERPROFILE% dans
@@ -115,6 +117,23 @@ void vlog(const char* tag, const char* fmt, va_list ap) {
         fputs(msg, g_logfile);
         fputc('\n', g_logfile);
         fflush(g_logfile);
+        g_log_bytes += strlen(head) + strlen(msg) + 1;
+        // Rotation continue (volume) : au-delà du plafond (RECOMP_LOG_MAX_MB, défaut 64 Mo ; 0 = illimité), on garde
+        // le fichier courant + une sauvegarde .1, donc le journal ne dépasse jamais ~2× le plafond en jeu prolongé.
+        static const size_t cap = [] {
+            const char* e = getenv("RECOMP_LOG_MAX_MB");
+            long mb = e ? atol(e) : 64;
+            return mb > 0 ? (size_t)mb * 1024 * 1024 : (size_t)-1;
+        }();
+        if (g_log_bytes > cap && !g_logpath.empty()) {
+            fclose(g_logfile);
+            const std::string old = g_logpath + ".1";
+            remove(old.c_str());
+            rename(g_logpath.c_str(), old.c_str());
+            g_logfile = fopen(g_logpath.c_str(), "w");
+            g_log_bytes = 0;
+            if (g_logfile) { fputs("[journal tourné : contenu précédent dans .1]\n", g_logfile); fflush(g_logfile); }
+        }
     }
 }
 
@@ -907,6 +926,7 @@ int main(int argc, char** argv) {
             if (logpath == "recomp_run.log")
                 logpath = d + (getenv("RECOMP_PRECOMPILE_ENFANT") ? "precompile.log" : "precompile_controle.log");
             g_logfile = fopen(logpath.c_str(), "w");
+            g_logpath = logpath; g_log_bytes = 0;
             // recomp.ini et RECOMP_* : sans eux, « gpu = … » était ignoré ici et la précompilation se faisait pour la
             // carte du choix automatique, pas pour celle que le jeu utilise ensuite
             settings_init(argc, argv);
@@ -922,6 +942,7 @@ int main(int argc, char** argv) {
         manifest = d + PSEP "manifest.txt";
     }
     g_logfile = fopen(logpath.c_str(), "w");
+    g_logpath = logpath; g_log_bytes = 0;
     journal_systeme();           // version, Windows, processeur, mémoire : en tête de chaque journal (rapport de bug)
 #ifdef _WIN32
     HLOG("main", "Windows display scaling of the main screen: %u %% (%s)", GetDpiForSystem() * 100 / 96, g_dpi_mode);

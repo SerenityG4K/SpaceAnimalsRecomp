@@ -5905,6 +5905,8 @@ VkPipelineDynamicStateCreateInfo dyn_info() {
 }
 
 // ---- cache de pipelines sur disque (build/full/pipelines.cache)
+void pso_manifest_write();    // pipelines.pso : manifeste des pipelines complets rencontrés (revue agy)
+void replay_pso_manifest();   // précompile au démarrage les pipelines du manifeste : élimine les misses isolés en jeu
 std::string pcache_path() { return exe_dir() + "pipelines.cache"; }
 void pcache_open() {
     std::vector<char> data;
@@ -5955,7 +5957,7 @@ void pcache_save_later() {
     g.pc_dirty = 0;
     g.pc_saved = steady_clock::now();
     std::thread([] {
-        pcache_write();
+        pcache_write(); pso_manifest_write();
         g_pc_saving = false;
     }).detach();
 }
@@ -6434,6 +6436,7 @@ void ensure_init() {
         HLOG("vk", "pipelines: shader libraries created at first use (pipelines.cache is complete for this GPU, driver "
                    "and game build)");
         g.libs_sur_demande = true;
+        replay_pso_manifest();
         return;
     }
     // sinon : tous les shaders prêts avant la première image (compilation si pipelines.cache n'est pas à jour).
@@ -6451,11 +6454,12 @@ void ensure_init() {
         gfx_status(b);
     });
     if (std::chrono::steady_clock::now() - t0 > std::chrono::seconds(1)) pcache_write();   // c'était une compilation
+    replay_pso_manifest();
 }
 
 // pipelines.cache écrit à la fermeture du jeu (fenêtre fermée)
 void save_caches() {
-    if (g.ok) pcache_write();
+    if (g.ok) { pcache_write(); pso_manifest_write(); }
 }
 
 // recomp_main --precompile : compile tous les shaders du cache (premier lancement, nouveau pilote, nouveaux shaders),
@@ -8278,6 +8282,127 @@ VkFormat peek_rt_format(uint64_t texkey) {
     return nf;
 }
 
+// ---- manifeste de pipelines (pipelines.pso) : enregistre chaque pipeline complet rencontré (empreintes de shaders +
+// état, sans poignées Vulkan qui changent d'une exécution à l'autre), et le rejoue au démarrage pour précompiler même
+// les pipelines isolés (le lot parallèle ne couvre que les rafales ≥2). Élimine la saccade d'un miss seul en combat.
+struct PsoRecord {
+    char vs_hash[17] = {}, fs_hash[17] = {};
+    uint64_t prim = 0;
+    int32_t nrt = 0, nattr = 0, nstream = 0, pad = 0;
+    VkFormat rtf[8] = {}, dsf = VK_FORMAT_UNDEFINED;
+    uint8_t blend[8][8] = {};
+    uint32_t chmask = 0xffffffffu, color = 0, poly = 0;
+    uint8_t ms[4] = {};
+    uint32_t attribs[32] = {};
+    uint32_t streams[32][2] = {};
+};
+std::mutex g_pso_lk;
+std::unordered_map<uint64_t, PsoRecord> g_pso_manifest;   // clé : empreinte stable du contenu (pas des poignées)
+bool g_pso_dirty = false;
+std::string pso_manifest_path() { return exe_dir() + "pipelines.pso"; }
+
+template <class State>
+void note_pso(uint64_t, const ShaderMod* vs, const ShaderMod* fs, const State& s,
+              const VkFormat (&rtf)[8], int nrt, VkFormat dsf, uint64_t prim) {
+    if (!vs || g.gpl) return;   // pipelines complets seulement (macOS sans bibliothèques GPL)
+    PsoRecord r{};
+    r.prim = prim; r.nrt = nrt; r.nattr = s.nattr; r.nstream = s.nstream;
+    snprintf(r.vs_hash, sizeof r.vs_hash, "%s", vs->hash.c_str());
+    if (fs) snprintf(r.fs_hash, sizeof r.fs_hash, "%s", fs->hash.c_str());
+    for (int i = 0; i < 8; i++) r.rtf[i] = rtf[i];
+    r.dsf = dsf;
+    memcpy(r.blend, s.blend, sizeof r.blend);
+    r.chmask = s.chmask; r.color = s.color; r.poly = s.poly;
+    memcpy(r.ms, s.ms, sizeof r.ms);
+    memcpy(r.attribs, s.attribs, sizeof r.attribs);
+    memcpy(r.streams, s.streams, sizeof r.streams);
+    const uint64_t sk = hash_bloc((const uint8_t*)&r, sizeof r);
+    std::lock_guard<std::mutex> lk(g_pso_lk);
+    if (g_pso_manifest.count(sk)) return;
+    g_pso_manifest[sk] = r;
+    g_pso_dirty = true;
+}
+
+void pso_manifest_write() {
+    std::lock_guard<std::mutex> lk(g_pso_lk);
+    if (!g_pso_dirty || g_pso_manifest.empty()) return;
+    const std::string p = pso_manifest_path(), part = p + ".part";
+    std::ofstream o(part, std::ios::binary | std::ios::trunc);
+    if (!o) return;
+    const uint32_t magic = 0x314f5350, ver = 1;   // « PSO1 »
+    const uint32_t n = (uint32_t)g_pso_manifest.size();
+    o.write((const char*)&magic, 4); o.write((const char*)&ver, 4); o.write((const char*)&n, 4);
+    for (auto& [sk, r] : g_pso_manifest) o.write((const char*)&r, sizeof r);
+    o.close();
+    if (!o) return;
+    remove(p.c_str());
+    rename(part.c_str(), p.c_str());
+    g_pso_dirty = false;
+}
+
+void replay_pso_manifest() {
+    if (g.gpl || getenv("RECOMP_NO_PSO_MANIFEST")) return;   // sans GPL : pipelines complets précompilés ici
+    std::vector<PsoRecord> recs;
+    {
+        std::ifstream f(pso_manifest_path(), std::ios::binary);
+        if (!f) return;
+        uint32_t magic = 0, ver = 0, n = 0;
+        f.read((char*)&magic, 4); f.read((char*)&ver, 4); f.read((char*)&n, 4);
+        if (magic != 0x314f5350 || ver != 1 || n > 100000) return;
+        recs.resize(n);
+        for (auto& r : recs) f.read((char*)&r, sizeof r);
+        if (!f) return;
+    }
+    struct Job { PsoDesc desc; VkPipeline out = VK_NULL_HANDLE; };
+    std::vector<Job> jobs;
+    std::unordered_set<uint64_t> queued;
+    for (PsoRecord& r : recs) {   // get_shader non réentrant : résolution séquentielle avant les ouvriers
+        ShaderMod* vs = get_shader(r.vs_hash);
+        ShaderMod* fs = r.fs_hash[0] ? get_shader(r.fs_hash) : nullptr;
+        if (!vs) continue;
+        PsoState s{};
+        s.nrt = r.nrt; s.nattr = r.nattr; s.nstream = r.nstream;
+        memcpy(s.blend, r.blend, sizeof s.blend);
+        s.chmask = r.chmask; s.color = r.color; s.poly = r.poly;
+        memcpy(s.ms, r.ms, sizeof s.ms);
+        memcpy(s.attribs, r.attribs, sizeof s.attribs);
+        memcpy(s.streams, r.streams, sizeof s.streams);
+        const PsoKey key = make_pso_key(s, vs, fs, r.rtf, r.nrt, r.dsf, r.prim);
+        const uint64_t kh = hash_bloc((const uint8_t*)&key, sizeof key);   // clé de CETTE exécution (poignées courantes)
+        if (g.pipelines.count(kh) || !queued.insert(kh).second) continue;
+        jobs.push_back({make_pso_desc(kh, s, vs, fs, r.rtf, r.nrt, r.dsf, r.prim, ""), VK_NULL_HANDLE});
+    }
+    if (jobs.empty()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0};
+    unsigned hc = std::thread::hardware_concurrency();
+    unsigned nth = std::max(1u, std::min(8u, hc > 2 ? hc - 1 : 1u));
+    if (const char* e = getenv("RECOMP_PRECOMPILE_FILS")) nth = (unsigned)std::max(1, std::min(16, atoi(e)));
+    nth = (unsigned)std::min<size_t>(nth, jobs.size());
+    {
+        Blocage bl;
+        auto work = [&] {
+#ifdef __APPLE__
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+            for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();)
+                jobs[i].out = compile_pso_desc(jobs[i].desc);
+        };
+        std::vector<std::thread> th;
+        th.reserve(nth - 1);
+        for (unsigned t = 1; t < nth; t++) th.emplace_back(work);
+        work();
+        for (auto& t : th) t.join();
+    }
+    size_t ok = 0;
+    for (Job& j : jobs) {
+        g.pipelines[j.desc.kh] = j.out;
+        if (j.out) ok++, g.pc_dirty++;
+    }
+    HLOG("vk", "PSO manifest replay: %zu/%zu pipelines precompiled in %.0f ms", ok, jobs.size(),
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+
 size_t precompile_ops(const std::vector<const std::vector<nvn::Op>*>& batches, PsoState s) {
     if (batches.empty()) return 0;
     std::lock_guard<std::mutex> lk(g_vk_lk);
@@ -8388,6 +8513,7 @@ size_t precompile_ops(const std::vector<const std::vector<nvn::Op>*>& batches, P
                 const uint64_t kh = hash_bloc((const uint8_t*)&key, sizeof key);
                 if (g.pipelines.count(kh) || !queued.insert(kh).second) break;
                 jobs.push_back({make_pso_desc(kh, s, vs, fs, rtf, nrt, dsf, prim, label), VK_NULL_HANDLE});
+                note_pso(kh, vs, fs, s, rtf, nrt, dsf, prim);
                 break;
             }
             default:
@@ -8709,6 +8835,11 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     }
     rtkey[8] = s.depth;
     rtkey[17] = s.depth_level | (uint64_t)s.depth_layer << 16;
+    // LOAD_OP_CLEAR (TBDR, revue agy) : un effacement plein écran qui ouvre la passe est fondu dans loadOp=CLEAR,
+    // ce qui évite de charger la tuile depuis la DRAM avant de l'effacer. RECOMP_NO_LOAD_CLEAR=1 : LOAD + clear d'avant.
+    static const bool load_clear = !getenv("RECOMP_NO_LOAD_CLEAR");
+    int load_cleared_color = -1;
+    bool load_cleared_depth = false;
     if (!g.in_render || memcmp(rtkey, g.cur_rt, sizeof rtkey)) {
         end_render();
         VkRenderingAttachmentInfo ca[8];
@@ -8719,11 +8850,24 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
+        if (load_clear && d.kind == DrawCall::ClearColor && d.index < nrt && rts[d.index]) {
+            ca[d.index].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            memcpy(ca[d.index].clearValue.color.float32, d.color, 16);
+            load_cleared_color = d.index;
+        }
         VkRenderingAttachmentInfo da{VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         da.imageView = ds ? render_view(*ds, s.depth_level, s.depth_layer) : VK_NULL_HANDLE;
         da.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         da.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         da.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        // profondeur : seulement si on efface profondeur ET (stencil ou pas de stencil) — loadOp CLEAR efface les deux
+        // aspects de l'image ; un effacement profondeur seule avec stencil présent doit garder ClearAttachments.
+        if (load_clear && d.kind == DrawCall::ClearDepth && ds && d.depth_mask &&
+            (d.stencil_mask || !has_stencil(ds->fmt))) {
+            da.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            da.clearValue.depthStencil = {d.depth, (uint32_t)d.stencil};
+            load_cleared_depth = true;
+        }
         VkRenderingInfo ri{VK_STRUCTURE_TYPE_RENDERING_INFO};
         ri.renderArea = {{0, 0}, {W, H}};
         ri.layerCount = 1;
@@ -8748,6 +8892,9 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         memcpy(g.cur_rt, rtkey, sizeof rtkey);
     }
     if (d.kind == DrawCall::ClearColor || d.kind == DrawCall::ClearDepth) {
+        if ((d.kind == DrawCall::ClearColor && load_cleared_color == d.index) ||
+            (d.kind == DrawCall::ClearDepth && load_cleared_depth))
+            return;   // déjà effacé par loadOp=CLEAR à l'ouverture de la passe
         VkClearAttachment ca{};
         VkClearRect cr{{{0, 0}, {W, H}}, 0, 1};
         if (d.kind == DrawCall::ClearColor) {
@@ -8948,6 +9095,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                  attrs.c_str());
         }
         g.pipelines[kh] = pipe;
+        note_pso(kh, vs, fs, s, rtf, nrt, ds ? ds->fmt : VK_FORMAT_UNDEFINED, d.prim);
         g.pc_dirty++;
     }
     if (!pipe) {
@@ -10895,6 +11043,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
                  (avant - g.unref_bytes) / 1048576.0, (imp - g.imported) / 1048576.0);
     }
     if (frame % 600 == 0) pcache_save_later();   // pipelines créés depuis la dernière sauvegarde (toutes les 10 min au plus)
+    if (frame % 600 == 0) pso_manifest_write();   // manifeste persisté en jeu (petit, seulement si nouveaux pipelines)
     if (frame == 1 || frame % 600 == 0)
         HLOG("vk", "frame %llu: %llu draws, %llu skipped, %zu pipelines, %zu missing shaders, %llu textures uploaded (%.0f MB, of which %llu re-uploads), %zu images (%llu freed, %.0f MB orphaned, %llu orphans reused = %.0f MB)%s",
              (unsigned long long)frame, (unsigned long long)g.frame_draws, (unsigned long long)g.frame_skipped,
