@@ -182,6 +182,8 @@ struct Image {
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     uint32_t w = 1, h = 1, layers = 1, levels = 1, nvnfmt = 0, target = 1, depth = 1;   // depth : volumes 3D (promotion)
+    uint64_t rt_epoch = 0;   // époque (g.vs_rt_epoch) de la dernière écriture comme cible (revue agy)
+    bool ever_rt = false;
     bool initialized = false;
     // contenu écrit par le processeur (texture « packagée » du jeu) : désentrelacé au premier usage
     uint64_t addr = 0;
@@ -430,6 +432,7 @@ struct Vk {
     int slot = 0;
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;            // dernière valeur chronologique soumise
+    uint64_t vs_rt_epoch = 1;   // époque des cibles écrites avant la prochaine barrière → VERTEX_SHADER (revue agy)
     // imports de pools libérés par le jeu : détruits quand le GPU a passé la soumission notée (begin_frame)
     std::vector<std::pair<uint64_t, PoolBuf>> dead_pools;
     std::vector<std::pair<uint64_t, Image>> dead_images;   // images de ces pools, détruites de même
@@ -3365,6 +3368,7 @@ void barrier_all() {
     di.memoryBarrierCount = 1;
     di.pMemoryBarriers = &mb;
     vkCmdPipelineBarrier2(g.cb, &di);
+    g.vs_rt_epoch++;
 }
 
 // Barrière ciblée après un envoi de texture (Classe C) : la copie (TRANSFER) doit être visible des lectures
@@ -3384,20 +3388,21 @@ void barrier_upload() {
 }
 
 void end_render() {
-    if (g.in_render) {
-        vkCmdEndRendering(g.cb);
-        g.in_render = false;
-        // barrière d'image sur chaque cible de la passe (GENERAL → GENERAL) : une simple barrière mémoire
-        // ne laisse pas au pilote l'occasion de décompresser une profondeur / couleur rendue avant de la
-        // lire comme texture dans la même soumission (atlas d'ombres de la cinématique : faute GPU)
-        static const bool no_att = getenv("RECOMP_NO_ATT_BARRIER") != nullptr;
+    if (!g.in_render) return;
+    vkCmdEndRendering(g.cb);
+    g.in_render = false;
+
+    static const bool old_end = getenv("RECOMP_OLD_END_BARRIER") != nullptr;
+    static const bool no_att = getenv("RECOMP_NO_ATT_BARRIER") != nullptr;
+    static const bool vs_rt_all = getenv("RECOMP_VS_RT_BARRIER") != nullptr;
+    if (old_end) {
         if (!no_att && !g.att.empty()) {
             std::vector<VkImageMemoryBarrier2> ibs;
             for (auto& [img, aspect] : g.att) {
                 VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
                 ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-                ib.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
-                                   VK_ACCESS_2_MEMORY_WRITE_BIT;
+                ib.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                   VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
                 ib.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
                 ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
                 ib.image = img;
@@ -3411,7 +3416,76 @@ void end_render() {
         }
         g.att.clear();
         barrier_all();
+        return;
     }
+
+    const VkPipelineStageFlags2 dst_common =
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+        VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT |
+        VK_PIPELINE_STAGE_2_TRANSFER_BIT |
+        (vs_rt_all ? VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT : 0);
+
+    // Exécution seule : WAR pour les textures lues par VS/FS (absentes de g.att) avant réécriture dans la passe
+    // suivante ou copy_buffer_to_texture, sans bloquer VERTEX_SHADER en sortie (revue agy).
+    VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    mb.srcStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    mb.srcAccessMask = 0;
+    mb.dstStageMask = dst_common | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    mb.dstAccessMask = 0;
+
+    VkImageMemoryBarrier2 ibs[9];
+    uint32_t nib = 0;
+    if (!no_att) {
+        for (size_t i = 0; i < g.att.size() && nib < 9; i++) {
+            const VkImage img = g.att[i].first;
+            const VkImageAspectFlags aspect = g.att[i].second;
+            VkPipelineStageFlags2 ss = 0;
+            VkAccessFlags2 sa = 0;
+            if (aspect & VK_IMAGE_ASPECT_COLOR_BIT) {
+                ss |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT;
+                sa |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT;
+            }
+            if (aspect & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+                ss |= VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                sa |= VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+            }
+            if (!ss) ss = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT, sa = VK_ACCESS_2_MEMORY_WRITE_BIT;
+
+            VkImageMemoryBarrier2& ib = ibs[nib++];
+            ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+            ib.srcStageMask = ss;
+            ib.srcAccessMask = sa;
+            ib.dstStageMask = dst_common | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+            ib.dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                               VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                               VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                               VK_ACCESS_2_TRANSFER_WRITE_BIT;
+            ib.oldLayout = ib.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            ib.image = img;
+            ib.subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+        }
+    } else if (!g.att.empty()) {
+        mb.srcStageMask |= VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                           VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+        mb.srcAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+        mb.dstAccessMask |= VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT |
+                            VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT |
+                            VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT | VK_ACCESS_2_TRANSFER_READ_BIT |
+                            VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    }
+
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &mb;
+    di.imageMemoryBarrierCount = nib;
+    di.pImageMemoryBarriers = nib ? ibs : nullptr;
+    vkCmdPipelineBarrier2(g.cb, &di);
+    if (vs_rt_all) g.vs_rt_epoch++;
+    g.att.clear();
 }
 
 // ---------------------------------------------------------------- textures du jeu (block-linear)
@@ -5275,17 +5349,19 @@ uint32_t tex_mask(ShaderMod& sm) {
     return m;
 }
 
-void bind_tex_c(uint32_t tid, const LieGens& l, const ShaderMod& sm, uint32_t mask, uint64_t handle) {
+Image* bind_tex_c(uint32_t tid, const LieGens& l, const ShaderMod& sm, uint32_t mask, uint64_t handle) {
     if (l.actif && tid < TEX_MAX && mask && l.tampon == lie_tampon()) {
         bool ok = true;
+        Image* hit = nullptr;
         for (uint32_t k = 0; k < 7 && ok; k++)
             if (mask >> k & 1) {
                 const LieTex& e = g_lie_tex[tid * 8 + k];
                 ok = e.tampon == l.tampon && e.pool == l.texpool && e.gen == l.texgen && (!e.im || e.im->initialized);
+                if (ok && e.im) hit = e.im;
             }
         if (ok) {
             g_lie_evites++;
-            return;
+            return hit;
         }
     }
     g_lie_faits++;
@@ -5294,6 +5370,7 @@ void bind_tex_c(uint32_t tid, const LieGens& l, const ShaderMod& sm, uint32_t ma
     if (l.actif && tid < TEX_MAX && l.tampon == lie_tampon())
         for (uint32_t k = 0; k < 7; k++)
             if (mask >> k & 1) g_lie_tex[tid * 8 + k] = {l.texpool, l.texgen, l.tampon, im};
+    return im;
 }
 
 void bind_samp_c(uint32_t sid, const LieGens& l) {
@@ -8175,6 +8252,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             LieGens lg;
             uint64_t evt = 0;
             bool propre = false;   // dernier passage : toutes les liaisons étaient retenues
+            bool has_rt_tex = false;   // une texture de cet étage a déjà servi de cible de rendu (revue agy)
             uint64_t tex[64], sep[64], samp[64];
         };
         static LieEtage dern[2];
@@ -8183,7 +8261,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             ShaderMod* sm = si == 0 ? vs : fs;
             if (!sm || std::find(sm->banks.begin(), sm->banks.end(), 2) == sm->banks.end()) continue;
             LieEtage& de = dern[si];
-            if (!sans_saut && lg.actif && de.propre && de.sm == sm && de.evt == g_lie_evt && de.lg.texpool == lg.texpool &&
+            if (!sans_saut && !(si == 0 && de.has_rt_tex) && lg.actif && de.propre && de.sm == sm && de.evt == g_lie_evt && de.lg.texpool == lg.texpool &&
                 de.lg.texgen == lg.texgen && de.lg.samppool == lg.samppool && de.lg.sampgen == lg.sampgen &&
                 de.lg.tampon == lg.tampon && lg.tampon == lie_tampon() && !memcmp(de.tex, s.tex[si], sizeof de.tex) &&
                 !memcmp(de.sep, s.septex[si], sizeof de.sep) && !memcmp(de.samp, s.sepsamp[si], sizeof de.samp)) {
@@ -8192,16 +8270,38 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             }
             const uint64_t faits_avant = g_lie_faits.load(std::memory_order_relaxed);
             const uint32_t mask = tex_mask(*sm);
+            bool need_vs_sync = false, any_rt_tex = false;
+            auto note_tex = [&](Image* im) {
+                if (si == 0 && im && im->ever_rt) {
+                    any_rt_tex = true;
+                    if (im->rt_epoch == g.vs_rt_epoch) need_vs_sync = true;
+                }
+            };
             for (int k = 0; k < 64; k++)
                 if (uint64_t h = s.tex[si][k]) {
-                    bind_tex_c(h & 0xfffff, lg, *sm, mask, h);
+                    note_tex(bind_tex_c(h & 0xfffff, lg, *sm, mask, h));
                     bind_samp_c((h >> 20) & 0xfff, lg);
                 }
             // poignées séparées (BindSeparateTextures / Samplers) : combinées par le shader (TEX bindless)
             for (int k = 0; k < 64; k++) {
-                if (uint64_t h = s.septex[si][k]) bind_tex_c(h & 0xfffff, lg, *sm, mask, h);
+                if (uint64_t h = s.septex[si][k]) note_tex(bind_tex_c(h & 0xfffff, lg, *sm, mask, h));
                 if (uint64_t h = s.sepsamp[si][k]) bind_samp_c((h >> 20) & 0xfff, lg);
             }
+            if (need_vs_sync) {   // RAW à la demande : un VS échantillonne une cible écrite plus tôt dans ce CB
+                end_render();
+                VkMemoryBarrier2 vsb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                vsb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
+                                   VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
+                vsb.srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+                vsb.dstStageMask = VK_PIPELINE_STAGE_2_VERTEX_SHADER_BIT;
+                vsb.dstAccessMask = VK_ACCESS_2_SHADER_SAMPLED_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_READ_BIT;
+                VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                di.memoryBarrierCount = 1;
+                di.pMemoryBarriers = &vsb;
+                vkCmdPipelineBarrier2(g.cb, &di);
+                g.vs_rt_epoch++;
+            }
+            de.has_rt_tex = any_rt_tex;
             de.sm = sm, de.lg = lg, de.evt = g_lie_evt;
             de.propre = lg.actif && g_lie_faits.load(std::memory_order_relaxed) == faits_avant;
             memcpy(de.tex, s.tex[si], sizeof de.tex);
@@ -8246,8 +8346,16 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         g.in_render = true;
         g.att.clear();
         for (int i = 0; i < nrt; i++)
-            if (rts[i]) g.att.push_back({rts[i]->img, VK_IMAGE_ASPECT_COLOR_BIT});
-        if (ds) g.att.push_back({ds->img, ds->aspect});
+            if (rts[i]) {
+                g.att.push_back({rts[i]->img, VK_IMAGE_ASPECT_COLOR_BIT});
+                rts[i]->rt_epoch = g.vs_rt_epoch;
+                rts[i]->ever_rt = true;
+            }
+        if (ds) {
+            g.att.push_back({ds->img, ds->aspect});
+            ds->rt_epoch = g.vs_rt_epoch;
+            ds->ever_rt = true;
+        }
         memcpy(g.cur_rt, rtkey, sizeof rtkey);
     }
     if (d.kind == DrawCall::ClearColor || d.kind == DrawCall::ClearDepth) {
@@ -8857,7 +8965,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     // RECOMP_GPU_SERIAL=1 : chaque dessin se termine avant le suivant (même lot : la cadence processeur /
     // GPU ne change pas) ; les marqueurs désignent alors exactement le dessin fautif
     static const bool serial = getenv("RECOMP_GPU_SERIAL") != nullptr;
-    if (serial) end_render();
+    if (serial) end_render(), barrier_all();
     g.frame_draws++;
     g.cb_draws++;
     g.last_label = prog.label;
@@ -9379,6 +9487,7 @@ void barrier() {
     std::lock_guard<std::mutex> lk(g_vk_lk);
     if (!g.ok || !g.recording) return;
     end_render();
+    barrier_all();
 }
 
 
