@@ -768,13 +768,25 @@ bool create_swapchain(HWND hwnd, VkSwapchainKHR old = VK_NULL_HANDLE) {
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     ci.presentMode = VK_PRESENT_MODE_FIFO_KHR;
-    {   // MAILBOX : la cadence vient de l'écran virtuel du jeu, pas du vsync de l'écran hôte
+    {   // La cadence vient de l'écran virtuel du jeu (nvn_gpu), pas du vsync de l'hôte. MAILBOX si dispo ;
+        // sinon IMMEDIATE (RECOMP_HOST_IMMEDIATE) : MoltenVK n'expose pas MAILBOX, et FIFO attend le
+        // CAMetalDrawable (~1 s de blocage dans vkQueueSubmit quand le WindowServer le retient). IMMEDIATE
+        // met displaySyncEnabled=NO ; macOS composite toujours, donc pas de déchirure.
         uint32_t npm = 0;
         vkGetPhysicalDeviceSurfacePresentModesKHR(g.pd, g.surf, &npm, nullptr);
         std::vector<VkPresentModeKHR> pms(npm);
         vkGetPhysicalDeviceSurfacePresentModesKHR(g.pd, g.surf, &npm, pms.data());
-        for (auto pm : pms)
-            if (pm == VK_PRESENT_MODE_MAILBOX_KHR && !getenv("RECOMP_HOST_FIFO")) ci.presentMode = pm;
+        bool has_mailbox = false, has_immediate = false;
+        for (auto pm : pms) {
+            if (pm == VK_PRESENT_MODE_MAILBOX_KHR) has_mailbox = true;
+            if (pm == VK_PRESENT_MODE_IMMEDIATE_KHR) has_immediate = true;
+        }
+        if (!getenv("RECOMP_HOST_FIFO")) {
+            if (has_mailbox) ci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+            else if (has_immediate && getenv("RECOMP_HOST_IMMEDIATE")) ci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+        }
+        HLOG("vk", "present mode: %s", ci.presentMode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox"
+             : ci.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo");
     }
     ci.clipped = VK_TRUE;
     ci.oldSwapchain = old;
