@@ -93,6 +93,7 @@ uint64_t rt_stall_cache_ms();
 #include <immintrin.h>     // désentrelacement (AVX2, écritures non temporelles)
 #endif
 #include <thread>
+#include <unordered_set>
 #ifdef __APPLE__
 #include "vk_retype.h"   // retypage des entrées entières : portée fichier, pas dans l'espace hos::vkr
 #else
@@ -8047,6 +8048,394 @@ void vbw_copier() {
     barrier_all();   // copies finies avant les lectures de sommets et d'index qui suivent
 }
 
+// ---- précompilation parallèle des pipelines (revue agy) : clés/descripteurs canoniques partagés avec draw_verrouille.
+// Le pré-balayage des lots Cmds (fil GPU) compile en parallèle les pipelines manquants avant le premier dessin qui les
+// utilise, ce qui supprime les gels de compilation à froid en rafale (Corneria f28144 : 23 pipelines d'un coup).
+struct PsoKey {
+    uint64_t vs, fs;
+    VkFormat rtf[8], dsf;
+    uint8_t blend[8][8];
+    uint32_t chmask, color, poly, nrt;
+    uint8_t dsst[8];
+    uint32_t attribs[32];
+    uint32_t streams[32][2];
+    uint32_t topo, origin;
+};
+
+struct PsoDesc {
+    uint64_t kh = 0;
+    VkShaderModule vs_mod = VK_NULL_HANDLE, fs_mod = VK_NULL_HANDLE;
+    VkVertexInputAttributeDescription va[32]{};
+    VkVertexInputBindingDescription vb[32]{};
+    uint32_t nva = 0, nvb = 0;
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPolygonMode poly_mode = VK_POLYGON_MODE_FILL;
+    bool neg_one = false, a2c = false;
+    uint32_t nrt = 0;
+    VkFormat rtf[8]{}, dsf = VK_FORMAT_UNDEFINED;
+    VkPipelineColorBlendAttachmentState cba[8]{};
+    std::string label, vs_hash;
+};
+
+template <class State>
+PsoKey make_pso_key(const State& s, const ShaderMod* vs, const ShaderMod* fs,
+                    const VkFormat (&rtf)[8], int nrt, VkFormat dsf, uint64_t prim) {
+    PsoKey key{};
+    key.vs = (uint64_t)vs->mod;
+    key.fs = fs ? (uint64_t)fs->mod : 0;
+    key.nrt = (uint32_t)nrt;
+    for (int i = 0; i < nrt; i++) key.rtf[i] = rtf[i];
+    key.dsf = dsf;
+    const uint32_t active_mask = (nrt >= 8) ? 0xffffffffu : (nrt <= 0 ? 0u : ((1u << (4 * nrt)) - 1u));
+    const uint32_t nrt_bits = (1u << nrt) - 1u;
+    key.chmask = fs ? (s.chmask & active_mask) : 0;
+    key.color = fs ? (s.color & nrt_bits) : 0;
+    if (fs) {
+        for (int i = 0; i < nrt; i++)
+            if ((key.color >> i) & 1) memcpy(key.blend[i] + 1, s.blend[i] + 1, 6);
+    }
+    const uint32_t mode = (s.poly >> 16) & 0xff;
+    key.poly = (mode <= 1) ? mode : 2u;
+    key.dsst[0] = s.ms[1] ? 1 : 0;
+
+    uint32_t used_streams = 0;
+    for (int loc : vs->vin) {
+        if (loc < 0 || loc >= 32) continue;
+        key.attribs[loc] = loc < s.nattr ? s.attribs[loc] : 0;
+        used_streams |= 1u << ((key.attribs[loc] >> 10) & 0x1f);
+    }
+    for (int st = 0; st < 32; st++) {
+        if (!(used_streams & (1u << st))) continue;
+        if (st < s.nstream) {
+            key.streams[st][0] = s.streams[st][0];
+            key.streams[st][1] = s.streams[st][1] ? 1u : 0u;
+        }
+    }
+    key.topo = (uint32_t)topo(prim);
+    key.origin = nvn::g_depth_zero_one ? 1u : 0u;
+    return key;
+}
+
+template <class State>
+PsoDesc make_pso_desc(uint64_t kh, const State& s, ShaderMod* vs, const ShaderMod* fs,
+                      const VkFormat (&rtf)[8], int nrt, VkFormat dsf, uint64_t prim,
+                      const std::string& label) {
+    PsoDesc d{};
+    d.kh = kh;
+    d.vs_mod = vs->mod;
+    d.fs_mod = fs ? fs->mod : VK_NULL_HANDLE;
+    d.topology = topo(prim);
+    const uint8_t mode = (s.poly >> 16) & 0xff;
+    d.poly_mode = mode == 0 ? VK_POLYGON_MODE_POINT : mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    d.neg_one = !nvn::g_depth_zero_one;
+    d.a2c = s.ms[1] != 0;
+    d.nrt = (uint32_t)nrt;
+    for (int i = 0; i < nrt; i++) d.rtf[i] = rtf[i];
+    d.dsf = dsf;
+    d.label = label;
+    d.vs_hash = vs->hash;
+
+    uint32_t used_streams = 0;
+    for (int loc : vs->vin) {
+        if (loc < 0 || loc >= 32 || d.nva >= 32) continue;
+        const uint32_t a = loc < s.nattr ? s.attribs[loc] : 0;
+        VkFormat f = vertex_format(a & 0x3ff);
+        if (f == VK_FORMAT_UNDEFINED) f = VK_FORMAT_R32G32B32A32_SFLOAT;
+        const uint32_t stream = (a >> 10) & 0x1f;
+        d.va[d.nva++] = {(uint32_t)loc, stream, f, a >> 15};
+        used_streams |= 1u << stream;
+    }
+    for (uint32_t st = 0; st < 32 && d.nvb < 32; st++) {
+        if (!(used_streams & (1u << st))) continue;
+        const uint32_t stride = st < (uint32_t)s.nstream ? s.streams[st][0] : 0;
+        const uint32_t div = st < (uint32_t)s.nstream ? s.streams[st][1] : 0;
+        d.vb[d.nvb++] = {st, stride, div ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+    }
+#ifdef __APPLE__
+    {
+        std::vector<uint32_t> entiers_ns, entiers_sg;
+        for (uint32_t i = 0; i < d.nva; i++) {
+            const int cl = format_entier_signe(d.va[i].format);
+            if (cl == 1) entiers_ns.push_back(d.va[i].location);
+            else if (cl == 2) entiers_sg.push_back(d.va[i].location);
+        }
+        if (!entiers_ns.empty() || !entiers_sg.empty()) {
+            std::sort(entiers_ns.begin(), entiers_ns.end());
+            entiers_ns.erase(std::unique(entiers_ns.begin(), entiers_ns.end()), entiers_ns.end());
+            std::sort(entiers_sg.begin(), entiers_sg.end());
+            entiers_sg.erase(std::unique(entiers_sg.begin(), entiers_sg.end()), entiers_sg.end());
+            if (VkShaderModule variante = module_entiers(vs, entiers_ns, entiers_sg)) d.vs_mod = variante;
+        }
+    }
+#endif
+    for (int i = 0; i < nrt; i++) {
+        const uint8_t* b = s.blend[i];
+        VkPipelineColorBlendAttachmentState& c = d.cba[i];
+        c.blendEnable = (fs && ((s.color >> i) & 1)) ? VK_TRUE : VK_FALSE;
+        c.srcColorBlendFactor = bfac(b[1]);
+        c.dstColorBlendFactor = bfac(b[2]);
+        c.srcAlphaBlendFactor = bfac(b[3]);
+        c.dstAlphaBlendFactor = bfac(b[4]);
+        c.colorBlendOp = bop(b[5]);
+        c.alphaBlendOp = bop(b[6]);
+        c.colorWriteMask = fs ? ((s.chmask >> (4 * i)) & 0xf) : 0;
+    }
+    return d;
+}
+
+// Pipeline complet (pas de bibliothèques) : cull/sens/profondeur/stencil/biais sont dynamiques (DYN_STATES), donc
+// absents d'ici — réglés après la liaison, comme dans draw_verrouille.
+VkPipeline compile_pso_desc(const PsoDesc& d) {
+    VkPipelineShaderStageCreateInfo stg[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO},
+                                              {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO}};
+    stg[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stg[0].module = d.vs_mod;
+    stg[0].pName = "main";
+    stg[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stg[1].module = d.fs_mod;
+    stg[1].pName = "main";
+
+    VkPipelineVertexInputStateCreateInfo vi{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vi.vertexBindingDescriptionCount = d.nvb;
+    vi.pVertexBindingDescriptions = d.vb;
+    vi.vertexAttributeDescriptionCount = d.nva;
+    vi.pVertexAttributeDescriptions = d.va;
+
+    VkPipelineInputAssemblyStateCreateInfo ia{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    ia.topology = d.topology;
+
+    VkPipelineViewportDepthClipControlCreateInfoEXT dcc{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT};
+    dcc.negativeOneToOne = d.neg_one;
+    VkPipelineViewportStateCreateInfo vps{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    vps.viewportCount = 1;
+    vps.scissorCount = 1;
+    vps.pNext = g.depth_clip_control ? &dcc : nullptr;
+
+    VkPipelineRasterizationStateCreateInfo rs{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.polygonMode = d.poly_mode;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.alphaToCoverageEnable = d.a2c ? VK_TRUE : VK_FALSE;
+
+    VkPipelineDepthStencilStateCreateInfo dss{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendStateCreateInfo cbs{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    cbs.attachmentCount = d.nrt;
+    cbs.pAttachments = d.cba;
+    VkPipelineDynamicStateCreateInfo dy = dyn_info();
+
+    VkPipelineRenderingCreateInfo pri{VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO};
+    pri.colorAttachmentCount = d.nrt;
+    pri.pColorAttachmentFormats = d.rtf;
+    pri.depthAttachmentFormat = d.dsf;
+    pri.stencilAttachmentFormat = has_stencil(d.dsf) ? d.dsf : VK_FORMAT_UNDEFINED;
+
+    VkGraphicsPipelineCreateInfo gp{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    gp.pNext = &pri;
+    gp.stageCount = d.fs_mod ? 2 : 1;
+    gp.pStages = stg;
+    gp.pVertexInputState = &vi;
+    gp.pInputAssemblyState = &ia;
+    gp.pViewportState = &vps;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pDepthStencilState = &dss;
+    gp.pColorBlendState = &cbs;
+    gp.pDynamicState = &dy;
+    gp.layout = g.layout;
+
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (vkCreateGraphicsPipelines(g.dev, g.pcache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+    return pipe;
+}
+
+// Format d'une cible en lecture seule (sans get_image ni création d'objet GPU) pour le pré-balayage.
+VkFormat peek_rt_format(uint64_t texkey) {
+    if (!texkey) return VK_FORMAT_UNDEFINED;
+    if (auto it = g.images.find(texkey); it != g.images.end()) return it->second.fmt;
+    if (auto al = g.alias.find(texkey); al != g.alias.end()) {
+        if (auto ai = g.images.find(al->second); ai != g.images.end()) return ai->second.fmt;
+    }
+    nvn::Tex t;
+    if (!nvn::g_tex.find_key(texkey, &t)) return VK_FORMAT_UNDEFINED;
+    const VkFormat nf = nvn_format(t.b.format).vk;
+    if (nf == VK_FORMAT_UNDEFINED) return VK_FORMAT_UNDEFINED;
+    if (t.addr && !t.b.packaged) {
+        if (auto bai = g.by_addr.find(t.addr); bai != g.by_addr.end()) {
+            for (size_t ci = bai->second.size(); ci-- > 0;) {
+                auto oit = g.images.find(bai->second[ci]);
+                if (oit == g.images.end()) continue;
+                const Image& o = oit->second;
+                if (o.w == (uint32_t)std::max(1, t.b.w) && o.h == (uint32_t)std::max(1, t.b.h) &&
+                    o.target == t.b.target && !o.packaged && same_layout(o.fmt, nf))
+                    return o.fmt;
+            }
+        }
+    }
+    return nf;
+}
+
+size_t precompile_ops(const std::vector<const std::vector<nvn::Op>*>& batches, PsoState s) {
+    if (batches.empty()) return 0;
+    std::lock_guard<std::mutex> lk(g_vk_lk);
+    ensure_init();
+    if (!g.ok) return 0;
+
+    struct PsoJob { PsoDesc desc; VkPipeline out = VK_NULL_HANDLE; };
+    std::vector<PsoJob> jobs;
+    std::unordered_set<uint64_t> queued;
+
+    VkFormat rtf[8]{}, dsf = VK_FORMAT_UNDEFINED;
+    int nrt = 0;
+    bool rt_dirty = true, st_dirty = true;
+    uint64_t last_prim = ~0ull;
+    ShaderMod *vs = nullptr, *fs = nullptr;
+    std::string label;
+    size_t scanned = 0;
+
+    for (const std::vector<nvn::Op>* batch : batches) {
+        if (!batch) { scanned++; continue; }
+        bool stop_batch = false;
+        for (const nvn::Op& o : *batch) {
+            using OT = nvn::OpType;
+            switch (o.t) {
+            case OT::WaitSync:
+                stop_batch = true;   // ne pas spéculer au-delà d'une attente jeu/GPU
+                break;
+            case OT::RenderTargets: {
+                if (o.blob.size() < 8 * 9) break;
+                const uint64_t* b = (const uint64_t*)o.blob.data();
+                s.nrt = 0;
+                for (int i = 0; i < 8; i++) {
+                    s.rt[i] = (b[i] && mem_valid(b[i], 8)) ? nvn::obj_key(b[i]) : 0;
+                    if (s.rt[i]) s.nrt = i + 1;
+                }
+                s.depth = (b[8] && mem_valid(b[8], 8)) ? nvn::obj_key(b[8]) : 0;
+                rt_dirty = st_dirty = true;
+                break;
+            }
+            case OT::BlendState:
+                if (o.blob.size() >= 8) memcpy(s.blend[o.blob[0] & 7], o.blob.data(), 8), st_dirty = true;
+                break;
+            case OT::ChannelMaskState:
+                if (o.blob.size() >= 4) memcpy(&s.chmask, o.blob.data(), 4), st_dirty = true;
+                break;
+            case OT::ColorState:
+                if (o.blob.size() >= 4) memcpy(&s.color, o.blob.data(), 4), st_dirty = true;
+                break;
+            case OT::MultisampleState:
+                if (o.blob.size() >= 4) memcpy(s.ms, o.blob.data(), 4), st_dirty = true;
+                break;
+            case OT::PolygonState:
+                if (o.blob.size() >= 4) memcpy(&s.poly, o.blob.data(), 4), st_dirty = true;
+                break;
+            case OT::VertexAttribState:
+                s.nattr = (int)std::min<uint64_t>(o.a[0], 32);
+                if (o.blob.size() >= 4u * s.nattr) memcpy(s.attribs, o.blob.data(), 4 * s.nattr);
+                st_dirty = true;
+                break;
+            case OT::VertexStreamState:
+                s.nstream = (int)std::min<uint64_t>(o.a[0], 32);
+                if (o.blob.size() >= 8u * s.nstream) memcpy(s.streams, o.blob.data(), 8 * s.nstream);
+                st_dirty = true;
+                break;
+            case OT::Program:
+                s.program = o.a[0];
+                st_dirty = true;
+                break;
+            case OT::DrawArrays: case OT::DrawArraysInstanced:
+            case OT::DrawElements: case OT::DrawElementsInstanced: {
+                const uint64_t prim = o.a[0];
+                if (!st_dirty && !rt_dirty && prim == last_prim) break;
+                last_prim = prim;
+                if (rt_dirty) {
+                    rt_dirty = false;
+                    nrt = s.nrt;
+                    for (int i = 0; i < 8; i++) {
+                        VkFormat f = i < s.nrt ? peek_rt_format(s.rt[i]) : VK_FORMAT_UNDEFINED;
+                        rtf[i] = (f != VK_FORMAT_UNDEFINED && !is_compressed(f)) ? f : VK_FORMAT_UNDEFINED;
+                    }
+                    dsf = peek_rt_format(s.depth);
+                }
+                if (st_dirty) {
+                    st_dirty = false;
+                    vs = fs = nullptr;
+                    uint32_t ver = 0;
+                    if (!nvn::g_prog.with_key(s.program, [&](const nvn::ProgramInfo& p) { ver = p.version; })) break;
+                    auto pr = g_progs.find(s.program);
+                    if (pr != g_progs.end() && pr->second.version == ver) {
+                        vs = pr->second.vs, fs = pr->second.fs, label = pr->second.info.label;
+                    } else {
+                        nvn::ProgramInfo pi;
+                        if (!nvn::g_prog.find_key(s.program, &pi)) break;
+                        bool bad = false;
+                        for (auto& st : pi.stages) {
+                            if (st.stage == 0) vs = get_shader(st.hash);
+                            else if (st.stage == 1) fs = get_shader(st.hash);
+                            else bad = true;
+                        }
+                        if (bad || !vs) { vs = fs = nullptr; break; }
+                        ProgResolu& r = g_progs[s.program];
+                        r.version = pi.version, r.info = pi, r.vs = vs, r.fs = fs;
+                        label = r.info.label;
+                    }
+                }
+                if (!vs || (g.gpl && fs) || user_skip(label, vs, fs)) break;
+                const PsoKey key = make_pso_key(s, vs, fs, rtf, nrt, dsf, prim);
+                const uint64_t kh = hash_bloc((const uint8_t*)&key, sizeof key);
+                if (g.pipelines.count(kh) || !queued.insert(kh).second) break;
+                jobs.push_back({make_pso_desc(kh, s, vs, fs, rtf, nrt, dsf, prim, label), VK_NULL_HANDLE});
+                break;
+            }
+            default:
+                break;
+            }
+            if (stop_batch) break;
+        }
+        scanned++;
+        if (stop_batch) break;
+    }
+
+    if (jobs.size() < 2) return scanned;   // un seul pipeline manquant : draw_verrouille s'en charge sans surcoût thread
+
+    const auto t0 = std::chrono::steady_clock::now();
+    std::atomic<size_t> next{0};
+    unsigned hc = std::thread::hardware_concurrency();
+    unsigned nth = std::max(1u, std::min(8u, hc > 2 ? hc - 1 : 1u));
+    if (const char* e = getenv("RECOMP_PRECOMPILE_FILS")) nth = (unsigned)std::max(1, std::min(16, atoi(e)));
+    nth = (unsigned)std::min<size_t>(nth, jobs.size());
+
+    {
+        Blocage bl;   // un seul Blocage sur le fil GPU ; les ouvriers ne touchent ni g_gpu_phase ni g_vk_lk
+        auto work = [&] {
+#ifdef __APPLE__
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
+            for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < jobs.size();)
+                jobs[i].out = compile_pso_desc(jobs[i].desc);
+        };
+        std::vector<std::thread> th;
+        th.reserve(nth - 1);
+        for (unsigned t = 1; t < nth; t++) th.emplace_back(work);
+        work();
+        for (auto& t : th) t.join();
+    }
+
+    size_t ok_n = 0;
+    for (PsoJob& j : jobs) {
+        g.pipelines[j.desc.kh] = j.out;
+        if (j.out) ok_n++, g.pc_dirty++;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms > 50.0)
+        HLOG("vk", "parallel batch compiled %zu/%zu full pipelines on %u threads in %.0f ms (frame %llu)", ok_n,
+             jobs.size(), nth, ms, (unsigned long long)g.cur_frame + 1);
+    return scanned;
+}
+
 void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     ensure_init();
     if (!g.ok) return;
@@ -8385,35 +8774,14 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     }
     dtm.mark();   // 2 : passe de rendu, effacements
     // ---- pipeline
-    struct Key {
-        uint64_t vs, fs;
-        VkFormat rtf[8], dsf;
-        uint8_t blend[8][8];
-        uint32_t chmask, color, poly;
-        uint8_t dsst[8];
-        uint32_t attribs[16];
-        uint32_t streams[16][2];
-        uint32_t topo;
-        uint32_t origin;
-    } key;
-    memset(&key, 0, sizeof key);
-    key.vs = (uint64_t)vs->mod;
-    key.fs = fs ? (uint64_t)fs->mod : 0;
-    memcpy(key.rtf, rtf, sizeof rtf);
-    key.dsf = ds ? ds->fmt : VK_FORMAT_UNDEFINED;
-    memcpy(key.blend, s.blend, sizeof key.blend);
-    // rejet et sens des faces, biais, profondeur et stencil : états dynamiques (réglés après la liaison), hors clé
-    key.chmask = s.chmask, key.color = s.color, key.poly = (s.poly >> 16) & 0xff;
-    key.dsst[0] = s.ms[1];   // alpha → couverture (état de sortie)
-    for (int i = 0; i < 16 && i < s.nattr; i++) key.attribs[i] = s.attribs[i];
-    for (int i = 0; i < 16 && i < s.nstream; i++) key.streams[i][0] = s.streams[i][0], key.streams[i][1] = s.streams[i][1];
-    key.topo = (uint32_t)d.prim;
-    key.origin = nvn::g_depth_zero_one;   // convention de profondeur : bibliothèque de sommets
+    // Clé canonique partagée avec la précompilation (make_pso_key) : les bits d'état inutilisés (attributs/courants/
+    // mélange hors cibles actives) ne distinguent plus deux pipelines identiques → moins de compilations dupliquées.
+    const PsoKey key = make_pso_key(s, vs, fs, rtf, nrt, ds ? ds->fmt : VK_FORMAT_UNDEFINED, d.prim);
     // Clé identique à celle du dessin précédent : même pipeline, sans empreinte ni recherche ; sinon empreinte par
     // mots de 8 octets (hash_bloc). L'empreinte FNV octet par octet de cette clé de ≈ 600 octets coûtait ≈ 0,5 µs par
     // dessin, ≈ 1 ms par image dans les scènes à 2 000 dessins (2026-11-12). Les pipelines ne sont jamais détruits ;
     // l'empreinte ne sert qu'à la table en mémoire (g.pipelines).
-    static Key cle_prec;
+    static PsoKey cle_prec;
     static VkPipeline pipe_prec = VK_NULL_HANDLE;
     const bool meme_cle = pipe_prec && !memcmp(&key, &cle_prec, sizeof key);
     const uint64_t kh = meme_cle ? 0 : hash_bloc((const uint8_t*)&key, sizeof key);

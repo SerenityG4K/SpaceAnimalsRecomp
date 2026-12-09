@@ -4,6 +4,7 @@
 
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace hos {
 namespace vkr {
@@ -73,5 +74,19 @@ bool copy_buffer(uint64_t src, uint64_t dst, uint64_t size);
 void copy_texture_to_texture(uint64_t srckey, uint32_t slevel, uint32_t slayer, const int32_t* sregion, uint64_t dstkey,
                              uint32_t dlevel, uint32_t dlayer, const int32_t* dregion, uint32_t flags);
 
+// Copie légère de GfxState pour dériver les clés de pipeline pendant le pré-balayage des Cmds (revue agy).
+struct PsoState {
+    uint64_t rt[8] = {}, depth = 0, program = 0;
+    int nrt = 0;
+    uint8_t blend[8][8] = {};
+    uint32_t chmask = 0xffffffffu, color = 0, poly = 0;
+    uint8_t ds[8] = {}, ms[4] = {};
+    uint32_t attribs[32] = {};
+    int nattr = 0;
+    uint32_t streams[32][2] = {};
+    int nstream = 0;
+};
+// Précompile en parallèle les pipelines manquants des lots de commandes (fil GPU) ; rend le nombre de lots balayés.
+size_t precompile_ops(const std::vector<const std::vector<nvn::Op>*>& batches, PsoState s);
 }  // namespace vkr
 }  // namespace hos

@@ -44,6 +44,7 @@ struct Item {
     enum Kind { Cmds, Present, Fence, Wait, Flush, PoolReleased, TextureReleased } k = Cmds;
     std::shared_ptr<std::vector<Op>> ops;
     uint64_t a = 0, b = 0, q = 0;   // q : tick de mise en file (présentation)
+    uint64_t seq = 0;   // numéro d'ordre de mise en file (pré-balayage Cmds, revue agy)
     int32_t crop[4] = {0, 0, 0, 0};
     float clear[4] = {0, 0, 0, 1};
 };
@@ -208,6 +209,29 @@ void gpu_thread() {
             g_busy = true;
             g_gpu_phase.store("translating the game's graphics commands");
         }
+        // Pré-balayage (revue agy) : compile en parallèle les pipelines manquants de ce lot Cmds et des suivants
+        // consécutifs (jusqu'à 32), avant le premier dessin qui les utilise. S'arrête à WaitSync (pas de spéculation
+        // au-delà d'une sync jeu/GPU non signalée). prescanned_until évite de rebalayer les lots déjà précompilés.
+        static uint64_t prescanned_until = 0;
+        if (it.k == Item::Cmds && it.ops && it.seq > prescanned_until) {
+            std::vector<std::shared_ptr<std::vector<Op>>> keep;
+            std::vector<const std::vector<Op>*> ptrs;
+            std::vector<uint64_t> seqs;
+            keep.push_back(it.ops);
+            ptrs.push_back(it.ops.get());
+            seqs.push_back(it.seq);
+            {
+                std::lock_guard<std::mutex> lk(g_q_lk);
+                for (const Item& q : g_q) {
+                    if (q.k != Item::Cmds || !q.ops || keep.size() >= 32) break;
+                    keep.push_back(q.ops);
+                    ptrs.push_back(q.ops.get());
+                    seqs.push_back(q.seq);
+                }
+            }
+            const size_t done_n = nvn_precompile_batch(ptrs);
+            if (done_n > 0) prescanned_until = seqs[std::min(done_n, seqs.size()) - 1];
+        }
         uint64_t t0 = now_us();
         run_item(it);
         const uint64_t dt = now_us() - t0;
@@ -245,6 +269,8 @@ void push(Item&& it) {
     });
     std::lock_guard<std::mutex> lk(g_q_lk);
     if (it.k == Item::Present) g_presents++;
+    static uint64_t g_next_seq = 1;
+    it.seq = g_next_seq++;
     g_q.push_back(std::move(it));
     g_q_cv.notify_one();
 }

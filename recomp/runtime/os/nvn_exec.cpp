@@ -518,5 +518,29 @@ void nvn_execute(const std::vector<Op>& ops) {
     if (flush_submit) vkr::flush();
 }
 
+// Pré-balayage des lots Cmds (revue agy) : instantané de g_st sous g_exec_lk, puis précompilation hors verrou.
+// gpu_thread est le seul écrivain de g_st : il ne change pas pendant precompile_ops, et relâcher g_exec_lk évite
+// toute imbrication de verrous (precompile_ops prend g_vk_lk).
+size_t nvn_precompile_batch(const std::vector<const std::vector<Op>*>& batches) {
+    vkr::PsoState ps;
+    {
+        std::lock_guard<std::mutex> lk(g_exec_lk);
+        static_assert(sizeof(ps.blend) == sizeof(g_st.blend), "PsoState blend mismatch");
+        for (int i = 0; i < 8; i++) ps.rt[i] = g_st.rt[i];
+        ps.depth = g_st.depth;
+        ps.program = g_st.program;
+        ps.nrt = g_st.nrt;
+        memcpy(ps.blend, g_st.blend, sizeof ps.blend);
+        ps.chmask = g_st.chmask, ps.color = g_st.color, ps.poly = g_st.poly;
+        memcpy(ps.ds, g_st.ds, sizeof ps.ds);
+        memcpy(ps.ms, g_st.ms, sizeof ps.ms);
+        memcpy(ps.attribs, g_st.attribs, sizeof ps.attribs);
+        ps.nattr = g_st.nattr;
+        memcpy(ps.streams, g_st.streams, sizeof ps.streams);
+        ps.nstream = g_st.nstream;
+    }
+    return vkr::precompile_ops(batches, ps);
+}
+
 }  // namespace nvn
 }  // namespace hos
