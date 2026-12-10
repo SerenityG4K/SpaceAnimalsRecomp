@@ -213,6 +213,12 @@ def main():
     if os.path.dirname(os.path.abspath(a.out)) != FULL:
         shutil.copy(os.path.join(FULL, "manifest.txt"), os.path.dirname(os.path.abspath(a.out)))
     print(f"OK {a.out} ({os.path.getsize(a.out) / 1e6:.0f} MB, {len(objs)} objects) [{time.time() - t0:.1f} s]")
+    if plateforme.DARWIN and os.path.abspath(a.out) == os.path.join(FULL, "recomp_main"):
+        # Paquet .app automatique à chaque édition de liens du build complet : double-clic sans environnement.
+        subprocess.run([sys.executable, os.path.join(HERE, "paquet_macos.py"),
+                        "--exe", os.path.abspath(a.out),
+                        "--out", os.path.join(HERE, "..", "build", "SpaceAnimalsRecomp.app")],
+                       capture_output=True, text=True)
 
 
 if __name__ == "__main__":

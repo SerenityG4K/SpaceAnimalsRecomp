@@ -30,7 +30,14 @@ LAUNCHER = """#!/bin/bash
 HERE=$(cd "$(dirname "$0")" && pwd)
 FRAMEWORKS=$(cd "$HERE/../Frameworks" && pwd)
 export SDL_VULKAN_LIBRARY="$FRAMEWORKS/libMoltenVK.dylib"
-DATA="${RECOMP_DATA_DIR:-$PWD}"
+DATA="${RECOMP_DATA_DIR:-}"
+if [ -z "$DATA" ] || [ ! -f "$DATA/manifest.txt" ]; then
+  PTR="$HERE/../Resources/data_path.txt"   # pointeur posé à la construction : double-clic sans environnement
+  [ -f "$PTR" ] && DATA=$(cat "$PTR")
+fi
+if [ -z "$DATA" ] || [ ! -f "$DATA/manifest.txt" ]; then
+  DATA="$PWD"
+fi
 if [ ! -f "$DATA/manifest.txt" ]; then
   DATA="$HOME/Library/Application Support/SpaceAnimalsRecomp"
 fi
@@ -127,6 +134,9 @@ def main():
     os.makedirs(macos)
     os.makedirs(fw)
     os.makedirs(os.path.join(app, "Contents", "Resources"))
+    # Pointeur vers les données locales (build/full) : le double-clic trouve manifest.txt sans RECOMP_DATA_DIR.
+    with open(os.path.join(app, "Contents", "Resources", "data_path.txt"), "w") as f:
+        f.write(os.path.dirname(exe) + "\n")
     shutil.copy(exe, os.path.join(macos, "recomp_main"))
     shutil.copy(sdl_src, os.path.join(fw, "libSDL3.0.dylib"))
     shutil.copy(mvk, os.path.join(fw, "libMoltenVK.dylib"))
@@ -155,7 +165,7 @@ def main():
         f.write(PLIST)
     run(["codesign", "--force", "--deep", "-s", "-", app])
     print(f"bundle: {app}")
-    print("run: RECOMP_DATA_DIR=<build/full> " + os.path.join(app, "Contents", "MacOS", "launch"))
+    print("run: double-click, or " + os.path.join(app, "Contents", "MacOS", "launch"))
 
 
 if __name__ == "__main__":
