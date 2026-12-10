@@ -239,3 +239,73 @@ Not triggered in normal gameplay (pools import cleanly); exercised only when imp
   silent (libopus absent; online voice disabled by design); ~100-140 ms audio latency; mouse mode
   Windows-only; gray-haze ellipses (DEV-NOTES lim 25); 80 untranslated shaders (79 DLSS tensor-core
   + 1, unused because HLE replaces DLSS). None block gameplay; each is a separate feature if wanted.
+
+## 10. Analytic fog fallback silhouettes distant objects — RESOLVED 2026-12-10 (commit 0012b5a)
+
+The title-screen Great Fox **and the Corneria planet** rendered as flat dark-blue invisible
+silhouettes ("model not rendered"). **Not** a shadow, normal, or light-buffer defect — those
+hypotheses were refuted by an adversarial audit (agy/Gemini Neon, `/tmp/fox-agy-analysis2.md`):
+the CSM atlas renders the ship correctly, sun radiance `cb1_6[92..94]` is bright, and forcing
+shadow comparison to `ALWAYS` or flipping `gl_FrontFacing` left the hull black.
+
+- **Root cause:** `volumetric_fog = false` (the perf toggle, `recomp.ini`) leaves `cb1_6[156] = 0`,
+  so the engine falls back to analytic distance/height fog whose params are authored for
+  indoor/hangar scale (distance density `cb1_6[143] = 1.0`/100u, height density `[151] = 8.55`,
+  start `[149] = 74.3`, max opacity `[152] = 1.0`). At the Great Fox's orbital distance (~16k units)
+  optical depth ~160-185 saturates fog opacity to `1.0`, and `fma(fog - lit, 1.0, lit)` replaces
+  100% of sun/local/IBL/emissive shading with the view-ray-only blue fog color.
+- **Fix:** in the fragment UBO bind (`vk_render.cpp`, bank 6 path, line 9381), when
+  `!settings().volumetric_fog`, copy `cb1_6` into the constants ring and zero words 143 and 151
+  **in the copy** (guest memory untouched), so the analytic gate
+  `P0 = ((0 < cb1_6[151]) || (0 < cb1_6[143])) && (0 == cb1_6[156])` is false. The volumetric-fog-on
+  path is unaffected; the perf option is preserved.
+- **Verified:** Great Fox + Corneria fully lit at 60 fps via the `.app` (LaunchServices), fog still
+  off, no descriptor exhaustion; `verif/` 147 passed 1 skipped.
+- **Trap for the next person:** `cb1_6[252] = 0` in `frontend.level` means `cb1_16` (the GI voxel
+  irradiance volume) is never read there — it is NOT the local-light buffer (local lights are
+  `cb1_8/9/10/15`, populated). A zero `cb1_16` is benign. Check the fog UBO densities before
+  chasing shadows/normals/light buffers for a "model not rendered" report.
+
+## 11. Rumble fidelity, fps cost, and stop-on-exit — RESOLVED 2026-12-10 (commit 41db2cf)
+
+Controller rumble was "always maximum" with no intensity variation, dropped fps while vibrating,
+and kept buzzing after the game closed. Fixes in `runtime/os/input.cpp` (per the
+`macos-sdl3-gamepad-rumble` skill):
+
+- **Intensity:** `amplitude()` now passes the game's amplitude linearly; the old boost curve
+  `0.5*(a + a^0.35)` squashed everything toward max. SDL→DS4-Bluetooth was faithful all along.
+- **fps:** SDL rumble writes moved off the game thread onto a dedicated writer (one-slot mailbox,
+  idle↔active transitions immediate, value changes coalesced to 10 Hz, 150 ms keepalive, stop
+  repeated 3×). Synchronous BT HID writes (5-20 ms, peaks 78-142 ms) no longer steal frames.
+- **Stop-on-exit:** the writer writes 3 zero frames on quit; `atexit` joins it; SIGTERM/SIGINT
+  handlers only set an atomic flag and wait (no SDL calls in signal context).
+- **Diagnostics:** `RECOMP_RUMBLE_DEMO` (scripted full-range ramp), `RECOMP_RUMBLE_TRACE`
+  (nonzero game amplitudes + per-write + writes/s avg/max ms).
+- **Verified:** distinct intensities and silent-on-exit confirmed by hand; regression green.
+
+## 12. Developer-folder cleaner — added 2026-12-10 (commit e837c51)
+
+`recomp/nettoyer.py` is the dev-worktree counterpart of `launcher/desinstaller.py` (which refuses
+source folders). Tiers: `--nettoyer` (debug artifacts: `tex_dump/`, `drawdump/`, `rt_*.png`,
+`snapshot_*.png`, `recomp_textures_*.tmp`), `--caches` (+ `shader_cache` + `pipelines.cache`),
+`--build`/`--tout` (+ `build/` + `out/`). Never deletes the game copy (`.nup/.nsp/.xci/.nsz`),
+saves, or `recomp.ini`; refuses folders lacking the `recomp/` dev markers. `--lister` dry-run.
+Covered by `verif/test_darwin_nettoyer.py` (6 tests).
+
+## Open for long-horizon work (status 2026-12-10)
+
+Gates 0-5 landed; the items below are what remains. Accepted degradations (§1, §2) and deliberate
+long-tail limitations (§9) are ratified, not regressions.
+
+- **Full-gameplay verification (the main real gap):** Gate 4 reached active Corneria combat + a
+  checkpoint but did **not** finish the mission. **Alternate routes and credits are not reached**;
+  `MACOS-PORT-PLAN.md` gate 4 requires them before the full-game port is "complete". Needs a longer
+  interactive session (owner or agent). See `docs/plans/gate4-interactive-report.md` "Not reached".
+- **Cold-compile stutter (Class B):** first Corneria load ~13 s on cold full-pipeline compiles; a
+  warm `pipelines.cache` + batch-PSO (961ad4a) mitigate it. A further prewarm could smooth first
+  load; not a correctness issue.
+- **Opt-ins still default-OFF (ratified):** FP16 (`RECOMP_FP16`, precision tradeoff) and optimal
+  attachment layouts (`RECOMP_OPTIMAL_LAYOUTS`, target-re-read feedback hazard) — see §9.
+- **Deliberate long-tail (§9):** Opus/GameChat voice silent, ~100-140 ms audio latency, mouse mode
+  Windows-only, gray-haze ellipses (DEV-NOTES lim 25), 80 untranslated DLSS shaders. Each a separate
+  feature if wanted; none block gameplay.
