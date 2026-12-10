@@ -274,9 +274,12 @@ and kept buzzing after the game closed. Fixes in `runtime/os/input.cpp` (per the
 
 - **Intensity:** `amplitude()` now passes the game's amplitude linearly; the old boost curve
   `0.5*(a + a^0.35)` squashed everything toward max. SDL→DS4-Bluetooth was faithful all along.
-- **fps:** SDL rumble writes moved off the game thread onto a dedicated writer (one-slot mailbox,
-  idle↔active transitions immediate, value changes coalesced to 10 Hz, 150 ms keepalive, stop
-  repeated 3×). Synchronous BT HID writes (5-20 ms, peaks 78-142 ms) no longer steal frames.
+- **fps:** game-driven vibration writes are mailboxed to a dedicated writer thread (one-slot
+  mailbox, idle↔active transitions immediate, value changes coalesced to 10 Hz, 150 ms keepalive,
+  stop repeated 3×), so sustained BT HID writes (5-20 ms, peaks 78-142 ms) no longer steal frames.
+  Controller discovery still issues a brief synchronous zero-rumble capability probe
+  (`suivre_pads()`, `input.cpp:307`, every 30 polls) on the input thread — a single (0,0,0) check,
+  negligible, not a sustained vibration write.
 - **Stop-on-exit:** the writer writes 3 zero frames on quit; `atexit` joins it; SIGTERM/SIGINT
   handlers only set an atomic flag and wait (no SDL calls in signal context).
 - **Diagnostics:** `RECOMP_RUMBLE_DEMO` (scripted full-range ramp), `RECOMP_RUMBLE_TRACE`
@@ -299,8 +302,10 @@ long-tail limitations (§9) are ratified, not regressions.
 
 - **Full-gameplay verification (the main real gap):** Gate 4 reached active Corneria combat + a
   checkpoint but did **not** finish the mission. **Alternate routes and credits are not reached**;
-  `MACOS-PORT-PLAN.md` gate 4 requires them before the full-game port is "complete". Needs a longer
-  interactive session (owner or agent). See `docs/plans/gate4-interactive-report.md` "Not reached".
+  the port plan (`MACOS-PORT-PLAN.md`, at the project root above this worktree, not tracked in it)
+  gate 4 requires them before the full-game port is "complete". Needs a longer interactive session
+  (owner or agent). Authoritative in-worktree source: `docs/plans/gate4-interactive-report.md`
+  "Not reached".
 - **Cold-compile stutter (Class B):** first Corneria load ~13 s on cold full-pipeline compiles; a
   warm `pipelines.cache` + batch-PSO (961ad4a) mitigate it. A further prewarm could smooth first
   load; not a correctness issue.
