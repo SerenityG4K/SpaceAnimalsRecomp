@@ -9371,6 +9371,20 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 // dans le mauvais tampon : positions nulles, aucune géométrie)
                 auto& u = s.ubo[nvst][bank - 3];
                 ubo_ok = bank_from_guest(u.addr, u.size, &bi);
+                // Brouillard analytique de secours (perf) : volumetric_fog coupé laisse cb1_6[156]=0, et le moteur
+                // retombe sur un brouillard de distance/hauteur analytique aux réglages d'intérieur (densité distance
+                // cb1_6[143], hauteur cb1_6[151]). À distance orbitale (Great Fox du titre, ~16 000 unités) l'opacité
+                // sature à 1.0 et fma(fog-lit,1,lit) efface tout l'éclairage : coque et planète invisibles. On annule
+                // les deux densités dans une COPIE du tampon (anneau, sans toucher la mémoire invitée) pour que la
+                // porte P0=((0<[151])||(0<[143]))&&(0==[156]) soit fausse. Le brouillard volumétrique actif n'est pas
+                // affecté (on ne copie que si volumetric_fog est coupé). Voir fox-agy-analysis2.md.
+                if (ubo_ok && nvst == 1 && bank == 6 && !settings().volumetric_fog && u.size >= 0x260) {
+                    uint64_t off = ring_take(u.size);
+                    memcpy(g.ringptr + off, (const void*)GPTR(u.addr), u.size);
+                    memset(g.ringptr + off + 143 * 4, 0, 4);
+                    memset(g.ringptr + off + 151 * 4, 0, 4);
+                    bi = {g.ring, off, u.size};
+                }
                 if (g.dbg && g.dbg_dump && nvst == 1 && mem_valid(u.addr, 96)) {   // RECOMP_DBG_TEX_DUMP : constantes
                     const uint32_t* w = (const uint32_t*)GPTR(u.addr);
                     char b[320];
