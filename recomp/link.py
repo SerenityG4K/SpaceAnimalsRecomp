@@ -70,7 +70,8 @@ def main():
             objs.append(o)
     rt = [os.path.join(build.RUNTIME, "runtime.cpp"), os.path.join(build.RUNTIME, "fp.cpp")]
     osdir = os.path.join(build.RUNTIME, "os")
-    rt += sorted(os.path.join(osdir, f) for f in os.listdir(osdir) if f.endswith(".cpp"))
+    rt += sorted(os.path.join(osdir, f) for f in os.listdir(osdir)
+                 if f.endswith(".cpp") or (plateforme.DARWIN and f.endswith(".mm")))
     rt += IMGUI_SOURCES
     rtobj = os.path.join(FULL, "rt")
     os.makedirs(rtobj, exist_ok=True)
@@ -106,7 +107,10 @@ def main():
         futs = []
         for s in rt:
             o = os.path.join(rtobj, os.path.splitext(os.path.basename(s))[0] + ".o")
-            futs.append((s, o, ex.submit(build.compile_one, cxx, s, o, flags_imgui if s in IMGUI_SOURCES else flags)))
+            fl = flags_imgui if s in IMGUI_SOURCES else flags
+            if s.endswith(".mm"):   # shim Objective-C++ macOS (NSProcessInfo : anti App Nap / veille)
+                fl = fl + ["-x", "objective-c++", "-fobjc-arc"]
+            futs.append((s, o, ex.submit(build.compile_one, cxx, s, o, fl)))
         for s, o, f in futs:
             _, err = f.result()
             if err:
@@ -178,7 +182,7 @@ def main():
         _, lib = plateforme.sdl3()
         cmd = [cxx, *plateforme.cible_darwin(cxx), "-o", part, "@" + rsp, "-lpthread",
                "-Wl,-rpath,@executable_path/../Frameworks", "-Wl,-rpath,@executable_path"]
-        cmd += (["-L" + lib] if lib else []) + ["-lSDL3"]
+        cmd += (["-L" + lib] if lib else []) + ["-lSDL3", "-framework", "Foundation"]
         if lib:
             cmd.append("-Wl,-rpath," + lib)
     elif plateforme.LINUX:

@@ -54,6 +54,9 @@ namespace hos {
 int g_verbose = 1;
 bool g_trace_nvn = false;
 extern void (*g_dump_host_thread)(void* handle, uint64_t id);
+#ifdef __APPLE__
+extern "C" void darwin_begin_low_latency_activity();   // darwin_activity.mm : anti App Nap / veille, minuteries précises
+#endif
 
 namespace {
 std::mutex g_log_lock;
@@ -888,6 +891,9 @@ int main(int argc, char** argv) {
     // shaders de fragments limités par le débit. overwrite=0 : une valeur explicite passe devant.
     // RECOMP_NO_MVK_FAST_MATH=1 : laisse le défaut du pilote (ON_DEMAND sur MoltenVK récent).
     if (!getenv("RECOMP_NO_MVK_FAST_MATH")) setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+    // Anti App Nap / veille système+écran / minuteries précises (fenêtre occultée, --precompile, cinématiques sans entrée).
+    // Ne corrige pas le halving fps d'un lancement direct : cela reste le mode de lancement (tools/lancer_macos.py).
+    darwin_begin_low_latency_activity();
 #endif
     dpi_compatible();   // avant toute fenêtre (et avant SDL)
 #ifdef _WIN32
