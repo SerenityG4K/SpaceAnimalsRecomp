@@ -38,6 +38,13 @@ parse lines matching `\[vkcap\s*\] \{`).
   runs. What remains is first-time-ever pipeline stutter of ~50 ms–1.4 s per new
   material, inherent to monolithic compilation on this backend. Re-check GPL when
   the pinned MoltenVK is upgraded — Metal binary archives map to it in principle.
+- **Update 2026-12-10 (batch PSO + manifest):** the same-frame parallel batch compile
+  (`precompile_ops`, gpu_thread pre-scan) now compiles multi-PSO bursts together (23/23 in
+  ~303 ms on 8 threads vs ~33 s serial), and `pipelines.pso` manifest replay pre-warms recorded
+  single PSOs at boot and at `--precompile`. Residual: a *first-time-ever* single PSO still
+  compiles once (~50 ms-1.4 s) until the manifest learns it. The 2026-12-08 stall measurements
+  above were taken via **direct spawn**, which macOS timer-coalesces to ~half fps; via
+  LaunchServices the same scenes run ~60 fps (see §9). Re-check GPL on MoltenVK upgrade.
 
 ## 2. shaderQuadControl (+ shaderMaximalReconvergence) — DEGRADED: accepted platform ceiling (verdict 2026-12-08)
 
@@ -71,6 +78,11 @@ parse lines matching `\[vkcap\s*\] \{`).
   `QuadControlKHR`, rendered nonblank frames, and presented through four live
   resizes without a device loss. The console/NVIDIA comparison was not run;
   the local run verifies the fallback, not cross-platform pixel equivalence.
+- **Local edge-heavy check 2026-12-10:** fur (General Pepper / Fox) and Arwing silhouette frames
+  captured via LaunchServices render clean — correct multi-channel colour, no green-checkerboard
+  or edge-vote artifacts. This verifies the local fallback visually; cross-platform pixel
+  equivalence still requires a console/NVIDIA reference capture (not available here), so the
+  ceiling verdict stands pending that comparison.
 
 ## 3. Out-of-range image access — RESOLVED 2026-12-07
 
@@ -197,7 +209,7 @@ themselves flattened. The verification that actually holds is the item-5 T2DSH o
 zero float4 splats in the pipeline cache, correct multi-channel colour in frame
 captures, 349 valid `sample_compare` calls across 22 depth-typed mirror arrays.
 
-## 8. Vertex stream from unimportable memory — upstream limitation, recorded 2026-12-08
+## 8. Vertex stream from unimportable memory — RESOLVED 2026-12-10 (staging fallback)
 
 `find_import()` rounds a misaligned NVN pool outward to host pages (tested in the Gate-3
 runtime fixture: a 4-byte-misaligned pool base (0x8004) imports at the outward-rounded 16 KiB
@@ -205,3 +217,25 @@ window with the correct offset, and a GPU copy read through that import matches 
 constants ring at offset 0 and logs "vertex buffer not found" — no staging copy. Upstream
 behavior on every host, not a Darwin regression; a staging fallback would be a
 cross-platform feature change outside Gate 3.
+
+**Fix 2026-12-10:** when `find_pool` fails, the draw now copies the guest stream into a host-visible
+staging buffer (`VK_BUFFER_USAGE_VERTEX_BUFFER_BIT`) and binds it (freed via the staging lifecycle),
+instead of reading the constants ring at 0. `RECOMP_NO_VB_STAGING=1` restores the old behavior.
+Not triggered in normal gameplay (pools import cleanly); exercised only when import fails.
+
+## 9. Spawn-path fps throttling + opt-in decisions + long-tail (2026-12-10)
+
+- **Spawn path dominates fps:** macOS timer coalescing / App Nap throttles non-LaunchServices
+  spawns (direct binary / detached subprocess) to ~half fps (~30 vs 60) with inflated GPU times.
+  Launch via the .app (paquet_macos.py) or `tools/lancer_macos.py`. An in-process NSProcessInfo
+  latency-critical activity does NOT fix this (it prevents App Nap / idle sleep only); the spawn
+  path is the lever. Perf numbers taken via direct spawn (gate4 / classc reports, §1 above)
+  understated real fps; re-measured via LaunchServices: combat median ~53 fps, GPU ~9 ms.
+- **FP16 (`RECOMP_FP16`) and optimal layouts (`RECOMP_OPTIMAL_LAYOUTS`): kept opt-in (default OFF).**
+  Both validated clean on cutscene / training / combat, but FP16 trades precision and optimal
+  layouts have a feedback hazard (a target re-read within its own pass); not ruled out across all
+  content, so they stay opt-in rather than default-on. Decision ratified 2026-12-10.
+- **Long-tail limitations (deliberate / out of scope, not regressions):** Opus/GameChat decoders
+  silent (libopus absent; online voice disabled by design); ~100-140 ms audio latency; mouse mode
+  Windows-only; gray-haze ellipses (DEV-NOTES lim 25); 80 untranslated shaders (79 DLSS tensor-core
+  + 1, unused because HLE replaces DLSS). None block gameplay; each is a separate feature if wanted.

@@ -4,6 +4,12 @@ Date: 2026-12-09. Host: Apple M2 Pro / MoltenVK. Driven via background GUI input
 the Game8 tutorial-skip sequence (Plus → Quit → confirm → campaign select), since blind fixed-timing
 keyscripts cannot adaptively clear the training controls/pause menus. Evidence: /tmp/spaceanimals-interactive.SJs0AN.
 
+> **Correction 2026-12-10 (spawn path):** the fps figures below were measured via **direct spawn**
+> (detached subprocess), which macOS timer-coalesces / App-Naps to ~half fps (~30 instead of 60) with
+> inflated GPU times. Via LaunchServices (.app / `tools/lancer_macos.py`) the same scenes run ~60 fps
+> (combat median ~53, GPU ~9 ms). Treat absolute fps here as throttled-spawn lower bounds; the
+> correctness / crash / audio / save verdicts are unaffected. See recomp/DARWIN-DEFERRED.md §9.
+
 ## Gameplay reached (verified by screenshots + oracles)
 - Title → prologue (hold A) → training VR room → pause → Quit → NEW CAMPAIGN (Normal) → Great Fox cutscene
   → Corneria mission flight → active combat (HITS +N, enemy Arwings, explosions, boost rings) → CHECK POINT.

@@ -6578,6 +6578,7 @@ int precompile_travail() {
         dire("@progres %.3f\n", pm / 1000.0);
     });
     if (g_suivi) fclose(g_suivi), g_suivi = nullptr;
+    replay_pso_manifest();   // précompile aussi les pipelines graphics du manifeste (pipelines.pso) dans le cache
     DeleteFileA(suivi_path().c_str());   // pas de plantage : rien en cours
     if (!pcache_write()) {
         dire("@erreur pipeline cache not written\n");
@@ -9483,10 +9484,37 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         if (st < 32 && s.vb[st].addr &&
             !(vbw && vbw_flux(s, st, d, vmin, vmax, &b, &o)) &&
             !find_pool(s.vb[st].addr, std::max<uint64_t>(s.vb[st].size, 1), &b, &o)) {
-            static std::set<std::string> seen;
-            if (seen.size() < 64 && seen.insert(prog.label + "|" + std::to_string(st)).second)
-                HLOG("vk", "vertex buffer not found: stream %u at 0x%llx ('%s')", st,
-                     (unsigned long long)s.vb[st].addr, prog.label.c_str());
+            // Repli (DARWIN-DEFERRED #8) : mémoire non importable → copie dans un tampon de transit lié comme sommet,
+            // au lieu de lire l'anneau de constantes à 0 (sommets faux). RECOMP_NO_VB_STAGING=1 : ancien comportement.
+            static const bool sans_repli = getenv("RECOMP_NO_VB_STAGING") != nullptr;
+            const uint64_t sz = std::max<uint64_t>(s.vb[st].size, 1);
+            VkBuffer sb = VK_NULL_HANDLE;
+            VkDeviceMemory sm = VK_NULL_HANDLE;
+            if (!sans_repli && mem_valid(s.vb[st].addr, sz) &&
+                make_buffer(sz, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sb, &sm)) {
+                void* p = nullptr;
+                if (vkMapMemory(g.dev, sm, 0, VK_WHOLE_SIZE, 0, &p) == VK_SUCCESS && p) {
+                    memcpy(p, (const void*)GPTR(s.vb[st].addr), sz);
+                    vkUnmapMemory(g.dev, sm);
+                    b = sb, o = 0;
+                    g.staging.push_back({sb, sm});
+                    g.staging_bytes += sz;
+                    static int nst = 0;
+                    if (nst++ < 16)
+                        HLOG("vk", "vertex buffer staged (unimportable): stream %u at 0x%llx +%llu ('%s')", st,
+                             (unsigned long long)s.vb[st].addr, (unsigned long long)sz, prog.label.c_str());
+                } else {
+                    vkDestroyBuffer(g.dev, sb, nullptr);
+                    vkFreeMemory(g.dev, sm, nullptr);
+                }
+            }
+            if (b == g.ring) {
+                static std::set<std::string> seen;
+                if (seen.size() < 64 && seen.insert(prog.label + "|" + std::to_string(st)).second)
+                    HLOG("vk", "vertex buffer not found: stream %u at 0x%llx ('%s')", st,
+                         (unsigned long long)s.vb[st].addr, prog.label.c_str());
+            }
         }
         vkCmdBindVertexBuffers(g.cb, st, 1, &b, &o);
     }

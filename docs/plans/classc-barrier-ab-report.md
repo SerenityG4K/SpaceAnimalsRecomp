@@ -1,6 +1,11 @@
 # Class C scoped-upload-barrier A/B — result (negative) + async path forward
 
 Date: 2026-12-08. Host: Apple M2 Pro, 32 GB, MoltenVK (homebrew), 1080p/60, borderless.
+
+> **Correction 2026-12-10 (spawn path):** absolute fps / interval ms below were measured via **direct
+> spawn**, which macOS timer-coalesces to ~half fps with inflated intervals. Via LaunchServices the
+> same scenes run ~60 fps. The baseline-vs-fast **relative** A/B (same spawn mode both arms) remains
+> valid; absolute figures are throttled-spawn lower bounds. See recomp/DARWIN-DEFERRED.md §9.
 Change under test: commit 95c5bfa, opt-in `RECOMP_FAST_UPLOAD_BARRIER=1` → `barrier_upload()`
 (TRANSFER→shader scoped barrier) instead of `barrier_all()` after `vkCmdCopyBufferToImage`
 in `upload_packaged` (vk_render.cpp ~3361, ~4527).
