@@ -110,6 +110,12 @@ struct Settings {
     // (128 Mo) entre deux dessins, pendant que le CPU désentrelace les suivantes, au lieu d'un seul lot soumis à la fin.
     // false : envoi synchrone (défaut). Lu à chaque envoi (vk_render.cpp) ; RECOMP_OVERLAP_UPLOAD passe devant.
     bool overlap_upload = false;
+    // FP16 (essai, macOS) : RelaxedPrecision sur les flottants des shaders de fragments/calcul (MoltenVK -> half).
+    // false par défaut ; la précision réduite peut changer le rendu. Relu au chargement des shaders (relance).
+    bool fp16 = false;
+    // Dispositions d'image optimales pendant la passe (essai, macOS) : laisse AGX compresser ; GENERAL au repos.
+    // false par défaut (feedback : une cible relue dans sa propre passe). Relance.
+    bool optimal_layouts = false;
     // Cadence régulière (2026-11-19, issue n° 41) : chaque image est montrée à l'instant de son vblank virtuel, comme
     // dans la file d'affichage de la console, au lieu de l'être dès qu'elle est prête (nvn_gpu.cpp, Item::Present).
     bool frame_pacing = true;

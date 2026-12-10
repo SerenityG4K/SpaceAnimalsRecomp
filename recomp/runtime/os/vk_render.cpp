@@ -3392,7 +3392,7 @@ void barrier_upload() {
 // GENERAL au repos (échantillonnage/copies). Expérimental : un feedback (cible relue dans la même passe) verrait GENERAL
 // alors qu'elle est optimale ; défaut GENERAL partout, comme avant.
 bool optimal_layouts() {
-    static const bool v = getenv("RECOMP_OPTIMAL_LAYOUTS") != nullptr;
+    static const bool v = settings().optimal_layouts;   // recomp.ini / menu ; RECOMP_OPTIMAL_LAYOUTS passe devant
     return v;
 }
 VkImageLayout att_optimal(VkImageAspectFlags a) {
@@ -5617,7 +5617,7 @@ ShaderMod* get_shader(const std::string& hash) {
         if (sans_nan) spirv_minmax_nan(code);
     }
     {
-        static const bool fp16 = getenv("RECOMP_FP16") != nullptr;   // essai, désactivé par défaut
+        static const bool fp16 = settings().fp16;   // recomp.ini / menu ; RECOMP_FP16 passe devant
         static bool dit = false;
         if (fp16 && !dit) {
             dit = true;

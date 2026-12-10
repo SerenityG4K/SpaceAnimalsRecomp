@@ -70,6 +70,12 @@ const Texte TEXTES[] = {
     {"overlap", "Envoi textures (essai)", "Texture upload (test)"},
     {"overlap_aide", "Expérimental (macOS) : envoie les copies de textures à la carte graphique par morceaux pendant le calcul, au lieu d'un seul bloc à la fin. À tester si les chargements saccadent.",
      "Experimental (macOS): sends texture copies to the graphics card in chunks during computation instead of one block at the end. Try it if loading stutters."},
+    {"fp16", "FP16 (essai)", "FP16 (test)"},
+    {"fp16_aide", "Expérimental (macOS) : précision réduite (half) sur les shaders de fragments/calcul, ~2x plus rapide sur Apple. Peut changer le rendu ; relance nécessaire.",
+     "Experimental (macOS): reduced precision (half) on fragment/compute shaders, ~2x faster on Apple. May change rendering; restart required."},
+    {"optimal_layouts", "Dispositions optimales (essai)", "Optimal layouts (test)"},
+    {"optimal_layouts_aide", "Expérimental (macOS) : dispositions d'image optimales pendant la passe (compression AGX). Peut mal rendre une cible relue dans sa propre passe ; relance nécessaire.",
+     "Experimental (macOS): optimal image layouts during the pass (AGX compression). May misrender a target re-read in its own pass; restart required."},
     {"brouillard", "Brouillard", "Fog"},
     {"brouillard_aide", "Brouillard volumétrique du jeu. Désactivé : bien plus rapide sur une petite carte graphique (Steam Deck).",
      "The game's volumetric fog. Off: much faster on a small graphics card (Steam Deck)."},
@@ -278,6 +284,8 @@ struct Choix {
     int carte = 0;         // 0 automatique, puis les cartes de g_cartes
     int vibration = 100;   // 0 à 100
     int overlap = 0;       // Settings::overlap_upload (essai macOS)
+    int fp16 = 0;          // Settings::fp16 (essai macOS)
+    int optimal_layouts = 0;   // Settings::optimal_layouts (essai macOS)
     int volume = 100;      // 0 à 100
     int langue = 0;        // 0 auto, puis kLanguages
     int fps = 0;           // compteur d'images
@@ -325,6 +333,8 @@ Choix choix_de(const Settings& s) {
     c.taille = std::clamp(s.menu_size, 1, 3) - 1;
     c.cadence = s.frame_pacing;
     c.overlap = s.overlap_upload;
+    c.fp16 = s.fp16;
+    c.optimal_layouts = s.optimal_layouts;
     c.brouillard = s.volumetric_fog;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
     return c;
@@ -346,6 +356,8 @@ void vers(const Choix& c, Settings& s) {
     s.menu_size = c.taille + 1;
     s.frame_pacing = c.cadence != 0;
     s.overlap_upload = c.overlap != 0;
+    s.fp16 = c.fp16 != 0;
+    s.optimal_layouts = c.optimal_layouts != 0;
     s.volumetric_fog = c.brouillard != 0;
     s.mouse_speed = c.souris_vitesse;
 }
@@ -439,6 +451,10 @@ void lignes_init() {
     choix(V_GRAPHISMES, "carte", &Choix::carte, (int)g_cartes.size(), tx_carte, true, "gpu");
 #ifndef _WIN32   // envoi des textures en chevauchement : essai macOS (vk_render.cpp), comme le brouillard sous Linux
     choix(V_GRAPHISMES, "overlap", &Choix::overlap, 1, tx_oui_non, false, "overlap_upload", ap_overlap);
+#endif
+#ifdef __APPLE__   // essais macOS : précision réduite / dispositions optimales (relance)
+    choix(V_GRAPHISMES, "fp16", &Choix::fp16, 1, tx_oui_non, true, "fp16");
+    choix(V_GRAPHISMES, "optimal_layouts", &Choix::optimal_layouts, 1, tx_oui_non, true, "optimal_layouts");
 #endif
     curseur(V_CONTROLES, "vib", &Choix::vibration, 10, tx_vib, "vibration", ap_vib);
     if (settings().mouse_keyboard) {   // mode souris (lu au démarrage) : sa vitesse, qui vaut tout de suite
