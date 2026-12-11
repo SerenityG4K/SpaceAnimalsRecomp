@@ -37,7 +37,7 @@ Uncovered failure modes most likely to bite a user, most likely first — each g
 - `recomp/runtime/os/settings.h` / `settings.cpp` — add `aspect_x/aspect_y/fov` fields, parsing, ini block, `RECOMP_ASPECT`, platform default. (Task 1)
 - `recomp/runtime/os/gfx.h` / `hle_gfx.cpp` — `gfx_virtual_display`/`wide_display`, `vi_list_displays`, `vi_max_resolution`→`0xC72`, wide host window. (Task 2)
 - `recomp/runtime/os/svc_fs.cpp` — `recomp_cvars()` injects `render.aspect_ratio_x/_y`. (Task 3)
-- `recomp/runtime/os/menu.cpp` — aspect choice row (launch-time) + FOV slider row (live), `Choix` fields, load/save, text keys. (Task 4)
+- `recomp/runtime/os/menu.cpp` + `settings_ecrire.cpp` — aspect choice row (launch-time) + FOV slider row (live), `Choix` fields, load/save, text keys; `settings_lignes` emits aspect_ratio+fov so F1 menu changes persist. (Task 4)
 - `recomp/runtime/os/vk_render.cpp` — live FOV VP y-row patch in the UBO ring-copy intercept (bank 7). (Task 5)
 - `recomp/verif/test_darwin_*.py` — guard tests per task. (each task)
 - `recomp/DARWIN-DEFERRED.md` — HDR future-work note. (Task 6)
@@ -97,16 +97,16 @@ Uncovered failure modes most likely to bite a user, most likely first — each g
 ### Task 4: F1 menu — aspect choice (launch) + FOV slider (live)
 
 **Files:**
-- Modify: `recomp/runtime/os/menu.cpp:274-296` (Choix), `:330-362` (load/save), `:428-478` (lignes_init), text table (~50-71)
+- Modify: `recomp/runtime/os/menu.cpp:274-296` (Choix), `:330-362` (load/save), `:428-478` (lignes_init), text table (~50-71); `recomp/runtime/os/settings_ecrire.cpp:33-66` (`settings_lignes` — emit aspect_ratio+fov, else menu changes don't persist)
 - Test: `recomp/verif/test_darwin_menu_aspect_fov.py`
 
 **Interfaces:**
 - Consumes: `Settings::aspect_x/aspect_y/fov` (Task 1), `settings_vivants()` (live), `pourcent`, `T(key)`, `choix`/`curseur`/`Ligne` (`menu.cpp:429-437,413`).
-- Produces: `Choix::aspect` (int 0=16:9,1=21:9,2=32:9,3=auto), `Choix::fov` (int percent). `tx_aspect(int)`, `tx_fov(int)` (e.g. "1.50×"), `ap_fov(int v){ settings_vivants().fov = v; }`. Aspect row `relance=true` cle `aspect_ratio`; FOV row a custom `Ligne{V_GRAPHISMES,G_CURSEUR,"fov",&Choix::fov,50,200,5,tx_fov,false,"fov",ap_fov}` (the `curseur` lambda hardcodes 0–100, so use a custom Ligne like `souris_vitesse` at `menu.cpp:461`).
+- Produces: `Choix::aspect` (int 0=16:9,1=21:9,2=32:9,3=auto), `Choix::fov` (int percent). `tx_aspect(int)`, `tx_fov(int)` (e.g. "1.50×"), `ap_fov(int v){ settings_vivants().fov = v; }`. Aspect row `relance=true` cle `aspect_ratio`; FOV row a custom `Ligne{V_GRAPHISMES,G_CURSEUR,"fov",&Choix::fov,50,200,5,tx_fov,false,"fov",ap_fov}` (the `curseur` lambda hardcodes 0–100, so use a custom Ligne like `souris_vitesse` at `menu.cpp:461`). `settings_lignes(s)` (settings_ecrire.cpp) must also emit `{"aspect_ratio", auto-or-W:H}` + `{"fov", percent}` — without them `settings_enregistrer` returns false and F1 changes silently fail to persist (cross-task ruling).
 
-- [ ] **Step 1: Write the failing source-scan guard** `test_darwin_menu_aspect_fov.py` — assert `menu.cpp` has: `Choix::aspect` + `Choix::fov`; load/save maps aspect index↔(x,y) and fov; an aspect `choix(V_GRAPHISMES,…,true,"aspect_ratio")` row (relance); a FOV `G_CURSEUR` row lo=50 hi=200 with `ap_fov` writing `settings_vivants().fov`; text keys `aspect`/`fov` (+`_aide`) in the text table.
+- [ ] **Step 1: Write the failing source-scan guard** `test_darwin_menu_aspect_fov.py` — assert `menu.cpp` has: `Choix::aspect` + `Choix::fov`; load/save maps aspect index↔(x,y) and fov; an aspect `choix(V_GRAPHISMES,…,true,"aspect_ratio")` row (relance); a FOV `G_CURSEUR` row lo=50 hi=200 with `ap_fov` writing `settings_vivants().fov`; text keys `aspect`/`fov` (+`_aide`) in the text table; AND `settings_ecrire.cpp` `settings_lignes` emits `aspect_ratio` + `fov`.
 - [ ] **Step 2: Run it to verify it fails** — `cd recomp && python3 -m pytest verif/test_darwin_menu_aspect_fov.py -v`. Expected: FAIL.
-- [ ] **Step 3: Implement** — add Choix fields + load/save (aspect index↔ratio, default auto on macOS; fov clamp 50–200), `tx_aspect`/`tx_fov`/`ap_fov`, the two rows in `lignes_init()` (aspect after `res`; fov after `echelle`), text keys + help.
+- [ ] **Step 3: Implement** — add Choix fields + load/save (aspect index↔ratio, default auto on macOS; fov clamp 50–200), `tx_aspect`/`tx_fov`/`ap_fov`, the two rows in `lignes_init()` (aspect after `res`; fov after `echelle`), text keys + help; add `{"aspect_ratio", (s.aspect_x==0&&s.aspect_y==0)?"auto":std::to_string(s.aspect_x)+":"+std::to_string(s.aspect_y)}` and `{"fov", std::to_string(s.fov)}` to `settings_lignes` (settings_ecrire.cpp).
 - [ ] **Step 4: Run the test to verify it passes** — same command. Expected: PASS.
 - [ ] **Step 5: Commit** — `d.commit("feat(menu): aspect choice (launch) + live FOV slider in Graphics", [...])`.
 
