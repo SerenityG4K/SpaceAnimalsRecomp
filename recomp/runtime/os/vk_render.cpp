@@ -353,6 +353,8 @@ struct Vk {
     VkBuffer ring = VK_NULL_HANDLE;
     uint8_t* ringptr = nullptr;
     uint64_t ringsize = 16ull << 20, ringoff = 0;
+    int fov = 100;
+    uint64_t fov_frame = ~0ull;
     uint64_t banques_repris = 0, banques_faits = 0;   // jeux de descripteurs des banques repris / écrits (RECOMP_PERF)
     VkBuffer zerobuf = VK_NULL_HANDLE;
     std::unordered_map<uint64_t, VkSampler> samplers;   // empreinte → échantillonneur
@@ -3219,6 +3221,12 @@ void vram_blocs_vides_rendre(const char* raison) {
 
 void begin_frame() {
     if (g.recording) return;
+    // Le menu applique ses changements à la présentation, sous g_vk_lk ; les soumissions partielles
+    // de la même image gardent le même multiplicateur.
+    if (g.fov_frame != g.cur_frame) {
+        g.fov = std::clamp(settings().fov, 50, 200);
+        g.fov_frame = g.cur_frame;
+    }
     free_done_staging();
     g.slot = (g.slot + 1) % Vk::NSLOT;
     Vk::Slot& s = g.slots[g.slot];
@@ -7234,6 +7242,48 @@ double fov_vp_factor(const float* v, int fov) {
     return native / std::tan(half);
 }
 
+// Banque caméra commune aux deux étages ; deux entrées gardent aussi deux liaisons distinctes en cache.
+// Un même tampon invité peut être modifié en place : comparer tout le contenu, pas seulement les VP.
+void patch_fov_bank(uint64_t addr, int fov, VkDescriptorBufferInfo& bi) {
+    struct Copie {
+        uint64_t gen = 0, addr = 0, off = 0;
+        int fov = 100;
+        std::vector<uint8_t> raw;
+    };
+    static Copie copies[2];
+    static unsigned suivante = 0;
+    const auto* guest = (const uint8_t*)GPTR(addr);
+    for (const Copie& c : copies) {
+        if (c.gen == g_banques_gen && c.addr == addr && c.raw.size() == bi.range && c.fov == fov &&
+            !memcmp(c.raw.data(), guest, bi.range)) {
+            bi = {g.ring, c.off, bi.range};
+            return;
+        }
+    }
+    // Un débordement de ring_take écraserait les constantes d'anciens dessins de cette soumission.
+    if (((g.ringoff + 255) & ~255ull) + bi.range > g.ringsize) return;
+    float vp[16];
+    memcpy(vp, guest + 32 * sizeof(float), sizeof vp);
+    const double factor = fov_vp_factor(vp, fov);
+    if (!(factor > 0.0) || !std::isfinite(factor)) return;
+
+    float prev_vp[16];
+    memcpy(prev_vp, guest + 96 * sizeof(float), sizeof prev_vp);
+    const double prev_factor = fov_vp_factor(prev_vp, fov);
+    Copie& c = copies[suivante];
+    suivante ^= 1;
+    c.raw.assign(guest, guest + bi.range);
+    c.gen = g_banques_gen, c.addr = addr, c.fov = fov;
+    c.off = ring_take(bi.range);
+    auto* words = (float*)(g.ringptr + c.off);
+    memcpy(words, c.raw.data(), bi.range);
+    // Ligne Y entière (translation comprise), sans toucher à la gigue appliquée dans les shaders.
+    for (int i : {17, 21, 25, 29, 33, 37, 41, 45}) words[i] *= factor;
+    if (prev_factor > 0.0 && std::isfinite(prev_factor))
+        for (int i : {97, 101, 105, 109}) words[i] *= prev_factor;
+    bi = {g.ring, c.off, bi.range};
+}
+
 void dlss_detruire(DlssImage& d) {
     if (d.vue) vkDestroyImageView(g.dev, d.vue, nullptr);
     if (d.img) vkDestroyImage(g.dev, d.img, nullptr);
@@ -9316,6 +9366,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     uint32_t szs[BANK_SIZES_BYTES / 4] = {};
     bool repris[2] = {false, false};
     uint64_t watch_ring = ~0ull;   // RECOMP_DRAW_WATCH : banque 2 (fragments) du dessin surveillé
+    const int fov = g.fov;
     for (int si = 0; si < 2; si++) {
         ShaderMod* sm = si == 0 ? vs : fs;
         CacheEtage& ce = cache[si];
@@ -9397,25 +9448,11 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                     memset(g.ringptr + off + 151 * 4, 0, 4);
                     bi = {g.ring, off, u.size};
                 }
-                // Banque caméra des deux étages. Les sommets emploient la projection seule (16-31) ou la
-                // vue-projection (32-47) ; le prepass emploie cette dernière et celle d'avant (96-111).
-                // Même échelle Y pour chaque ligne complète, translation comprise, sans toucher aux autres lignes
-                // ni à la gigue appliquée par les shaders. Une copie par liaison préserve la mémoire invitée.
-                if (ubo_ok && bank == 7 && bi.range >= 112 * sizeof(float) && bi.range <= g.ringsize) {
-                    const int fov = std::clamp(settings().fov, 50, 200);
-                    if (fov != 100) {
-                        const auto* guest = (const uint8_t*)GPTR(u.addr);
-                        float vp[16];
-                        memcpy(vp, guest + 32 * sizeof(float), sizeof vp);
-                        const double factor = fov_vp_factor(vp, fov);
-                        if (factor > 0.0 && std::isfinite(factor)) {
-                            const uint64_t off = ring_take(bi.range);
-                            auto* words = (float*)(g.ringptr + off);
-                            memcpy(words, guest, bi.range);
-                            for (int i : {17, 21, 25, 29, 33, 37, 41, 45, 97, 101, 105, 109}) words[i] *= factor;
-                            bi = {g.ring, off, bi.range};
-                        }
-                    }
+                // Projection (16-31), VP (32-47) et VP précédent (96-111). La taille du descripteur ne
+                // garantit pas à elle seule que toute la plage invitée est lisible.
+                if (ubo_ok && bank == 7 && fov != 100 && bi.range >= 112 * sizeof(float) &&
+                    mem_valid(u.addr, bi.range)) {
+                    patch_fov_bank(u.addr, fov, bi);
                 }
                 if (g.dbg && g.dbg_dump && nvst == 1 && mem_valid(u.addr, 96)) {   // RECOMP_DBG_TEX_DUMP : constantes
                     const uint32_t* w = (const uint32_t*)GPTR(u.addr);
