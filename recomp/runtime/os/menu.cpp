@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -62,6 +63,12 @@ const Texte TEXTES[] = {
     {"res_auto", "Auto (écran)", "Auto (screen)"},
     {"res_aide", "Taille de l'image que le jeu dessine. Auto : celle de votre écran.",
      "Size of the picture the game draws. Auto: your screen's."},
+    {"aspect", "Format de l'image", "Aspect ratio"},
+    {"aspect_aide",
+     "Largeur de la vue pour sa hauteur. Plus large que 16:9 : on voit plus sur les côtés, sans déformation ; "
+     "l'interface reste au centre. Auto : le format de votre écran.",
+     "Width of the view for its height. Wider than 16:9: you see more on the sides, undistorted; the interface "
+     "stays centred. Auto: your screen's shape."},
     {"hz", "Images par seconde", "Frames per second"},
     {"hz_aide", "Cadence du jeu. 90 à 165 ne sont pas encore stables.", "The game's frame rate. 90 to 165 are not stable yet."},
     {"cadence", "Cadence régulière", "Frame pacing"},
@@ -88,6 +95,12 @@ const Texte TEXTES[] = {
      "Sans effet quand le DLSS ou le FSR agrandit l'image.",
      "Scale of the 3D rendering. Below 100% (experimental), 3D is rendered smaller then enlarged: faster, less sharp. "
      "No effect when DLSS or FSR enlarges the picture."},
+    {"fov", "Champ de vision", "Field of view"},
+    {"fov_aide",
+     "Multiplicateur du champ de vision vertical, pour toutes les caméras. 1.00x : le cadrage du jeu ; au-delà on "
+     "voit plus, en deçà on zoome. Vaut tout de suite.",
+     "Vertical field of view multiplier, for every camera. 1.00x: the game's framing; beyond you see more, below "
+     "you zoom in. Applies at once."},
     {"dlss", "DLSS (NVIDIA)", "DLSS (NVIDIA)"},
 #ifdef _WIN32
     {"dlss_aide",
@@ -274,8 +287,10 @@ std::string pourcent(int v) {
 struct Choix {
     int plein_ecran = 1;   // 0 fenêtré, 1 plein écran sans bordure
     int resolution = 0;    // 0 auto, puis kResolutions
+    int aspect = 3;        // 0 16:9, 1 21:9, 2 32:9, 3 auto (aspect_ratio ; relance)
     int hz = 0;            // kCadences
     int echelle = 0;       // kEchelles
+    int fov = 100;         // champ de vision vertical en % (50 à 200 ; vaut tout de suite)
     int dlss = 0;          // Settings::dlss
     int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5
     int fsr = 0;           // Settings::fsr
@@ -312,12 +327,26 @@ std::string minuscules(std::string s) {
         if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
     return s;
 }
+// index du choix Format pour un ratio largeur/hauteur : 0 16:9, 1 21:9, 2 32:9, 3 auto (0/0). Un ratio inhabituel
+// va au plus proche (comme plus_proche pour la résolution : le menu ne connaît que ces trois formats) ; auto reste auto.
+int aspect_index(int x, int y) {
+    if (!x && !y) return 3;
+    const double kRatios[] = {16.0 / 9, 21.0 / 9, 32.0 / 9};
+    const double r = y ? (double)x / y : 0;
+    int m = 0;
+    for (int i = 1; i < 3; i++)
+        if (std::abs(kRatios[i] - r) < std::abs(kRatios[m] - r)) m = i;
+    return m;
+}
+constexpr int kAspectsX[] = {16, 21, 32};   // largeurs des trois formats (hauteur 9)
 Choix choix_de(const Settings& s) {
     Choix c;
     c.plein_ecran = s.borderless;
     c.resolution = plus_proche(kResolutions, s.resolution);
     c.hz = plus_proche(kCadences, s.refresh_rate);
     c.echelle = plus_proche(kEchelles, s.render_scale);
+    c.aspect = aspect_index(s.aspect_x, s.aspect_y);
+    c.fov = std::clamp(s.fov, 50, 200);
     c.dlss = std::clamp(s.dlss, 0, 5);
     c.dlss_modele = s.dlss_modele == 2;
     c.fsr = std::clamp(s.fsr, 0, 5);
@@ -344,6 +373,9 @@ void vers(const Choix& c, Settings& s) {
     s.resolution = kResolutions[c.resolution];
     s.refresh_rate = kCadences[c.hz];
     s.render_scale = kEchelles[c.echelle];
+    s.aspect_x = c.aspect == 3 ? 0 : kAspectsX[std::clamp(c.aspect, 0, 2)];
+    s.aspect_y = c.aspect == 3 ? 0 : 9;
+    s.fov = c.fov;
     s.dlss = c.dlss;
     s.dlss_modele = c.dlss_modele ? 2 : 1;
     s.fsr = c.fsr;
@@ -370,6 +402,15 @@ std::string tx_res(int v) {
 }
 std::string tx_hz(int v) { return std::to_string(kCadences[v]); }
 std::string tx_echelle(int v) { return v ? pourcent(kEchelles[v]) : T("echelle_natif"); }
+std::string tx_aspect(int v) {
+    static const char* const t[] = {"16:9", "21:9", "32:9"};
+    return v >= 0 && v < 3 ? t[v] : T("auto");
+}
+std::string tx_fov(int v) {
+    char b[16];
+    snprintf(b, sizeof b, "%d.%02dx", v / 100, v % 100);   // entiers, pas de %f : la locale mettrait une virgule
+    return b;
+}
 std::string tx_dlss(int v) {
     static const char* const t[] = {"non", "dlss_dlaa", "q_qualite", "dlss_equilibre", "q_perf", "q_ultra"};
     return T(t[std::clamp(v, 0, 5)]);
@@ -405,6 +446,7 @@ void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
 void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
 void ap_overlap(int v) { settings_vivants().overlap_upload = v != 0; }   // lu à chaque envoi (vk_render.cpp)
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
+void ap_fov(int v) { settings_vivants().fov = v; }                      // relu à chaque image (vk_render.cpp)
 
 // ---------------------------------------------------------------- lignes
 enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_NB };
@@ -437,9 +479,12 @@ void lignes_init() {
     };
     choix(V_GRAPHISMES, "aff", &Choix::plein_ecran, 1, tx_aff, false, "window_mode", ap_aff);
     choix(V_GRAPHISMES, "res", &Choix::resolution, 4, tx_res, true, "resolution");
+    choix(V_GRAPHISMES, "aspect", &Choix::aspect, 3, tx_aspect, true, "aspect_ratio");
     choix(V_GRAPHISMES, "hz", &Choix::hz, 4, tx_hz, true, "refresh_rate");
     choix(V_GRAPHISMES, "cadence", &Choix::cadence, 1, tx_oui_non, false, "frame_pacing", ap_cadence);
     choix(V_GRAPHISMES, "echelle", &Choix::echelle, 3, tx_echelle, true, "render_scale");
+    // champ de vision vertical : un curseur de 50 à 200 (le lambda curseur borne à 0-100), qui vaut tout de suite
+    g_lignes.push_back(Ligne{V_GRAPHISMES, G_CURSEUR, "fov", &Choix::fov, 50, 200, 5, tx_fov, false, "fov", ap_fov});
     choix(V_GRAPHISMES, "dlss", &Choix::dlss, 5, tx_dlss, true, "dlss");
     choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, 1, tx_dlss_modele, true, "dlss_model");
 #ifndef _WIN32   // brouillard volumétrique : réglage de la page Graphismes du launcher sous Linux (Steam Deck)
