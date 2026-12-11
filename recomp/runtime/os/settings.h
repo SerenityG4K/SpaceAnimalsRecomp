@@ -5,7 +5,7 @@
 //   2. recomp.ini à côté de l'exécutable (ou --config <fichier>) ; créé avec les valeurs par défaut
 //      s'il n'existe pas ;
 //   3. variables d'environnement RECOMP_REFRESH, RECOMP_RESOLUTION, RECOMP_NATIVE_RES, RECOMP_WINDOW,
-//      RECOMP_LANGUAGE (développement) ;
+//      RECOMP_LANGUAGE, RECOMP_ASPECT (développement) ;
 //   4. options --refresh <Hz>, --resolution <auto|720|1080|1440|2160>, --native-res <0|1>, --window, --language.
 // Les réglages sont lus une fois au lancement : un changement s'applique au lancement suivant. Sauf ceux que le menu en
 // jeu (menu.cpp, F1) change pendant la partie : fenêtre, vibrations, touches du clavier, boutons de la manette, netteté
@@ -28,6 +28,22 @@ struct Settings {
     // false (ancien « Comme la console », scène 3D noire jusqu'au 2026-11-12 : à 50 %, réseaux DLSS et NDSR de la
     // console, intraduisibles, désormais coupés dans recomp_cvars) vaut 67 si render_scale n'est pas donné.
     int render_scale = 100;
+    // Format de l'image (clé aspect_ratio, RECOMP_ASPECT) : largeur et hauteur du ratio du rendu 3D (16/9, 21/9,
+    // 32/9… de 4/3 à 4/1) ; 0/0 = auto, le ratio de l'écran de l'hôte mesuré en pixels réels au lancement (43/18
+    // sur un 3440×1440). Plus large que 16:9, la vue s'étend horizontalement (Hor+ : on voit plus sur les côtés,
+    // sans déformation) ; l'interface reste en 16:9 au centre. auto par défaut sous macOS, 16:9 ailleurs. Lu au
+    // lancement : un changement s'applique au lancement suivant.
+#ifdef __APPLE__
+    int aspect_x = 0;
+    int aspect_y = 0;
+#else
+    int aspect_x = 16;
+    int aspect_y = 9;
+#endif
+    // Champ de vision vertical en % de celui du jeu (clé fov, 50 à 200) : 100 = le cadrage du jeu, au-delà on voit
+    // plus large, en deçà on zoome. Multiplicateur appliqué à toutes les caméras, cinématiques comprises ; relu à
+    // chaque image (vk_render.cpp), le menu en jeu peut donc le changer pendant la partie (settings_vivants).
+    int fov = 100;
     // DLSS de NVIDIA à la place de l'anticrénelage temporel du jeu (dlss.cpp) : 0 non, 1 DLAA (rendu natif), 2 qualité
     // (67 %), 3 équilibré (58 %), 4 performances (50 %), 5 ultra performances (33 %). En super résolution (2 à 5),
     // l'échelle du rendu 3D suit le mode au lieu de render_scale. Cartes NVIDIA RTX seulement, avec nvngx_dlss.dll à
