@@ -755,6 +755,24 @@ bool traduire(const SDL_Event& e, MSG* m) {
         m->message = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? WM_LBUTTONDOWN : WM_LBUTTONUP;
         m->lParam = MAKELPARAM((int)lroundf(e.button.x * k), (int)lroundf(e.button.y * k));
         return true;
+    case SDL_EVENT_MOUSE_WHEEL: {   // comme Windows : crans × 120 en haut de wParam, positif vers le haut
+        const int d = (int)lroundf((e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y) * WHEEL_DELTA);
+        if (!d) return false;
+        m->message = WM_MOUSEWHEEL;
+        m->wParam = (WPARAM)((uint32_t)(WORD)(short)d << 16);
+        return true;
+    }
+    case SDL_EVENT_TEXT_INPUT: {   // UTF-8 → un WM_CHAR par caractère (une ligne de texte d'un mod, greffons.cpp)
+        const unsigned char* p = (const unsigned char*)e.text.text;
+        while (p && *p) {
+            uint32_t c = *p++;
+            int suite = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+            if (suite) c &= 0x3F >> suite;
+            for (; suite > 0 && (*p & 0xC0) == 0x80; suite--) c = c << 6 | (*p++ & 0x3F);
+            if (!suite) PostMessageW((HWND)g_win, WM_CHAR, (WPARAM)c, 0);
+        }
+        return false;
+    }
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         if (!g_suivi_souris) return false;
         g_suivi_souris = false;
@@ -834,6 +852,7 @@ HWND CreateWindowExW(DWORD, const wchar_t*, const wchar_t* titre, DWORD, int x, 
         fprintf(stderr, "lanceur: SDL_CreateWindow: %s\n", SDL_GetError());
         return nullptr;
     }
+    SDL_StartTextInput(g_win);   // caractères tapés (WM_CHAR) : une ligne de texte d'un mod, comme le jeu (present.cpp)
     SDL_SetWindowPosition(g_win, x, y);
     SDL_SetWindowHitTest(g_win, test_zone, nullptr);
     // icône de la fenêtre (lanceur.png, à côté du launcher) : X11 et KDE la montrent ; GNOME prend celle de

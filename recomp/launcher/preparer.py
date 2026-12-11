@@ -71,9 +71,13 @@ DEPENDANCES = {
     "images": (["extraire"], ["tools/nso.py"]),
     "recompiler": (["images"], ["recomp/recomp.py", "recomp/build.py", "recomp/plateforme.py", "recomp/fullbuild.py", "recomp/hooks.txt",
                                 "recomp/lots.txt",
+                                # fonctions accrochées par les mods installés (docs/PLUGIN-ABI.md) : un hooks.txt
+                                # ajouté ou changé fait recompiler les lots de leurs appelants
+                                "mods/*/hooks.txt",
                                 "recomp/a64/*.py", "recomp/runtime/*.h"]),
     "lier": (["recompiler"], ["recomp/link.py", "recomp/plateforme.py", "recomp/runtime/*.cpp", "recomp/runtime/os/*.cpp",
                               "recomp/runtime/os/*.h",
+                              "recomp/runtime/plugin/*.h",   # API des greffons (plugin.cpp)
                               # Dear ImGui (menu en jeu), compilée avec le runtime par link.py
                               "recomp/runtime/third_party/imgui/*.cpp", "recomp/runtime/third_party/imgui/*.h",
                               "recomp/runtime/third_party/imgui/backends/*"]),

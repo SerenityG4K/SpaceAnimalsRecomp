@@ -6,6 +6,7 @@
 // un seul verrou global protège tout l'état du noyau.
 #include "hos.h"
 #include "gfx.h"
+#include "plugin.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -725,6 +726,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
     }
     case 0x07:  // ExitProcess
         HLOG("kernel", "ExitProcess requested by the guest (%s)", symbolize(pc).c_str());
+        plugin_fin();   // on_exit des greffons (2 s au plus)
         fflush(nullptr);
         kbm_release();
 #ifdef _WIN32

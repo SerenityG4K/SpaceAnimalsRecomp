@@ -13,7 +13,9 @@ import subprocess
 import sys
 
 ICI = os.path.dirname(os.path.abspath(__file__))
-SOURCES = ["lanceur.cpp", "dessin.cpp", "video.cpp", "textes.cpp", "manette.cpp"]
+# greffons.cpp et ui_coeur.cpp : les interfaces des mods (plugin/sar_ui.h), le cœur partagé avec le jeu
+SOURCES = ["lanceur.cpp", "dessin.cpp", "video.cpp", "textes.cpp", "manette.cpp", "greffons.cpp",
+           os.path.join("..", "runtime", "os", "ui_coeur.cpp")]
 LIBS = ["-ld3d11", "-ldxgi", "-ld2d1", "-ldwrite", "-lwindowscodecs", "-lmfplat", "-lmfreadwrite", "-lmfuuid", "-lole32",
         "-loleaut32", "-luuid", "-lshell32", "-lshlwapi", "-ldwmapi", "-lwinmm"]
 
@@ -51,7 +53,8 @@ def linux():
     libs = [os.path.join(sr, "usr", "local", "lib"), os.path.join(sr, "usr", "lib", t), os.path.join(sr, "lib", t)]
     cmd = [cxx, "--target=" + t, "--sysroot=" + sr, "-fuse-ld=lld", "-std=c++20", "-O2", "-march=x86-64-v2", "-Wall",
            "-Wno-unknown-pragmas", "-Wno-missing-braces", *("-isystem" + i for i in inc),
-           "-I" + os.path.join(ICI, "..", "runtime", "third_party"),
+           "-I" + os.path.join(ICI, "..", "runtime", "third_party"), "-I" + os.path.join(ICI, "..", "runtime"),
+           "-I" + os.path.join(ICI, "..", "runtime", "os"),
            *(os.path.join(ICI, s) for s in SOURCES + ["win32_linux.cpp"]), "-o", sortie,
            *("-L" + l for l in libs), "-Wl,-rpath-link," + ":".join(libs), "-Wl,-rpath,$ORIGIN/lib",
            "-lSDL3", "-lpangocairo-1.0", "-lpango-1.0", "-lgobject-2.0", "-lglib-2.0", "-lcairo", "-lfontconfig",
@@ -109,7 +112,9 @@ def main():
             return 1
         classe = [f'-DLANCEUR_CLASSE=L"{nom}"']
     cmd = [gxx, "-std=c++20", "-O2", "-municode", "-mwindows", "-Wall", "-Wno-unknown-pragmas", "-static", "-static-libgcc",
-           "-static-libstdc++", "-I" + vulkan, *classe, "-B" + sans_manifeste + "/", *SOURCES, res, "-o", sortie, *LIBS]
+           "-static-libstdc++", "-I" + vulkan, "-I" + os.path.join("..", "runtime"),
+           "-I" + os.path.join("..", "runtime", "os"), *classe,
+           "-B" + sans_manifeste + "/", *SOURCES, res, "-o", sortie, *LIBS]
     r = subprocess.run(cmd, cwd=ICI, env=env, capture_output=True, text=True)
     messages = (r.stdout + r.stderr).strip()
     if messages:

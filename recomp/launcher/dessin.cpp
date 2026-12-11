@@ -5,6 +5,8 @@
 // la surface de la fenêtre SDL.
 #include "lanceur.h"
 
+#include "greffons.h"
+
 #ifdef _WIN32
 #include <d3d11.h>
 #include <dxgi1_2.h>
@@ -22,6 +24,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <unordered_map>
 
 namespace lz {
@@ -553,13 +557,15 @@ void bouton_principal(float t) {
 }
 
 void menu() {
+    // sept entrées entre le bouton principal et le bloc de la copie : 29 unités de l'une à l'autre (MODS, 2026-12-07)
     struct { int id; const char* cle; float y; Page p; } items[] = {
-        {Z_MENU_GRAPHISMES, "graphismes", 262, Page::Graphismes},
-        {Z_MENU_REGLAGES, "reglages", 294, Page::Reglages},
-        {Z_MENU_CONTROLES, "controles", 326, Page::Controles},
-        {Z_MENU_CONSTRUCTION, "construction", 358, Page::Construction},
-        {Z_MENU_RAPPORT, "rapport", 390, Page::Aucune},
-        {Z_MENU_QUITTER, "quitter", 422, Page::Aucune},
+        {Z_MENU_GRAPHISMES, "graphismes", 256, Page::Graphismes},
+        {Z_MENU_REGLAGES, "reglages", 285, Page::Reglages},
+        {Z_MENU_CONTROLES, "controles", 314, Page::Controles},
+        {Z_MENU_MODS, "mods", 343, Page::Mods},
+        {Z_MENU_CONSTRUCTION, "construction", 372, Page::Construction},
+        {Z_MENU_RAPPORT, "rapport", 401, Page::Aucune},
+        {Z_MENU_QUITTER, "quitter", 430, Page::Aucune},
     };
     for (auto& it : items) {
         const bool actif = it.id != Z_MENU_QUITTER && it.id != Z_MENU_RAPPORT && g.page == it.p;
@@ -795,6 +801,48 @@ void page_reglages() {
     else swprintf(v, 64, L"%d", g.fils);
     selecteur(y, v, Z_FILS_G, Z_FILS_D);
     bouton_contour(PX0 + 24, PY1 - 46, PX0 + 262, PY1 - 18, T("reconstruire"), Z_RECONSTRUIRE, libre && g.copie_ok);
+}
+
+// Page Mods (2026-12-07) : les mods de <installation>/mods, activés ou non (« mods = » de recomp.ini), installés depuis
+// un zip (mods.py), retirés à la corbeille. Leurs options sont dans le menu du jeu (F1, onglet Mods).
+void page_mods() {
+    panneau(T("mods_titre"));
+    float y = PY0 + 58;
+    const bool libre = !g.jeu_lance && !g.cons.active;
+    texte(T("mods_aide"), F_PETIT, PX0 + 24, y, GRIS, 1.f, 0.f, 0, PX1 - PX0 - 48);
+    y += 28;
+    if (g.mods.empty()) {
+        texte(T("mods_aucun"), F_CORPS, PX0 + 24, y + 6, TEXTE, 0.8f);
+    }
+    const int n = std::min<int>((int)g.mods.size(), Z_MOD_FIN - Z_MOD0 + 1);
+    const float h = 50, ybas = PY1 - 60;
+    int montres = 0;
+    for (int i = 0; i < n && y + h <= ybas; i++, montres++) {
+        const Mod& m = g.mods[i];
+        // la page « options » de son greffon, comme l'onglet Mods du jeu (greffons.h) : un bouton de plus, le texte plus court
+        const int go = m.actif ? greffons::options_de(m.id) : -1;
+        const float lt = go >= 0 ? PX1 - 352 - (PX0 + 28) : 360;
+        rect(PX0 + 16, y, PX1 - 16, y + h - 6, NOIR, 0.45f);
+        cadre(PX0 + 16, y, PX1 - 16, y + h - 6, VERT, m.actif ? 0.45f : 0.14f);
+        std::wstring titre_m = m.nom;
+        if (!m.version.empty()) titre_m += L"  " + m.version;
+        texte(titre_m, F_CORPS, PX0 + 28, y + 5, m.actif ? BLANC : TEXTE, 1.f, 0.3f, 0, lt);
+        std::wstring sous = m.description;
+        if (sous.empty()) sous = wide(m.id);
+        if (m.crochets) sous = std::wstring(T("mods_crochets")) + L"  ·  " + sous;
+        texte(sous, F_PETIT, PX0 + 28, y + 25, m.crochets ? AMBRE : GRIS, 1.f, 0.f, 0, lt - 20);
+        bouton_contour(PX1 - 232, y + 9, PX1 - 112, y + 35, T(m.actif ? "mod_actif" : "mod_inactif"), Z_MOD0 + i, libre);
+        if (go >= 0) bouton_contour(PX1 - 344, y + 9, PX1 - 240, y + 35, T("mod_options"), greffons::zone(greffons::C_OPTIONS, greffons::S_AUCUNE, go));
+        bouton_contour(PX1 - 104, y + 9, PX1 - 28, y + 35, T("mod_retirer"), Z_MODRET0 + i, libre);
+        y += h;
+    }
+    if (montres < (int)g.mods.size()) {
+        wchar_t v[96];
+        swprintf(v, 96, T("mods_autres"), (int)g.mods.size() - montres);
+        texte(v, F_PETIT, PX0 + 28, y + 2, GRIS);
+    }
+    bouton_contour(PX0 + 24, PY1 - 46, PX0 + 262, PY1 - 18, T("mod_installer"), Z_MOD_INSTALLER, libre);
+    bouton_contour(PX0 + 274, PY1 - 46, PX0 + 470, PY1 - 18, T("mod_dossier"), Z_MOD_DOSSIER);
 }
 
 // Page Graphismes (2026-11-12, demande de l'utilisateur) : tout ce qui touche à l'image (recomp.ini du jeu). Le soir,
@@ -1873,6 +1921,664 @@ int zone_sous(float x, float y) {
     return Z_AUCUNE;
 }
 
+// ---------------------------------------------------------------- les mods : extension « ui » (greffons.h)
+// Ce que les greffons des mods montrent sur l'écran de démarrage, dans l'allure du launcher : leurs pages (dans le
+// panneau, en tiroir à droite ou en fenêtre au milieu), les éléments de l'accueil (barre du haut), leurs raccourcis
+// (au-dessus du bandeau), notifications, avis, questions et le clavier à l'écran. Chaque cible cliquable est une zone
+// (greffons::zone) : souris, manette et toucher comme le reste du launcher. Les toiles (SarUiBuilder.canvas) ne sont
+// pas dessinées ici : leur place reste vide.
+namespace {
+namespace gf = greffons;
+namespace uic = hos::uic;
+constexpr float KU = HAUTEUR / 1080.f;   // une unité de sar_ui.h (image de 1080 lignes) en DIP
+
+uint32_t couleur_ton(uint32_t ton) {
+    switch (ton) {
+    case SAR_UI_TONE_DIM: return GRIS;
+    case SAR_UI_TONE_INFO: return 0x6CC4FF;
+    case SAR_UI_TONE_OK: return VERT;
+    case SAR_UI_TONE_WARN: return AMBRE;
+    case SAR_UI_TONE_ERROR: return 0xFF6060;
+    default: return TEXTE;
+    }
+}
+std::wstring w8(const std::string& s) { return wide(s); }
+
+// ---- textures des greffons : une image Direct2D par texture, refaite quand sa version change
+struct ImageG {
+    ID2D1Bitmap* bm = nullptr;
+    uint64_t version = 0;
+};
+std::map<uint32_t, ImageG> g_images_g;
+ID2D1Bitmap* image_greffon(uint32_t t) {
+    if (!t) return nullptr;
+    ImageG& im = g_images_g[t];
+    int w = 0, h = 0;
+    std::vector<uint8_t> px;
+    if (!gf::texture(t, &im.version, &w, &h, &px)) {
+        rel(im.bm);
+        g_images_g.erase(t);
+        return nullptr;
+    }
+    if (!px.empty()) {   // RGBA à alpha droit → BGRA prémultiplié
+        for (size_t i = 0; i + 3 < px.size(); i += 4) {
+            const unsigned r = px[i], v = px[i + 1], b = px[i + 2], a = px[i + 3];
+            px[i] = (uint8_t)(b * a / 255), px[i + 1] = (uint8_t)(v * a / 255), px[i + 2] = (uint8_t)(r * a / 255);
+        }
+        rel(im.bm);
+        D2D1_BITMAP_PROPERTIES bp = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.f, 96.f);
+        if (FAILED(g_dc->CreateBitmap(D2D1::SizeU((UINT32)w, (UINT32)h), px.data(), (UINT32)w * 4, &bp, &im.bm))) im.bm = nullptr;
+    }
+    return im.bm;
+}
+void images_g_menage() {   // les images des textures détruites
+    std::vector<uint32_t> v;
+    gf::textures_vivantes(&v);
+    for (auto it = g_images_g.begin(); it != g_images_g.end();)
+        if (!std::binary_search(v.begin(), v.end(), it->first)) rel(it->second.bm), it = g_images_g.erase(it);
+        else ++it;
+}
+
+bool a_icone(const uic::Icone& i) { return i.genre == SAR_UI_ICON_TEXTURE || i.genre == SAR_UI_ICON_AVATAR; }
+// une icône de t × t en (x, y) : TEXTURE carrée, AVATAR un disque coloré d'après le nom avec sa première lettre, et la
+// texture par-dessus quand il y en a une. NAMED : le launcher n'a pas de jeu d'icônes nommées, rien n'est dessiné.
+void icone_g(const uic::Icone& i, float x, float y, float t) {
+    if (i.genre == SAR_UI_ICON_TEXTURE) {
+        if (ID2D1Bitmap* bm = image_greffon(i.texture))
+            g_dc->DrawBitmap(bm, D2D1::RectF(x, y, x + t, y + t), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        return;
+    }
+    if (i.genre != SAR_UI_ICON_AVATAR) return;
+    uint32_t hsh = 2166136261u;
+    for (unsigned char c : i.nom) hsh = (hsh ^ c) * 16777619u;
+    static const uint32_t teintes[] = {0x2E8B57, 0x3C6FD8, 0xB0456B, 0xC7822B, 0x7A4FC2, 0x2A9BA8};
+    rond(x + t / 2, y + t / 2, t / 2, teintes[hsh % 6], 1.f, true);
+    if (!i.nom.empty()) {
+        size_t n = 1;
+        while (n < i.nom.size() && ((unsigned char)i.nom[n] & 0xC0) == 0x80) n++;
+        texte(w8(i.nom.substr(0, n)), F_GRAS, x + t / 2, y + t / 2 - 8, BLANC, 1.f, 0.f, 1);
+    }
+    if (ID2D1Bitmap* bm = image_greffon(i.texture)) {
+#ifdef _WIN32
+        // ronde : un pinceau de l'image, qui remplit le disque
+        ID2D1BitmapBrush* br = nullptr;
+        if (SUCCEEDED(g_dc->CreateBitmapBrush(bm, nullptr, nullptr, &br))) {
+            const D2D1_SIZE_F s = bm->GetSize();
+            br->SetTransform(D2D1::Matrix3x2F::Scale(t / s.width, t / s.height) * D2D1::Matrix3x2F::Translation(x, y));
+            g_dc->FillEllipse(D2D1::Ellipse(D2D1::Point2F(x + t / 2, y + t / 2), t / 2, t / 2), br);
+            rel(br);
+        }
+#else
+        const float m = t * 0.15f;
+        g_dc->DrawBitmap(bm, D2D1::RectF(x + m, y + m, x + t - m, y + t - m), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+#endif
+    }
+}
+// une pastille : un compte (99+ au-delà de 99) ou un point ; rend sa largeur
+float pastille(int badge, float x, float y, uint32_t c = VERT) {
+    if (badge == SAR_UI_BADGE_DOT) {
+        rond(x + 4, y + 8, 3.5f, c, 1.f, true);
+        return 10;
+    }
+    if (badge <= 0) return 0;
+    const std::wstring s = badge > 99 ? L"99+" : std::to_wstring(badge);
+    const float w = std::max(16.f, largeur_texte(mise(s, F_PETIT)) + 10);
+    arrondi(x, y + 1, x + w, y + 15, 7, c, 0.9f, true);
+    texte(s, F_PETIT, x + w / 2, y + 1, NOIR, 1.f, 0.f, 1);
+    return w + 4;
+}
+
+// ---- une surface (page, tiroir, fenêtre) : ses descripteurs l'un sous l'autre dans [x0, x1], défilés et coupés
+constexpr float H_LIGNE = 34;
+float hauteur_texte_l(const std::string& s, Fmt f, float l) { return s.empty() ? 0.f : hauteur_texte(mise(w8(s), f, l, 0.f, true)); }
+
+float hauteur_desc(const uic::Surface& s, const uic::Desc& d, float l) {
+    switch (d.g) {
+    case uic::D_SECTION: return 30;
+    case uic::D_TITRE: return hauteur_texte_l(d.label, F_PANNEAU, l) + 10;
+    case uic::D_TEXTE: return hauteur_texte_l(d.label, F_CORPS, l) + 8;
+    case uic::D_OCCUPE: return 28;
+    case uic::D_ESPACE: return d.hauteur * KU;
+    case uic::D_IMAGE:
+    case uic::D_TOILE: {
+        const float w = d.part > 0 ? d.part * KU : l;
+        return d.hauteur * KU * (w > l ? l / w : 1.f) + 6;
+    }
+    case uic::D_PROGRES: return 32;
+    case uic::D_LISTE_VIDE: return 28;
+    case uic::D_DOCUMENT: {
+        float h = 0;
+        for (const uic::Bloc& b : uic::blocs_de(uic::doc_de(s, d.id)))
+            h += hauteur_texte_l(b.genre == 2 ? "\xE2\x80\xA2 " + b.t : b.t, b.genre == 1 ? F_GRAS : F_CORPS, b.genre == 2 ? l - 14 : l) + (b.genre == 1 ? 10 : 6);
+        return h;
+    }
+    case uic::D_BOUTON: return 38;
+    case uic::D_CARTE: return std::max(56.f, 30 + hauteur_texte_l(d.sous, F_PETIT, l - (a_icone(d.icone) ? 64 : 24)) + 10);
+    case uic::D_ELEMENT: return d.sous.empty() ? 48 : 62;
+    default: return H_LIGNE;   // lignes : bascule, choix, plage, saisie, action
+    }
+}
+
+// sélecteur ‹ valeur › dans [x0, x1] : deux zones (‹ et ›), navigables à la manette comme ceux du launcher
+void selecteur_g(float x0, float x1, float y, const std::wstring& v, int zg, int zd, bool actif, bool choisi) {
+    const float h = 26;
+    rect(x0, y, x1, y + h, NOIR, 0.65f);
+    cadre(x0, y, x1, y + h, VERT, !actif ? 0.14f : choisi ? 0.8f : 0.32f);
+    if (actif && zg != Z_AUCUNE) {
+        texte(L"‹", F_VALEUR, x0 + 12, y + 1, survol(zg) ? BLANC : VERT, 1.f, 0.f, 1);
+        texte(L"›", F_VALEUR, x1 - 12, y + 1, survol(zd) ? BLANC : VERT, 1.f, 0.f, 1);
+        zone(D2D1::RectF(x0, y, (x0 + x1) / 2, y + h), zg);
+        zone(D2D1::RectF((x0 + x1) / 2, y, x1, y + h), zd);
+        g_sels.push_back({zg, zd, Z_AUCUNE});
+    }
+    texte(v, F_VALEUR, (x0 + x1) / 2, y + 3, actif ? BLANC : GRIS, 1.f, 0.f, 1, x1 - x0 - 50);
+}
+
+// la zone d'une cible, coupée à la partie visible [vy0, vy1] (rien quand elle n'y est pas)
+int zone_g(int c, int si, int a, int b, D2D1_RECT_F r, float vy0, float vy1) {
+    if (r.bottom <= vy0 || r.top >= vy1) return Z_AUCUNE;
+    const int z = gf::zone(c, si, a, b);
+    r.top = std::max(r.top, vy0), r.bottom = std::min(r.bottom, vy1);
+    zone(r, z);
+    return z;
+}
+
+// la cible choisie (souris ou manette) est-elle dans cette surface, sur ce descripteur ?
+bool choisi_g(int si, int i) {
+    int c, s, a, b;
+    return gf::cible(g.zone_survol, &c, &s, &a, &b) && s == si && a == i && c != gf::C_NAV && c != gf::C_TOUCHE && c != gf::C_REPONSE;
+}
+
+void dessiner_desc(uic::Surface& s, int si, int i, float x0, float y, float x1, float vy0, float vy1) {
+    uic::Desc& d = s.descs[i];
+    const float l = x1 - x0, h = hauteur_desc(s, d, l);
+    const bool inerte = d.inerte, choisi = choisi_g(si, i);
+    const uint32_t ct = inerte ? GRIS : TEXTE;
+    auto ligne_zone = [&](float xa, float xb) { return inerte ? Z_AUCUNE : zone_g(gf::C_DESC, si, i, 0, D2D1::RectF(xa, y, xb, y + h), vy0, vy1); };
+    if (choisi && d.focalisable()) rect(x0 - 8, y, x1 + 8, y + h, VERT, 0.07f);
+    switch (d.g) {
+    case uic::D_SECTION:
+        texte(w8(d.label), F_PETIT, x0, y + 8, VERT, 1.f, 2.f, 0, l);
+        ligne(x0, y + 26, x1, y + 26, VERT, 0.2f);
+        break;
+    case uic::D_TITRE: texte_lignes(w8(d.label), F_PANNEAU, x0, y + 4, l, BLANC); break;
+    case uic::D_TEXTE: texte_lignes(w8(d.label), F_CORPS, x0, y + 2, l, d.ton ? couleur_ton(d.ton) : TEXTE); break;
+    case uic::D_LISTE_VIDE: texte(w8(d.label), F_CORPS, x0, y + 6, GRIS, 1.f, 0.f, 0, l); break;
+    case uic::D_OCCUPE: {
+        const float t = (GetTickCount64() % 100000) / 1000.f;
+        for (int k = 0; k < 3; k++) rond(x0 + 6 + k * 10, y + 14, 3, VERT, 0.35f + 0.65f * (std::fmod(t * 2 - k * 0.25f, 1.f) < 0.5f), true);
+        texte(w8(d.label), F_CORPS, x0 + 40, y + 6, TEXTE, 1.f, 0.f, 0, l - 40);
+        break;
+    }
+    case uic::D_IMAGE:
+    case uic::D_TOILE: {
+        float w = d.part > 0 ? d.part * KU : l, hh = d.hauteur * KU;
+        if (w > l) hh *= l / w, w = l;
+        if (d.g == uic::D_TOILE) cadre(x0, y, x0 + w, y + hh, VERT, 0.12f);   // une toile : sa place, vide ici
+        else if (ID2D1Bitmap* bm = image_greffon(d.texture))
+            g_dc->DrawBitmap(bm, D2D1::RectF(x0, y, x0 + w, y + hh), 1.f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        break;
+    }
+    case uic::D_PROGRES: {
+        const float bx0 = x0 + std::min(220.f, l * 0.42f), bx1 = x1 - 70;
+        texte(w8(d.label), F_CORPS, x0, y + 7, TEXTE, 1.f, 0.f, 0, bx0 - x0 - 10);
+        rect(bx0, y + 12, bx1, y + 20, NOIR, 0.7f);
+        cadre(bx0, y + 12, bx1, y + 20, VERT, 0.3f);
+        const uint32_t c = d.ton ? couleur_ton(d.ton) : VERT;
+        if (d.part >= 0) {
+            rect(bx0 + 1, y + 13, bx0 + 1 + (bx1 - bx0 - 2) * std::clamp(d.part, 0.f, 1.f), y + 19, c, 0.9f);
+        } else {   // fin inconnue : un segment qui va et vient
+            const float t = std::fmod((GetTickCount64() % 100000) / 1000.f, 1.6f) / 1.6f, sw = (bx1 - bx0) * 0.25f;
+            const float sx = bx0 + (bx1 - bx0 - sw) * (t < 0.5f ? t * 2 : 2 - t * 2);
+            rect(sx, y + 13, sx + sw, y + 19, c, 0.9f);
+        }
+        texte(w8(d.valeur), F_PETIT, x1, y + 9, GRIS, 1.f, 0.f, 2, 66);
+        break;
+    }
+    case uic::D_DOCUMENT: {
+        float yy = y;
+        for (const uic::Bloc& b : uic::blocs_de(uic::doc_de(s, d.id))) {
+            if (b.genre == 1) yy += 4 + texte_lignes(w8(b.t), F_GRAS, x0, yy + 4, l, VERT) + 6;
+            else if (b.genre == 2) {
+                texte(L"•", F_CORPS, x0 + 2, yy, VERT);
+                yy += texte_lignes(w8(b.t), F_CORPS, x0 + 14, yy, l - 14, TEXTE) + 6;
+            } else yy += texte_lignes(w8(b.t), F_CORPS, x0, yy, l, TEXTE) + 6;
+        }
+        break;
+    }
+    case uic::D_BASCULE:
+    case uic::D_CHOIX:
+    case uic::D_PLAGE: {
+        texte(w8(d.label), F_CORPS, x0, y + 9, ct, 1.f, 0.3f, 0, l * 0.5f);
+        const float sx0 = x1 - std::min(240.f, l * 0.48f);
+        const std::wstring v = d.g == uic::D_BASCULE ? w8(d.courant ? uic::T("On", "Oui") : uic::T("Off", "Non")) : w8(d.valeur);
+        const int zg = inerte ? Z_AUCUNE : zone_g(gf::C_GAUCHE, si, i, 0, D2D1::RectF(sx0, y + 4, (sx0 + x1) / 2, y + 30), vy0, vy1);
+        const int zd = inerte ? Z_AUCUNE : zone_g(gf::C_DROITE, si, i, 0, D2D1::RectF((sx0 + x1) / 2, y + 4, x1, y + 30), vy0, vy1);
+        // (zone_g a déjà déclaré les deux moitiés ; selecteur_g les reprend pour la manette et le survol)
+        if (zg != Z_AUCUNE && zd != Z_AUCUNE) g_zones.resize(g_zones.size() - 2);
+        selecteur_g(sx0, x1, y + 4, v, zg, zd, !inerte && zg != Z_AUCUNE && zd != Z_AUCUNE, choisi);
+        if (d.g == uic::D_PLAGE) rect(sx0 + 1, y + 29, sx0 + 1 + (x1 - sx0 - 2) * std::clamp(d.part, 0.f, 1.f), y + 31, VERT, 0.6f);
+        break;
+    }
+    case uic::D_SAISIE: {
+        texte(w8(d.label), F_CORPS, x0, y + 9, ct, 1.f, 0.3f, 0, l * 0.45f);
+        const float bx0 = x1 - std::min(280.f, l * 0.52f);
+        const bool edite = uic::g_saisie && s.etat.focus == d.id;
+        std::string v = edite ? uic::g_saisie_tampon : d.valeur;
+        if (d.drapeaux & SAR_INPUT_PASSWORD) {
+            const int n = uic::caracteres(v);
+            v.clear();
+            for (int k = 0; k < n; k++) v += "\xE2\x80\xA2";
+        }
+        rect(bx0, y + 4, x1, y + 30, NOIR, 0.7f);
+        cadre(bx0, y + 4, x1, y + 30, VERT, edite ? 0.95f : choisi ? 0.75f : 0.3f);
+        if (v.empty()) texte(w8(d.sous), F_VALEUR, bx0 + 8, y + 7, GRIS, 0.8f, 0.f, 0, x1 - bx0 - 16);
+        else texte(w8(v), F_VALEUR, bx0 + 8, y + 7, BLANC, 1.f, 0.f, 0, x1 - bx0 - 16);
+        ligne_zone(x0, x1);
+        break;
+    }
+    case uic::D_ACTION:
+        texte(w8(d.label), F_CORPS, x0, y + 9, ct, 1.f, 0.3f, 0, l * 0.55f);
+        if (!d.valeur.empty()) texte(w8(d.valeur), F_PETIT, x1 - 16, y + 11, GRIS, 1.f, 0.f, 2, l * 0.42f);
+        texte(L"›", F_VALEUR, x1 - 2, y + 7, inerte ? GRIS : VERT, 1.f, 0.f, 2);
+        ligne_zone(x0, x1);
+        break;
+    case uic::D_BOUTON: {
+        const float bw = std::min(l, std::max(160.f, largeur_texte(mise(w8(d.label), F_PETIT, 2000.f, 2.f)) + 48));
+        const float bx1 = x0 + bw;
+        const bool sv = !inerte && choisi;
+        const uint32_t c = d.style == SAR_UI_BUTTON_DANGER ? 0xFF6060 : VERT;
+        if (d.style == SAR_UI_BUTTON_PRIMARY) rect(x0, y + 4, bx1, y + 32, VERT_FONCE, sv ? 0.9f : 0.6f);
+        else rect(x0, y + 4, bx1, y + 32, sv ? c : NOIR, sv ? 0.16f : 0.5f);
+        cadre(x0, y + 4, bx1, y + 32, c, inerte ? 0.18f : sv ? 0.95f : 0.55f);
+        texte(w8(d.label), F_PETIT, (x0 + bx1) / 2, y + 10, inerte ? GRIS : d.style == SAR_UI_BUTTON_PRIMARY || sv ? BLANC : c, 1.f, 2.f, 1, bw - 12);
+        if (!inerte) zone_g(gf::C_DESC, si, i, 0, D2D1::RectF(x0, y + 4, bx1, y + 32), vy0, vy1);
+        break;
+    }
+    case uic::D_CARTE: {
+        rect(x0, y + 2, x1, y + h - 4, NOIR, 0.5f);
+        cadre(x0, y + 2, x1, y + h - 4, VERT, choisi ? 0.75f : 0.2f);
+        rect(x0, y + 2, x0 + 3, y + h - 4, d.ton ? couleur_ton(d.ton) : VERT, 0.9f);
+        float tx = x0 + 14;
+        if (a_icone(d.icone)) icone_g(d.icone, tx, y + 10, 36), tx += 48;
+        texte(w8(d.label), F_GRAS, tx, y + 9, inerte ? GRIS : BLANC, 1.f, 0.f, 0, x1 - tx - 10);
+        texte_lignes(w8(d.sous), F_PETIT, tx, y + 29, x1 - tx - 10, GRIS);
+        ligne_zone(x0, x1);
+        break;
+    }
+    case uic::D_ELEMENT: {
+        // les actions à droite : une zone chacune ; la ligne elle-même, à gauche
+        float ax = x1;
+        std::vector<std::pair<float, float>> boites;
+        for (int k = (int)d.noms.size() - 1; k >= 0; k--) {
+            const float bw = std::max(64.f, largeur_texte(mise(w8(d.noms[k]), F_PETIT, 2000.f, 1.f)) + 22);
+            boites.insert(boites.begin(), {ax - bw, ax});
+            ax -= bw + 6;
+        }
+        const bool ligne_choisie = choisi && s.etat.sous_focus == 0;
+        rect(x0, y + 2, ax - 2, y + h - 4, NOIR, 0.45f);
+        cadre(x0, y + 2, ax - 2, y + h - 4, VERT, ligne_choisie ? 0.75f : 0.16f);
+        float tx = x0 + 10;
+        if (a_icone(d.icone)) icone_g(d.icone, tx, y + (h - 6 - 30) / 2, 30), tx += 40;
+        const float tw = texte(w8(d.label), F_GRAS, tx, y + 7, inerte ? GRIS : BLANC, 1.f, 0.f, 0, ax - tx - 60);
+        pastille(d.badge, tx + tw + 6, y + 7, d.ton ? couleur_ton(d.ton) : VERT);
+        texte(w8(d.detail), F_PETIT, tx, y + 26, GRIS, 1.f, 0.f, 0, ax - tx - 12);
+        if (!d.sous.empty()) texte(w8(d.sous), F_PETIT, tx, y + 41, d.ton ? couleur_ton(d.ton) : GRIS, 1.f, 0.f, 0, ax - tx - 12);
+        if (!inerte) zone_g(gf::C_DESC, si, i, 0, D2D1::RectF(x0, y + 2, ax - 2, y + h - 4), vy0, vy1);
+        for (int k = 0; k < (int)boites.size(); k++) {
+            const float b0 = boites[k].first, b1 = boites[k].second, by = y + (h - 4 - 26) / 2;
+            const int z = inerte ? Z_AUCUNE : zone_g(gf::C_ACTION, si, i, k, D2D1::RectF(b0, by, b1, by + 26), vy0, vy1);
+            const bool sv = z != Z_AUCUNE && survol(z);
+            rect(b0, by, b1, by + 26, sv ? VERT : NOIR, sv ? 0.16f : 0.5f);
+            cadre(b0, by, b1, by + 26, VERT, inerte ? 0.18f : sv ? 0.95f : 0.5f);
+            texte(w8(d.noms[k]), F_PETIT, (b0 + b1) / 2, by + 6, inerte ? GRIS : sv ? BLANC : VERT, 1.f, 1.f, 1, b1 - b0 - 8);
+        }
+        break;
+    }
+    default: break;
+    }
+}
+
+// la surface dans [x0, y0, x1, y1] ; aide : la description de la ligne choisie (l'infobulle)
+void dessiner_surface_g(uic::Surface& s, int si, float x0, float y0, float x1, float y1, std::string* aide) {
+    // barre latérale (page à barre latérale, en présentation PAGE) : ses entrées à gauche
+    if (!s.nav_ids.empty() && s.present == SAR_UI_PRESENT_PAGE) {
+        const float nw = std::min(170.f, (x1 - x0) * 0.32f);
+        float y = y0;
+        for (int k = 0; k < (int)s.nav_ids.size() && y + 30 <= y1; k++, y += 32) {
+            const bool sel = s.nav_ids[k] == s.etat.nav;
+            const int z = gf::zone(gf::C_NAV, si, k);
+            zone(D2D1::RectF(x0, y, x0 + nw, y + 28), z);
+            const bool sv = survol(z);
+            if (sel || sv) rect(x0, y, x0 + nw, y + 28, VERT, sel ? 0.14f : 0.07f);
+            if (sel) rect(x0, y, x0 + 3, y + 28, VERT, 1.f);
+            texte(w8(s.nav_labels[k]), F_CORPS, x0 + 12, y + 6, sel ? BLANC : sv ? TEXTE : GRIS, 1.f, 0.3f, 0, nw - 18);
+        }
+        ligne(x0 + nw + 8, y0, x0 + nw + 8, y1, VERT, 0.16f);
+        x0 += nw + 22;
+    }
+    const float l = x1 - x0;
+    std::vector<float> hs(s.descs.size());
+    float total = 0;
+    for (size_t i = 0; i < s.descs.size(); i++) total += hs[i] = hauteur_desc(s, s.descs[i], l) + 4;
+    // la ligne choisie à la manette devient visible quand elle change ; entre-temps la molette et le stick droit
+    // défilent librement
+    const float vis = y1 - y0;
+    if (g.pad_nav && !s.etat.focus.empty() && s.etat.focus != s.etat.focus_vu) {
+        s.etat.focus_vu = s.etat.focus;
+        float fy = 0;
+        for (size_t i = 0; i < s.descs.size(); fy += hs[i], i++)
+            if (s.descs[i].id == s.etat.focus && s.descs[i].focalisable()) {
+                if (fy < s.etat.defil) s.etat.defil = fy;
+                if (fy + hs[i] > s.etat.defil + vis) s.etat.defil = fy + hs[i] - vis;
+                break;
+            }
+    }
+    s.etat.defil = std::clamp(s.etat.defil, 0.f, std::max(0.f, total - vis));
+    g_dc->PushAxisAlignedClip(D2D1::RectF(x0 - 10, y0, x1 + 10, y1), D2D1_ANTIALIAS_MODE_ALIASED);
+    float y = y0 - s.etat.defil;
+    for (size_t i = 0; i < s.descs.size(); y += hs[i], i++) {
+        if (y + hs[i] < y0 || y > y1) continue;
+        dessiner_desc(s, si, (int)i, x0, y, x1, y0, y1);
+        if (aide && choisi_g(si, (int)i)) *aide = s.descs[i].aide;
+    }
+    g_dc->PopAxisAlignedClip();
+    if (total > vis) {   // la barre de défilement
+        const float bh = vis * vis / total, by = y0 + (vis - bh) * (s.etat.defil / (total - vis));
+        rect(x1 + 6, by, x1 + 8, by + bh, VERT, 0.45f);
+    }
+}
+
+// en-tête d'un tiroir ou d'une fenêtre : icône, titre, sous-titre à droite, fermer, un trait
+void entete_g(const uic::Surface& s, int si, float x0, float y0, float x1) {
+    float tx = x0 + 22;
+    uic::Icone ic;
+    {
+        std::lock_guard<std::mutex> lk(uic::g_mx);
+        auto it = uic::g_gr[s.g].pages.find(s.page);
+        if (it != uic::g_gr[s.g].pages.end()) ic = it->second.icone;
+    }
+    if (a_icone(ic)) icone_g(ic, tx, y0 + 14, 24), tx += 32;
+    texte(w8(s.titre), F_PANNEAU, tx, y0 + 18, VERT, 1.f, 2.f, 0, x1 - tx - 160);
+    if (!s.sous.empty()) texte(w8(s.sous), F_PETIT, x1 - 48, y0 + 21, GRIS, 1.f, 0.f, 2, 150);
+    const float x = x1 - 40, y = y0 + 14;
+    const int z = gf::zone(gf::C_FERMER, si, 0);
+    zone(D2D1::RectF(x, y, x + 26, y + 26), z);
+    const uint32_t c = survol(z) ? BLANC : GRIS;
+    ligne(x + 8, y + 8, x + 18, y + 18, c, 1.f, 1.2f);
+    ligne(x + 18, y + 8, x + 8, y + 18, c, 1.f, 1.2f);
+    ligne(x0 + 22, y0 + 46, x1 - 22, y0 + 46, VERT, 0.18f);
+}
+void aide_g(const std::string& aide, float x0, float y, float x1) {
+    if (!aide.empty()) texte_lignes(w8(aide), F_PETIT, x0, y, x1 - x0, GRIS);
+}
+
+// zones de l'image : la manette garde son choix sur l'une d'elles (une fenêtre qui s'ouvre prend la sélection)
+bool zone_dans_image(int z) {
+    for (const ZoneR& r : g_zones)
+        if (r.id == z) return true;
+    return false;
+}
+void choix_par_defaut(int z) {
+    if (g.pad_nav && z != Z_AUCUNE && !zone_dans_image(g.zone_survol)) g.zone_survol = z;
+}
+int premiere_zone_g() {
+    for (const ZoneR& r : g_zones)
+        if (r.id >= Z_GREFFON0 && r.id <= Z_GREFFON_FIN) return r.id;
+    return Z_AUCUNE;
+}
+
+// page d'un mod (présentation PAGE) : à la place du panneau du launcher
+void page_greffon() {
+    uic::Surface* s = gf::page();
+    if (!s) return;
+    rect(PX0, PY0, PX1, PY1, 0x010402, 0.86f);
+    cadre(PX0, PY0, PX1, PY1, VERT, 0.16f);
+    equerres(PX0 - 1, PY0 - 1, PX1 + 1, PY1 + 1, 18, VERT, 0.9f);
+    entete_g(*s, gf::S_PAGE, PX0, PY0, PX1);
+    std::string aide;
+    dessiner_surface_g(*s, gf::S_PAGE, PX0 + 24, PY0 + 56, PX1 - 24, PY1 - 40, &aide);
+    aide_g(aide, PX0 + 24, PY1 - 34, PX1 - 24);
+}
+
+// tiroir (à droite) ou fenêtre (au milieu) : par-dessus tout, seules ses zones restent
+void dessus_greffon() {
+    uic::Surface* s = gf::dessus();
+    if (!s) return;
+    g_zones.clear();
+    g_sels.clear();
+    g_onglets.clear();
+    rect(0, 0, LARGEUR, HAUTEUR, NOIR, 0.55f);
+    std::string aide;
+    if (s->present == SAR_UI_PRESENT_DRAWER) {
+        const float x0 = LARGEUR - 760 * KU - 14, x1 = LARGEUR - 14, y0 = 44, y1 = 560;
+        rect(x0, y0, x1, y1, 0x010402, 0.97f);
+        cadre(x0, y0, x1, y1, VERT, 0.3f);
+        equerres(x0 - 1, y0 - 1, x1 + 1, y1 + 1, 18, VERT, 0.9f);
+        entete_g(*s, gf::S_DESSUS, x0, y0, x1);
+        dessiner_surface_g(*s, gf::S_DESSUS, x0 + 22, y0 + 56, x1 - 22, y1 - 40, &aide);
+        aide_g(aide, x0 + 22, y1 - 34, x1 - 22);
+    } else {   // fenêtre surgissante : aussi haute que son contenu, 85 % de l'image au plus
+        const float w = std::min(720 * KU + 44, LARGEUR - 40), l = w - 44;
+        float total = 0;
+        for (const uic::Desc& d : s->descs) total += hauteur_desc(*s, d, l) + 4;
+        const float h = std::clamp(total + 56 + 44, 160.f, HAUTEUR * 0.85f);
+        const float x0 = (LARGEUR - w) / 2, x1 = x0 + w, y0 = (HAUTEUR - h) / 2, y1 = y0 + h;
+        rect(x0, y0, x1, y1, 0x010402, 0.97f);
+        cadre(x0, y0, x1, y1, VERT, 0.3f);
+        equerres(x0 - 1, y0 - 1, x1 + 1, y1 + 1, 18, VERT, 0.9f);
+        entete_g(*s, gf::S_DESSUS, x0, y0, x1);
+        dessiner_surface_g(*s, gf::S_DESSUS, x0 + 22, y0 + 56, x1 - 22, y1 - 40, &aide);
+        aide_g(aide, x0 + 22, y1 - 34, x1 - 22);
+    }
+    choix_par_defaut(premiere_zone_g());
+}
+
+// une question (de la file, ou du build d'une surface) : au milieu, seules ses réponses et Annuler
+void question_g(const std::string& titre, const std::string& texte_q, const std::vector<std::string>& reponses, uint32_t style, int si) {
+    g_zones.clear();
+    g_sels.clear();
+    g_onglets.clear();
+    rect(0, 0, LARGEUR, HAUTEUR, NOIR, 0.62f);
+    const float w = 480, x0 = (LARGEUR - w) / 2, x1 = x0 + w;
+    const float ht = std::min(hauteur_texte_l(texte_q, F_CORPS, w - 56), 260.f);
+    const int n = (int)reponses.size() + 1;
+    const float h = 60 + ht + 16 + n * 36 + 14, y0 = (HAUTEUR - h) / 2, y1 = y0 + h;
+    rect(x0, y0, x1, y1, 0x010402, 0.97f);
+    cadre(x0, y0, x1, y1, VERT, 0.3f);
+    equerres(x0 - 1, y0 - 1, x1 + 1, y1 + 1, 18, VERT, 0.9f);
+    texte(w8(titre), F_PANNEAU, x0 + 28, y0 + 20, VERT, 1.f, 2.f, 0, w - 56);
+    ligne(x0 + 28, y0 + 44, x1 - 28, y0 + 44, VERT, 0.18f);
+    texte_lignes(w8(texte_q), F_CORPS, x0 + 28, y0 + 56, w - 56, TEXTE);
+    float y = y0 + 60 + ht + 16;
+    int annuler = Z_AUCUNE;
+    for (int k = 0; k < n; k++, y += 36) {
+        const bool dernier = k == n - 1;
+        const int z = gf::zone(gf::C_REPONSE, si, k);
+        const std::wstring t = dernier ? w8(uic::T("Cancel", "Annuler")) : w8(reponses[k]);
+        if (!dernier && k == 0 && style == SAR_UI_BUTTON_PRIMARY) rect(x0 + 28, y, x1 - 28, y + 30, VERT_FONCE, 0.5f);
+        if (!dernier && k == 0 && style == SAR_UI_BUTTON_DANGER) rect(x0 + 28, y, x1 - 28, y + 30, 0xFF6060, 0.25f);
+        bouton_contour(x0 + 28, y, x1 - 28, y + 30, t.c_str(), z);
+        if (dernier) annuler = z;
+    }
+    choix_par_defaut(annuler);   // le focus commence sur Annuler (sar_ui.h)
+}
+void questions_greffons() {
+    uic::QuestionR q;
+    if (gf::question(&q)) return question_g(q.titre, q.texte, q.reponses, q.style, gf::S_FILE);
+    uic::Surface* s = gf::dessus();
+    int si = gf::S_DESSUS;
+    if (!s) s = gf::page(), si = gf::S_PAGE;
+    if (s && s->etat.question) question_g(s->etat.q_titre, s->etat.q_texte, s->etat.q_reponses, s->etat.q_style, si);
+}
+
+// le clavier à l'écran, en bas, tant qu'une ligne de texte d'un mod est saisie : une zone par touche
+void clavier_greffon() {
+    if (!uic::g_saisie) return;
+    uic::Surface* s = gf::dessus();
+    int si = gf::S_DESSUS;
+    if (!s) s = gf::page(), si = gf::S_PAGE;
+    if (!s) return;
+    const int f = uic::index_focus(*s);
+    if (f < 0) return;
+    const uic::Desc& d = s->descs[f];
+    g_zones.clear();
+    g_sels.clear();
+    g_onglets.clear();
+    const auto t = uic::touches_de(d.drapeaux);
+    const float w = std::min(LARGEUR - 40, 600.f), ht = 30, ec = 5, bord = 14, hc = 44;
+    const float h = bord + hc + (float)t.size() * (ht + ec) + bord;
+    const float x0 = (LARGEUR - w) / 2, x1 = x0 + w, y1 = HAUTEUR - 12, y0 = y1 - h;
+    rect(0, 0, LARGEUR, y0, NOIR, 0.35f);
+    rect(x0, y0, x1, y1, 0x010402, 0.97f);
+    cadre(x0, y0, x1, y1, VERT, 0.3f);
+    equerres(x0 - 1, y0 - 1, x1 + 1, y1 + 1, 14, VERT, 0.9f);
+    // la ligne, le texte saisi et son curseur, la règle et le compte
+    std::wstring compte = std::to_wstring(uic::caracteres(uic::g_saisie_tampon)) + L" / " + std::to_wstring(d.courant);
+    if (!d.aide.empty()) compte = w8(d.aide) + L"   " + compte;
+    texte(w8(d.label), F_GRAS, x0 + bord, y0 + bord - 2, VERT, 1.f, 0.f, 0, w * 0.4f);
+    texte(compte, F_PETIT, x1 - bord, y0 + bord, uic::caracteres(uic::g_saisie_tampon) < d.badge ? AMBRE : GRIS, 1.f, 0.f, 2, w * 0.55f);
+    std::string vu = uic::g_saisie_tampon;
+    if (d.drapeaux & SAR_INPUT_PASSWORD) {
+        vu.clear();
+        for (int k = uic::caracteres(uic::g_saisie_tampon); k > 0; k--) vu += "\xE2\x80\xA2";
+    }
+    const float cy0 = y0 + bord + 18, cy1 = y0 + bord + hc - 2;
+    rect(x0 + bord, cy0, x1 - bord, cy1, NOIR, 0.9f);
+    cadre(x0 + bord, cy0, x1 - bord, cy1, VERT, 0.9f);
+    float tw = 0;
+    if (vu.empty() && !d.sous.empty()) texte(w8(d.sous), F_VALEUR, x0 + bord + 8, cy0 + 3, GRIS, 0.8f);
+    else tw = texte(w8(vu), F_VALEUR, x0 + bord + 8, cy0 + 3, BLANC, 1.f, 0.f, 0, w - 2 * bord - 20);
+    if (GetTickCount64() % 1000 < 600) ligne(x0 + bord + 10 + tw, cy0 + 4, x0 + bord + 10 + tw, cy1 - 4, VERT, 1.f, 1.2f);
+    // les touches
+    float y = y0 + bord + hc + ec;
+    const float lw = w - 2 * bord;
+    int choisie = Z_AUCUNE;
+    for (int ly = 0; ly < (int)t.size(); ly++, y += ht + ec) {
+        float total = 0;
+        for (const uic::Touche& k : t[ly]) total += k.poids;
+        const float u = std::min((lw + ec) / 10.f, (lw + ec) / total);
+        float x = x0 + (w - u * total + ec) / 2;
+        for (int lx = 0; lx < (int)t[ly].size(); lx++) {
+            const uic::Touche& k = t[ly][lx];
+            const float kx1 = x + u * k.poids - ec;
+            const int z = gf::zone(gf::C_TOUCHE, si, lx, ly);
+            zone(D2D1::RectF(x, y, kx1, y + ht), z);
+            if (lx == uic::g_clavier_x && ly == uic::g_clavier_y) choisie = z;
+            const bool sv = survol(z);
+            const bool actif = (k.genre == uic::TG_MAJ && uic::g_clavier_maj) ||
+                               (k.genre == uic::TG_OK && uic::caracteres(uic::g_saisie_tampon) >= d.badge);
+            rect(x, y, kx1, y + ht, sv ? VERT : actif ? VERT_FONCE : NOIR, sv ? 0.3f : actif ? 0.5f : 0.6f);
+            cadre(x, y, kx1, y + ht, VERT, sv ? 0.95f : 0.35f);
+            const bool eteint = k.genre == uic::TG_OK && !actif;
+            texte(w8(k.t), k.genre == uic::TG_CAR ? F_VALEUR : F_PETIT, (x + kx1) / 2, y + (k.genre == uic::TG_CAR ? 6 : 8),
+                  eteint ? GRIS : sv ? BLANC : TEXTE, 1.f, 0.f, 1, kx1 - x - 4);
+            x += u * k.poids;
+        }
+    }
+    choix_par_defaut(choisie);
+}
+
+// éléments de l'accueil dans la barre du haut (DOCK, CARD, SIDEBAR) ; raccourcis (SHORTCUT) au-dessus du bandeau
+void accueil_greffons() {
+    if (g.jeu_lance) return;
+    const auto v = gf::accueil();
+    float x = 440;
+    for (const gf::Element& e : v) {
+        if (e.r.genre == SAR_UI_HOME_SHORTCUT) continue;
+        const bool inactif = e.r.drapeaux & SAR_UI_DISABLED;
+        const float tw = std::min(160.f, largeur_texte(mise(w8(e.titre), F_PETIT, 160.f, 1.f)));
+        float w = tw + 18 + (a_icone(e.r.icone) ? 20 : 0) + (e.r.badge ? 22 : 0);
+        if (x + w > 800) break;   // la mise à jour, les langues et les boutons de la fenêtre gardent leur place
+        const int z = inactif ? Z_AUCUNE : gf::zone(gf::C_ACCUEIL, gf::S_AUCUNE, e.i);
+        const bool sv = z != Z_AUCUNE && survol(z);
+        rect(x, 8, x + w, 32, sv ? VERT : NOIR, sv ? 0.16f : 0.45f);
+        cadre(x, 8, x + w, 32, VERT, inactif ? 0.14f : sv ? 0.9f : 0.35f);
+        float tx = x + 9;
+        if (a_icone(e.r.icone)) icone_g(e.r.icone, tx, 12, 16), tx += 20;
+        texte(w8(e.titre), F_PETIT, tx, 13, inactif ? GRIS : sv ? BLANC : VERT, 1.f, 1.f, 0, 160.f);
+        if (e.r.badge) pastille(e.r.badge, tx + tw + 4, 12, e.r.ton ? couleur_ton(e.r.ton) : VERT);
+        if (z != Z_AUCUNE) zone(D2D1::RectF(x, 8, x + w, 32), z);
+        x += w + 8;
+    }
+    // raccourcis : seulement sur l'accueil (rien d'ouvert par-dessus)
+    if (g.page != Page::Aucune || gf::dessus()) return;
+    const bool manette = manettes().nb > 0;
+    float rx = PX1;
+    bool pris[3] = {};
+    for (const gf::Element& e : v) {
+        if (e.r.genre != SAR_UI_HOME_SHORTCUT) continue;
+        const bool inactif = e.r.drapeaux & SAR_UI_DISABLED;
+        // le premier dans l'ordre a le bouton ; les suivants n'ont que le clic
+        std::wstring glyphe;
+        if (e.r.bouton && e.r.bouton < 3 && !pris[e.r.bouton]) {
+            pris[e.r.bouton] = true;
+            glyphe = e.r.bouton == SAR_UI_BUTTON_Y ? (manette ? L"Y" : L"F") : L"X";
+        }
+        const float tw = largeur_texte(mise(w8(e.titre), F_PETIT, 200.f, 1.f));
+        const float w = tw + (glyphe.empty() ? 0 : 24) + (e.r.badge ? 22 : 0) + 8;
+        const float x0 = rx - w;
+        if (x0 < PX0) break;
+        const int z = inactif ? Z_AUCUNE : gf::zone(gf::C_ACCUEIL, gf::S_AUCUNE, e.i);
+        const bool sv = z != Z_AUCUNE && survol(z);
+        float tx = x0 + 4;
+        if (!glyphe.empty()) {
+            arrondi(tx, 548, tx + 17, 564, 3, inactif ? GRIS : VERT, sv ? 1.f : 0.8f, true);
+            texte(glyphe, F_PETIT, tx + 8.5f, 549, NOIR, 1.f, 0.f, 1);
+            tx += 24;
+        }
+        texte(w8(e.titre), F_PETIT, tx, 549, inactif ? GRIS : sv ? BLANC : TEXTE, 1.f, 1.f, 0, 200.f);
+        if (e.r.badge) pastille(e.r.badge, tx + tw + 4, 548, e.r.ton ? couleur_ton(e.r.ton) : VERT);
+        if (z != Z_AUCUNE) zone(D2D1::RectF(x0, 546, rx, 566), z);
+        rx = x0 - 14;
+    }
+}
+
+// notifications des mods, en bas à droite (au-dessus des raccourcis : l'en-tête des pages reste libre) ; l'avis
+// (uih::avis) au milieu en haut
+void notifications_greffons() {
+    const auto v = gf::notifications();
+    const float w = 280, x1 = LARGEUR - 14, x0 = x1 - w;
+    float bas = 540;
+    for (size_t i = v.size(); i-- > 0;) {   // la plus récente en bas
+        const uic::NotifR& n = v[i];
+        const float ht = n.texte.empty() ? 0 : std::min(hauteur_texte_l(n.texte, F_PETIT, w - 30), 48.f) + 4;
+        const float h = 30 + ht + 6, y = bas - h;
+        rect(x0, y, x1, y + h, 0x010402, 0.94f);
+        cadre(x0, y, x1, y + h, VERT, 0.25f);
+        rect(x0, y, x0 + 3, y + h, n.ton ? couleur_ton(n.ton) : VERT, 1.f);
+        texte(w8(n.titre), F_GRAS, x0 + 14, y + 8, BLANC, 1.f, 0.f, 0, w - 60);
+        if (!n.texte.empty()) texte_lignes(w8(n.texte), F_PETIT, x0 + 14, y + 27, w - 30, TEXTE);
+        if (!n.page.empty() || n.activer) {
+            texte(manettes().nb > 0 ? L"View" : L"F2", F_PETIT, x1 - 10, y + 9, GRIS, 1.f, 0.f, 2);
+            const int z = gf::zone(gf::C_NOTIF, gf::S_AUCUNE, (int)i);
+            zone(D2D1::RectF(x0, y, x1, y + h), z);
+            if (survol(z)) cadre(x0, y, x1, y + h, VERT, 0.9f);
+        }
+        bas = y - 6;
+        if (bas < HAUTEUR * 0.4f) break;
+    }
+    const std::wstring a = gf::avis();
+    if (!a.empty()) {
+        const float tw = std::min(620.f, largeur_texte(mise(a, F_CORPS, 620.f)));
+        const float ax0 = (LARGEUR - tw) / 2 - 14, ax1 = (LARGEUR + tw) / 2 + 14;
+        rect(ax0, 40, ax1, 66, 0x010402, 0.95f);
+        cadre(ax0, 40, ax1, 66, AMBRE, 0.6f);
+        texte(a, F_CORPS, LARGEUR / 2, 45, AMBRE, 1.f, 0.f, 1, 620.f);
+    }
+}
+
+// tout ce que les greffons montrent, à sa place dans l'image (dessin_image)
+void greffons_dessus() {
+    images_g_menage();
+    accueil_greffons();
+    dessus_greffon();
+    notifications_greffons();
+    questions_greffons();
+    clavier_greffon();
+}
+}  // namespace
+
 // Question à l'écran (lanceur.cpp, demander) : par-dessus tout, seules ses zones restent cliquables
 void boite_question() {
     const Question& q = g.question;
@@ -1924,8 +2630,11 @@ void dessin_image() {
     else if (g.page == Page::Controles) page_controles();
     else if (g.page == Page::Construction) page_construction(t);
     else if (g.page == Page::Graphismes) page_graphismes();
+    else if (g.page == Page::Mods) page_mods();
+    else if (g.page == Page::Greffon) page_greffon();
     bandeau(t);
     barre_haut();
+    greffons_dessus();   // ce que les mods montrent : accueil, tiroir, fenêtre, notifications, questions, clavier
     if (g.question.active) boite_question();
     cadre(0, 0, LARGEUR, HAUTEUR, VERT, 0.45f);
     if (g.pad_nav)   // sélection à la manette : un cadre autour de la zone choisie (la souris, elle, la survole)
@@ -1938,6 +2647,7 @@ void dessin_image() {
     g_zones_prec.swap(g_zones);
     g_sels_prec.swap(g_sels);
     g_onglets_prec.swap(g_onglets);
+    greffons::image_finie();
     if (hr == D2DERR_RECREATE_TARGET) {
         dessin_redim();
         return;
