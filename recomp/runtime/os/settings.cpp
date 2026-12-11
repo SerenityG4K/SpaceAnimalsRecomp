@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -250,8 +252,16 @@ menu_size = medium
 )";
 
 // Apparu après la 1.2.0 (format d'image Hor+ et champ de vision, 2026-12-10). Sous macOS, le format créé est auto
-// (celui de l'écran) : le port y élargit la vue par défaut ; ailleurs 16:9, le comportement de toujours.
-const char* const kCleFormat = R"(
+// (celui de l'écran) : le port y élargit la vue par défaut ; ailleurs 16:9, le comportement de toujours. Les lignes
+// des clés sont à part (kLigneAspect, kLigneFov) : elles servent aussi à compléter un recomp.ini qui n'a qu'une des
+// deux clés, sans réécrire celle du joueur (load_file).
+#ifdef __APPLE__
+const char* const kLigneAspect = "aspect_ratio = auto\n";
+#else
+const char* const kLigneAspect = "aspect_ratio = 16:9\n";
+#endif
+const char* const kLigneFov = "fov = 100\n";
+const std::string kCleFormat = std::string(R"(
 ; aspect_ratio : format de l'image, auto (celui de l'écran) ou un ratio largeur:hauteur — 16:9, 21:9, 32:9, ou un
 ; autre de 4:3 à 4:1 (43:18 pour un 3440×1440). Plus large que 16:9, la vue s'étend vers les côtés sans se
 ; déformer ; l'interface reste en 16:9 au centre. Réglage lu au lancement. fov : champ de vision vertical en % de
@@ -261,13 +271,7 @@ const char* const kCleFormat = R"(
 ; 4:3 to 4:1 (43:18 for a 3440×1440). Wider than 16:9, the view extends to the sides without stretching; the
 ; interface stays 16:9 centered. Read at launch. fov: vertical field of view in % of the game's own (50 to 200;
 ; 100 = the game's framing; above you see wider, below you zoom in), adjustable while playing (F1 menu).
-)"
-#ifdef __APPLE__
-    "aspect_ratio = auto\n"
-#else
-    "aspect_ratio = 16:9\n"
-#endif
-    "fov = 100\n";
+)") + kLigneAspect + kLigneFov;
 
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
@@ -305,6 +309,33 @@ bool parse_resolution(const std::string& v0, int* out) {
     long n;
     if (!parse_int(v, &n) || (n != 720 && n != 1080 && n != 1440 && n != 2160)) return false;
     *out = (int)n;
+    return true;
+}
+// Ratio « largeur:hauteur » de aspect_ratio (21:9, 43:18…), strict : des chiffres seulement (ni signe ni espace,
+// le test isdigit les écarte avant strtol), un « : » littéral, rien après le second nombre ; chaque nombre de 1 à
+// INT_MAX (strtol surveillé : errno à zéro avant l'appel, ERANGE refusé, les longs de la cible dépassent l'int).
+// Comparaisons en 64 bits : le produit par 3 ou 4 d'un int maximal ne déborde pas. Ratio accepté : de 4:3 à 4:1
+// inclus — x/y >= 4/3 ⇔ x*3 >= y*4, x/y <= 4 ⇔ x <= y*4.
+bool parse_ratio(const std::string& v0, int* out_x, int* out_y) {
+    const std::string v = trim(v0);
+    const char* p = v.c_str();
+    int64_t n[2];
+    for (int i = 0; i < 2; i++) {
+        if (!isdigit((unsigned char)*p)) return false;
+        errno = 0;
+        char* end = nullptr;
+        const long t = strtol(p, &end, 10);
+        if (end == p || errno == ERANGE || t < 1 || t > INT_MAX) return false;
+        n[i] = t;
+        p = end;
+        if (i == 0) {
+            if (*p != ':') return false;
+            p++;
+        }
+    }
+    if (*p) return false;   // rien ne suit le second nombre (« 16:9.5 », « 16:9:4 », « 16:9foo »)
+    if (n[0] * 3 < n[1] * 4 || n[0] > n[1] * 4) return false;   // en dessous de 4:3, au-delà de 4:1
+    *out_x = (int)n[0], *out_y = (int)n[1];
     return true;
 }
 // Touche du clavier : « ctrl+shift+0x11 » (modificateurs ctrl, shift, alt, puis le scancode ; 0 : aucune touche)
@@ -365,7 +396,7 @@ void apply(const std::string& key, const std::string& val, const char* src) {
             g_settings.aspect_x = 0, g_settings.aspect_y = 0;
         } else {
             int x = 0, y = 0;
-            if (sscanf(m.c_str(), "%d:%d", &x, &y) == 2 && x > 0 && y > 0 && x * 3 >= y * 4 && x <= y * 4)
+            if (parse_ratio(m, &x, &y))
                 g_settings.aspect_x = x, g_settings.aspect_y = y;   // ratio de 4:3 à 4:1 (16:9, 21:9, 32:9, 43:18…)
             else HLOG("cfg", "%s: aspect_ratio = '%s' invalid (16:9, 21:9, 32:9, auto): ignored", src, v.c_str());
         }
@@ -589,7 +620,7 @@ void load_file(const std::string& path, bool create) {
             fputs(kCleSouris, w);
             fputs(kClePerf, w);   // (sections [performance] puis [menu] : après les réglages sans section)
             fputs(kCleMenu, w);
-            fputs(kCleFormat, w);
+            fputs(kCleFormat.c_str(), w);
             fclose(w);
             HLOG("cfg", "%s created with default values", path.c_str());
         }
@@ -632,7 +663,11 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("mouse_keyboard")) ajout += kCleSouris;
         if (!vues.count("staging_arena_mb")) ajout += kClePerf;
         if (!vues.count("show_fps")) ajout += kCleMenu;
-        if (!vues.count("aspect_ratio")) ajout += kCleFormat;
+        // aspect_ratio et fov sont arrivés ensemble (kCleFormat) : complet quand les deux manquent ; sinon seule
+        // la ligne de la clé absente, pour ne pas réécrire celle du joueur (fov = 120 repris par fov = 100…)
+        if (!vues.count("aspect_ratio") && !vues.count("fov")) ajout += kCleFormat;
+        else if (!vues.count("aspect_ratio")) ajout += std::string("\n") + kLigneAspect;
+        else if (!vues.count("fov")) ajout += std::string("\n") + kLigneFov;
         if (!ajout.empty()) {
             if (FILE* w = fopen(path.c_str(), "ab")) {
                 fputs(ajout.c_str(), w);
