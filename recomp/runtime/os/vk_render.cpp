@@ -7222,6 +7222,18 @@ void dlss_plans_camera(const float* v, float* proche, float* loin, float* fov) {
     *fov = (float)(2.0 * atan(l / ly));
 }
 
+// Échelle de la ligne Y d'une projection perspective ; 0 si l'angle ou la matrice n'est pas exploitable.
+double fov_vp_factor(const float* v, int fov) {
+    if (fov == 100) return 1.0;
+    const double l = std::hypot((double)v[3], v[7], v[11]);
+    const double ly = std::hypot((double)v[1], v[5], v[9]);
+    if (!std::isfinite(l) || !std::isfinite(ly) || l <= 1e-6 || ly <= 1e-6) return 0.0;
+    const double native = l / ly;   // tan(demi-angle vertical), comme dlss_plans_camera
+    const double half = std::atan(native) * (fov / 100.0);
+    if (half >= std::acos(0.0)) return 0.0;   // ne pas franchir le pôle de tan ni retourner l'image
+    return native / std::tan(half);
+}
+
 void dlss_detruire(DlssImage& d) {
     if (d.vue) vkDestroyImageView(g.dev, d.vue, nullptr);
     if (d.img) vkDestroyImage(g.dev, d.img, nullptr);
@@ -9384,6 +9396,26 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                     memset(g.ringptr + off + 143 * 4, 0, 4);
                     memset(g.ringptr + off + 151 * 4, 0, 4);
                     bi = {g.ring, off, u.size};
+                }
+                // Banque caméra des deux étages. Les sommets emploient la projection seule (16-31) ou la
+                // vue-projection (32-47) ; le prepass emploie cette dernière et celle d'avant (96-111).
+                // Même échelle Y pour chaque ligne complète, translation comprise, sans toucher aux autres lignes
+                // ni à la gigue appliquée par les shaders. Une copie par liaison préserve la mémoire invitée.
+                if (ubo_ok && bank == 7 && bi.range >= 112 * sizeof(float) && bi.range <= g.ringsize) {
+                    const int fov = std::clamp(settings().fov, 50, 200);
+                    if (fov != 100) {
+                        const auto* guest = (const uint8_t*)GPTR(u.addr);
+                        float vp[16];
+                        memcpy(vp, guest + 32 * sizeof(float), sizeof vp);
+                        const double factor = fov_vp_factor(vp, fov);
+                        if (factor > 0.0 && std::isfinite(factor)) {
+                            const uint64_t off = ring_take(bi.range);
+                            auto* words = (float*)(g.ringptr + off);
+                            memcpy(words, guest, bi.range);
+                            for (int i : {17, 21, 25, 29, 33, 37, 41, 45, 97, 101, 105, 109}) words[i] *= factor;
+                            bi = {g.ring, off, bi.range};
+                        }
+                    }
                 }
                 if (g.dbg && g.dbg_dump && nvst == 1 && mem_valid(u.addr, 96)) {   // RECOMP_DBG_TEX_DUMP : constantes
                     const uint32_t* w = (const uint32_t*)GPTR(u.addr);
