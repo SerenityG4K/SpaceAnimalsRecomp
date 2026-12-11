@@ -5,11 +5,13 @@
 #ifdef _WIN32
 #include "gfx.h"
 #include "menu.h"
+#include "plugin.h"
 #include "settings.h"
 
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <shellapi.h>
 
 #include <algorithm>
 #include <atomic>
@@ -140,6 +142,20 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         menu::molette(crans);
         return 0;
     }
+    case WM_CHAR: {   // caractère tapé : une ligne de texte d'un mod (ui_mods.cpp) ; UTF-16, paires de substitution
+        static wchar_t haut = 0;
+        const wchar_t c = (wchar_t)wp;
+        if (c >= 0xD800 && c < 0xDC00) {
+            haut = c;
+        } else if (c >= 0xDC00 && c < 0xE000) {
+            if (haut) menu::caractere(0x10000 + (((uint32_t)haut - 0xD800) << 10) + ((uint32_t)c - 0xDC00));
+            haut = 0;
+        } else {
+            menu::caractere(c);
+        }
+        if (menu::ouvert()) return 0;
+        break;
+    }
     case WM_LBUTTONDOWN:
         menu::clic(0);
         break;
@@ -164,6 +180,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_CLOSE:
         HLOG("gfx", "window closed: process exiting");
+        plugin_fin();         // on_exit des greffons (2 s au plus)
         vkr::save_caches();   // pipelines créés pendant la partie
         fflush(nullptr);
         kbm_release();
@@ -302,6 +319,28 @@ void plein_ecran(bool oui) {   // la fenêtre est changée par son propre fil
 void quitter() {   // comme la croix de la fenêtre (WM_CLOSE : caches écrits, puis fin du processus)
     if (g_hwnd) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
 }
+bool ouvrir_url(const std::string& url) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, nullptr, 0);
+    if (n <= 1) return false;
+    std::wstring w((size_t)n, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, url.c_str(), -1, w.data(), n);
+    return (INT_PTR)ShellExecuteW(nullptr, L"open", w.c_str(), nullptr, nullptr, SW_SHOWNORMAL) > 32;
+}
+bool presse_papiers(const std::string& t) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, t.c_str(), -1, nullptr, 0);
+    if (n <= 0 || !OpenClipboard(g_hwnd)) return false;
+    bool ok = false;
+    if (EmptyClipboard()) {
+        if (HGLOBAL m = GlobalAlloc(GMEM_MOVEABLE, (size_t)n * sizeof(wchar_t))) {
+            MultiByteToWideChar(CP_UTF8, 0, t.c_str(), -1, (wchar_t*)GlobalLock(m), n);
+            GlobalUnlock(m);
+            ok = SetClipboardData(CF_UNICODETEXT, m) != nullptr;
+            if (!ok) GlobalFree(m);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
 bool souris(float* x, float* y) {
     POINT p;
     RECT rc;
@@ -360,6 +399,7 @@ void gfx_present(const float rgba[4], uint64_t frame) {
 // utilisateur. La surface Vulkan est créée par SDL (gfx_vk_surface), sur le fil du rendu.
 #include "gfx.h"
 #include "menu.h"
+#include "plugin.h"
 #include "scancodes.h"
 #include "settings.h"
 #include "plat_linux.h"
@@ -602,6 +642,7 @@ void creer_fenetre() {   // fil principal
         return;
     }
     HLOG("gfx", "host window %dx%d (SDL %s video driver)", g_w, g_h, SDL_GetCurrentVideoDriver());
+    SDL_StartTextInput(w);   // caractères tapés (SDL_EVENT_TEXT_INPUT) : une ligne de texte d'un mod (ui_mods.cpp)
     if (cachee) HLOG("gfx", "window hidden (RECOMP_WINDOW_HIDDEN)");
     else if (settings().borderless) set_borderless(w, true);
     // icône de la fenêtre : celle du jeu (icone_jeu, comme recomp_main.exe sous Windows), à défaut lanceur.png de
@@ -670,6 +711,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
             case SDL_EVENT_QUIT:
             case SDL_EVENT_WINDOW_CLOSE_REQUESTED:
                 HLOG("gfx", "window closed: process exiting");
+                plugin_fin();         // on_exit des greffons (2 s au plus)
                 vkr::save_caches();   // pipelines créés pendant la partie
                 fflush(nullptr);
                 _exit(0);
@@ -682,7 +724,18 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
                     if (w && !e.key.repeat) set_borderless(w, !g_borderless);
                     break;
                 }
+                if (e.key.scancode == SDL_SCANCODE_BACKSPACE) menu::caractere(8);   // comme WM_CHAR sous Windows
                 touche_menu(e.key);   // menu en jeu : F1 ou Inser l'ouvrent ; ouvert, il prend le clavier
+                break;
+            case SDL_EVENT_TEXT_INPUT:   // UTF-8 → un appel par caractère
+                for (const unsigned char* s = (const unsigned char*)e.text.text; s && *s;) {
+                    uint32_t cp = *s;
+                    const int n = cp < 0x80 ? 0 : cp < 0xE0 ? 1 : cp < 0xF0 ? 2 : 3;
+                    cp &= n ? (0x3F >> n) : 0x7F;
+                    s++;
+                    for (int k = 0; k < n && (*s & 0xC0) == 0x80; k++) cp = cp << 6 | (*s++ & 0x3F);
+                    menu::caractere(cp);
+                }
                 break;
             case SDL_EVENT_KEYMAP_CHANGED: noms_touches(); break;
             case SDL_EVENT_MOUSE_WHEEL: {   // menu en jeu : la molette fait défiler ses lignes (crans entiers)
@@ -827,6 +880,8 @@ void quitter() {   // comme la croix de la fenêtre (caches écrits, puis fin du
     e.type = SDL_EVENT_QUIT;
     SDL_PushEvent(&e);
 }
+bool ouvrir_url(const std::string& url) { return SDL_OpenURL(url.c_str()); }
+bool presse_papiers(const std::string& t) { return SDL_SetClipboardText(t.c_str()); }
 bool souris(float* x, float* y) {
     if (!g_win.load() || !g_focus.load() || !g_souris_dedans.load()) return false;
     *x = g_souris_x.load(), *y = g_souris_y.load();

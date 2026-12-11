@@ -197,6 +197,10 @@ struct WNDCLASSEXW {
 #define WM_LBUTTONDOWN 0x0201u
 #define WM_LBUTTONUP 0x0202u
 #define WM_MOUSELEAVE 0x02A3u
+#define WM_CHAR 0x0102u        // un caractère tapé (SDL_EVENT_TEXT_INPUT) : wParam, le point de code entier
+#define WM_MOUSEWHEEL 0x020Au  // molette : HIWORD(wParam), crans × WHEEL_DELTA
+#define WHEEL_DELTA 120
+#define GET_WHEEL_DELTA_WPARAM(w) ((short)HIWORD(w))
 #define WM_DPICHANGED 0x02E0u
 #define WM_APP 0x8000u
 
@@ -207,6 +211,7 @@ struct WNDCLASSEXW {
 #define VK_CONTROL 0x11
 #define VK_MENU 0x12
 #define VK_ESCAPE 0x1B
+#define VK_F2 0x4000003Bu   // SDLK_F2 : sous Linux, wParam est le code de touche SDL (0x71 y est « q »)
 #define VK_LCONTROL 0xA2
 #define VK_RCONTROL 0xA3
 #define VK_LMENU 0xA4

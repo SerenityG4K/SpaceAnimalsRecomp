@@ -286,13 +286,12 @@ void manettes_fermer() {
 }
 
 std::wstring nom_entree(int e, int f) {
-    const bool fr = g.langue == Langue::Fr;
     // familles : 0 inconnue (Xbox / PlayStation), 1 Xbox, 2 PlayStation, 3 Nintendo
     auto choix = [f](const wchar_t* x, const wchar_t* ps, const wchar_t* n, const wchar_t* deux) {
         return std::wstring(f == 1 ? x : f == 2 ? ps : f == 3 ? n : deux);
     };
     switch (e) {
-    case P_AUCUNE: return fr ? L"Aucun" : L"None";
+    case P_AUCUNE: return T("pad_aucun");
     case P_SUD: return choix(L"A", L"✕", L"B", L"A / ✕");
     case P_EST: return choix(L"B", L"○", L"A", L"B / ○");
     case P_OUEST: return choix(L"X", L"□", L"Y", L"X / □");
@@ -300,20 +299,20 @@ std::wstring nom_entree(int e, int f) {
     case P_BACK: return choix(L"Back", L"Share", L"−", L"Back / Share");
     case P_GUIDE: return choix(L"Xbox", L"PS", L"Home", L"Xbox / PS");
     case P_START: return choix(L"Start", L"Options", L"+", L"Start / Options");
-    case P_STICK_G: return choix(L"LS", L"L3", fr ? L"Stick L" : L"L stick", L"LS / L3");
-    case P_STICK_D: return choix(L"RS", L"R3", fr ? L"Stick R" : L"R stick", L"RS / R3");
+    case P_STICK_G: return choix(L"LS", L"L3", T("pad_stick_g"), L"LS / L3");
+    case P_STICK_D: return choix(L"RS", L"R3", T("pad_stick_d"), L"RS / R3");
     case P_EPAULE_G: return choix(L"LB", L"L1", L"L", L"LB / L1");
     case P_EPAULE_D: return choix(L"RB", L"R1", L"R", L"RB / R1");
-    case P_HAUT: return fr ? L"Croix ↑" : L"D-pad ↑";
-    case P_BAS: return fr ? L"Croix ↓" : L"D-pad ↓";
-    case P_GAUCHE: return fr ? L"Croix ←" : L"D-pad ←";
-    case P_DROITE: return fr ? L"Croix →" : L"D-pad →";
-    case P_MISC1: return choix(L"Share", fr ? L"Micro" : L"Mic", L"Capture", L"Share / Capture");
-    case P_PALETTE_D1: return f == 1 ? L"P1" : fr ? L"Palette D1" : L"Paddle R1";
-    case P_PALETTE_G1: return f == 1 ? L"P3" : fr ? L"Palette G1" : L"Paddle L1";
-    case P_PALETTE_D2: return f == 1 ? L"P2" : fr ? L"Palette D2" : L"Paddle R2";
-    case P_PALETTE_G2: return f == 1 ? L"P4" : fr ? L"Palette G2" : L"Paddle L2";
-    case P_PAVE: return fr ? L"Pavé tactile" : L"Touchpad";
+    case P_HAUT: return std::wstring(T("pad_croix")) + L" ↑";
+    case P_BAS: return std::wstring(T("pad_croix")) + L" ↓";
+    case P_GAUCHE: return std::wstring(T("pad_croix")) + L" ←";
+    case P_DROITE: return std::wstring(T("pad_croix")) + L" →";
+    case P_MISC1: return choix(L"Share", T("pad_micro"), L"Capture", L"Share / Capture");
+    case P_PALETTE_D1: return f == 1 ? L"P1" : std::wstring(T("pad_palette_d")) + L"1";
+    case P_PALETTE_G1: return f == 1 ? L"P3" : std::wstring(T("pad_palette_g")) + L"1";
+    case P_PALETTE_D2: return f == 1 ? L"P2" : std::wstring(T("pad_palette_d")) + L"2";
+    case P_PALETTE_G2: return f == 1 ? L"P4" : std::wstring(T("pad_palette_g")) + L"2";
+    case P_PAVE: return T("pad_pave");
     case P_GACHETTE_G: return choix(L"LT", L"L2", L"ZL", L"LT / L2");
     case P_GACHETTE_D: return choix(L"RT", L"R2", L"ZR", L"RT / R2");
     default: return L"?";
