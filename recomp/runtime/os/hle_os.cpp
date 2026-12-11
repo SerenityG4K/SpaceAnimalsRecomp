@@ -240,6 +240,12 @@ std::array<RecompFn, sizeof...(I)> make_api_stubs(std::integer_sequence<int, I..
 
 }  // namespace
 
+// Greffons (plugin.cpp, fiber_to_thread) : revient au contexte d'origine du fil, celui que GetCurrentFiber rend 0
+void fibre_vers_contexte_du_fil(CPUState* ctx) {
+    ensure_thread_fiber(ctx);
+    if (t_current != t_thread_fiber) switch_to(ctx, t_thread_fiber);
+}
+
 int stub_namespace(const char* prefix, const char* why) {
     static const auto stubs = make_api_stubs(std::make_integer_sequence<int, NAPI>{});
     int n = 0;

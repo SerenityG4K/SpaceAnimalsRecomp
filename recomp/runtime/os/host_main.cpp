@@ -5,7 +5,9 @@
 #define _WIN32_WINNT 0x0A00   // Windows 10+ : SetProcessInformation (minuteur)
 #endif
 #include "hos.h"
+#include "garde.h"
 #include "settings.h"
+#include "plugin.h"
 #include "vk_render.h"
 
 #ifdef _WIN32
@@ -227,6 +229,19 @@ void print_guest_state() {
 
 std::atomic<int> g_crashing{0};
 
+// ---- garde des rappels des greffons (hos.h, garde_executer). Le gestionnaire de fautes ne déroule rien : il pose
+// l'instruction de garde_saut et une pile alignée sous celle de la faute, puis reprend ; garde_saut revient au point de
+// garde_executer par __builtin_longjmp (qui ne déroule pas non plus : les tables de déroulement du greffon ne servent
+// pas). Rien n'est alloué dans le gestionnaire : le greffon peut avoir fauté dans son propre tas.
+struct Garde {
+    void* tampon[5];
+    FauteGardee faute;
+};
+thread_local Garde* t_garde = nullptr;
+[[noreturn]] __attribute__((noinline)) void garde_saut() { __builtin_longjmp(t_garde->tampon, 1); }
+// la pile où garde_saut reprend : sous celle de la faute (zone rouge et espace d'appel compris), comme après un call
+uint64_t pile_de_saut(uint64_t sp) { return ((sp - 512) & ~15ull) - 8; }
+
 #ifndef _WIN32
 // Linux : SIGSEGV, SIGBUS, SIGILL, SIGFPE (équivalent du gestionnaire vectoriel de Windows). Le type d'accès vient du
 // code d'erreur de la faute de page (bit 1 : écriture).
@@ -236,6 +251,14 @@ void sig_crash(int sig, siginfo_t* si, void* ucv) {
     const uint64_t a = (uint64_t)si->si_addr;
     const bool ecriture = (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
     if (sig == SIGSEGV && mem_fault(a, ecriture)) return;   // (rien à engager sous Linux : toujours 0)
+    if (t_garde && !g_crashing.load()) {   // rappel d'un greffon sous garde : il se termine là
+        ucontext_t* ucm = (ucontext_t*)ucv;
+        t_garde->faute.code = (uint32_t)sig;
+        t_garde->faute.adresse = rip;
+        ucm->uc_mcontext.gregs[REG_RSP] = (greg_t)pile_de_saut((uint64_t)ucm->uc_mcontext.gregs[REG_RSP]);
+        ucm->uc_mcontext.gregs[REG_RIP] = (greg_t)(uintptr_t)&garde_saut;
+        return;
+    }
     if (g_crashing++) {
         for (;;) pause();
     }
@@ -298,6 +321,15 @@ LONG WINAPI veh(EXCEPTION_POINTERS* ep) {
                      host_frame((uint64_t)er->ExceptionAddress).c_str(), (unsigned long long)current_thread_id());
         }
         if (r) return EXCEPTION_CONTINUE_EXECUTION;
+    }
+    // rappel d'un greffon sous garde (garde_executer) : il se termine là ; pas un débordement de pile (plus de place)
+    if (t_garde && code != EXCEPTION_STACK_OVERFLOW && code != 0xC0000409 && !g_crashing.load()) {
+        CONTEXT* c = ep->ContextRecord;
+        t_garde->faute.code = (uint32_t)code;
+        t_garde->faute.adresse = (uint64_t)er->ExceptionAddress;
+        c->Rsp = pile_de_saut(c->Rsp);
+        c->Rip = (DWORD64)(uintptr_t)&garde_saut;
+        return EXCEPTION_CONTINUE_EXECUTION;
     }
     if (code == EXCEPTION_ACCESS_VIOLATION && g_manque_memoire.load() && !g_crashing++) {
         // Windows a refusé la page que le jeu demandait (mem_fault) : arrêt net, avec le code que le launcher traduit
@@ -462,6 +494,40 @@ void native_fini_modules(CPUState* ctx) {
 }
 
 }  // namespace
+
+bool garde_executer(void (*fn)(void*), void* arg, FauteGardee* faute) {
+    Garde g{};
+    Garde* volatile avant = t_garde;   // (relu après le saut : volatile)
+    if (__builtin_setjmp(g.tampon)) {
+        t_garde = avant;
+        if (faute) *faute = g.faute;
+        return false;
+    }
+    t_garde = &g;
+    fn(arg);
+    t_garde = avant;
+    return true;
+}
+std::string lieu_hote(uint64_t adresse) { return host_frame(adresse); }
+const char* nom_faute(uint32_t code) {
+#ifdef _WIN32
+    switch (code) {
+    case EXCEPTION_ACCESS_VIOLATION: return "access violation";
+    case EXCEPTION_ILLEGAL_INSTRUCTION: return "illegal instruction";
+    case EXCEPTION_PRIV_INSTRUCTION: return "privileged instruction";
+    case EXCEPTION_INT_DIVIDE_BY_ZERO: return "division by zero";
+    default: return "exception";
+    }
+#else
+    switch (code) {
+    case SIGSEGV:
+    case SIGBUS: return "access violation";
+    case SIGILL: return "illegal instruction";
+    case SIGFPE: return "division by zero";
+    default: return "signal";
+    }
+#endif
+}
 
 void logf(const char* tag, const char* fmt, ...) {
     va_list ap;
@@ -883,6 +949,7 @@ int main(int argc, char** argv) {
         manifest = d + PSEP "manifest.txt";
     }
     g_logfile = fopen(logpath.c_str(), "w");
+    plugin_chemin_journal(logpath.c_str());
     journal_systeme();           // version, Windows, processeur, mémoire : en tête de chaque journal (rapport de bug)
 #ifdef _WIN32
     HLOG("main", "Windows display scaling of the main screen: %u %% (%s)", GetDpiForSystem() * 100 / 96, g_dpi_mode);
@@ -953,6 +1020,8 @@ int main(int argc, char** argv) {
     uint64_t f2 = register_native("rtld:marquer_initialisé", native_nop);
     uint64_t f3 = register_native("rtld:init_modules", native_init_modules);
     uint64_t f4 = register_native("rtld:fini_modules", native_fini_modules);
+    // greffons des mods activés (plugin.cpp) : après les remplacements du runtime, avant le tri définitif du dispatch
+    plugin_charger(argc, argv);
     rt_dispatch_finalize();
     build_host_map();
     for (auto& m : g_modules) {

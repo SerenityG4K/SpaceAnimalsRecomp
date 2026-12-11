@@ -161,6 +161,7 @@ def main():
         os.remove(part)
     cmd = ["g++", "-o", part, "@" + rsp, "-static", "-static-libgcc", "-static-libstdc++",
            "-latomic", "-lwinmm", "-lgdi32", "-luser32", "-lole32",
+           "-lshell32",                                # ouvrir une adresse (ui_mods.cpp, open_url)
            "-lmfplat", "-lmfreadwrite", "-lmfuuid",   # extraits vidéo (record.cpp)
            "-Wl,--disable-high-entropy-va"]
     if plateforme.LINUX:

@@ -143,22 +143,65 @@ def figer_lots(name, chunks):
         fp.write("\n".join(lignes) + "\n")
 
 
-def hooked_addrs(m):
-    """Adresses des fonctions listées dans hooks.txt pour ce module (appels via le dispatch)."""
-    out = set()
-    path = os.path.join(HERE, "hooks.txt")
-    if not os.path.exists(path):
-        return out
-    for line in open(path, encoding="utf-8"):
-        line = line.split("#")[0].split()
-        if len(line) >= 2 and line[0] == m.name:
-            if line[1].startswith("0x"):          # offset dans le module (fonction sans symbole)
-                out.add(m.base + int(line[1], 16))
-                continue
-            if line[1] not in m.exports:
-                raise RuntimeError(f"hooks.txt: {line[1]} missing from {m.name}")
-            out.add(m.base + m.exports[line[1]])
+def dossier_mods():
+    """mods/ de la racine du jeu (à côté de recomp/), ou RECOMP_MODS_DIR (comme le runtime, plugin.cpp)."""
+    return os.environ.get("RECOMP_MODS_DIR") or os.path.join(os.path.dirname(HERE), "mods")
+
+
+def fichiers_hooks():
+    """(chemin, vient d'un mod) : recomp/hooks.txt, puis le hooks.txt de chaque mod installé dans mods/ (installé, pas
+    seulement activé : activer ou couper un mod ne demande jamais de reconstruire ; docs/PLUGIN-ABI.md)."""
+    out = [(os.path.join(HERE, "hooks.txt"), False)]
+    d = dossier_mods()
+    if os.path.isdir(d):
+        out += [(os.path.join(d, n, "hooks.txt"), True) for n in sorted(os.listdir(d))
+                if os.path.isfile(os.path.join(d, n, "hooks.txt"))]
     return out
+
+
+def hooked_addrs(m, log=None):
+    """Adresses des fonctions listées dans les fichiers de hooks pour ce module (appels directs via le dispatch, pour
+    qu'un remplacement les voie). Une ligne fautive de recomp/hooks.txt arrête la construction ; celle d'un mod est
+    seulement signalée : un mod ne doit pas pouvoir empêcher de construire le jeu."""
+    out = set()
+    for path, de_mod in fichiers_hooks():
+        if not os.path.exists(path):
+            continue
+        for n, line in enumerate(open(path, encoding="utf-8", errors="replace"), 1):
+            line = line.split("#")[0].split()
+            if len(line) < 2 or line[0] != m.name:
+                continue
+            try:
+                if line[1].startswith("0x"):          # offset dans le module (fonction sans symbole)
+                    off = int(line[1], 16)
+                    if not 0 <= off < len(m.img):
+                        raise ValueError(f"offset {line[1]} outside {m.name}")
+                    out.add(m.base + off)
+                    continue
+                if line[1] not in m.exports:
+                    raise ValueError(f"{line[1]} missing from {m.name}")
+                out.add(m.base + m.exports[line[1]])
+            except ValueError as e:
+                if not de_mod:
+                    raise RuntimeError(f"hooks.txt: {e}")
+                if log:
+                    log(f"{path}:{n}: {e}: line ignored")
+    return out
+
+
+def ecrire_hooks_built(name, hk):
+    """build/full/<module>/hooks_built.txt : les adresses accrochées de cette construction, lues par le runtime
+    (plugin.cpp, is_hooked) ; écrit seulement s'il change."""
+    path = os.path.join(FULL, name, "hooks_built.txt")
+    texte = "# fonctions accrochées (fullbuild.py, hooked_addrs) : adresses absolues\n" + \
+        "".join(f"{a:x}\n" for a in sorted(hk))
+    try:
+        if open(path, encoding="utf-8").read() == texte:
+            return
+    except OSError:
+        pass
+    with open(path, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(texte)
 
 
 def _init(name):
@@ -306,9 +349,10 @@ def build_module(name, jobs, opt, keep, insns_per_file, log=print, figer=False):
     os.makedirs(os.path.join(FULL, name), exist_ok=True)
     os.makedirs(os.path.join(SRC, name), exist_ok=True)
     m = Module.from_work(name)
-    hk = hooked_addrs(m)
+    hk = hooked_addrs(m, log)
     if hk:
-        log(f"{name}: {len(hk)} hooked function(s) (hooks.txt)")
+        log(f"{name}: {len(hk)} hooked function(s) (hooks.txt, mods/*/hooks.txt)")
+    ecrire_hooks_built(name, hk)
     rc0 = RC(m, comments=False, trace=False, log=lambda *a: None, hooked=hk)
     known = set(rc0.funcs)
     additions = {}
