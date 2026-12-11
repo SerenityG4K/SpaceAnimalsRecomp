@@ -22,6 +22,7 @@
 // jeu exige les attributs « Joy-Con gauche et droit connectés » (bits 2 et 4). Mêmes boutons et sticks.
 #include "gfx.h"
 #include "settings.h"
+#include "plugin.h"
 #include "svc_util.h"
 
 #include <atomic>
@@ -153,6 +154,7 @@ void input_thread() {
         uint8_t* m = kernel_shmem_ptr(hid_shmem().get());
         if (!m) continue;
         HostPad p = host_poll_input();
+        plugin_filtrer_pad(0, &p.buttons, &p.lx, &p.ly, &p.rx, &p.ry);   // greffons (input_filter)
         st<uint32_t>(m + NPAD_COND + 0x8, g_hold_type.load());
         push_npad(m, ++sample, p);
         if (p.buttons != last_buttons && (g_verbose >= 2 || input_log))

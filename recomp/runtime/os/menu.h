@@ -46,6 +46,11 @@ bool a_dessiner();
 void dessiner(float w, float h);   // entre vk::debut et vk::enregistrer : le menu, le compteur, le rappel
 bool ouvert();
 
+// ---- avis (n'importe quel fil) ----
+// Une ligne en haut au milieu de l'image pendant `secondes` (comptées dès qu'elle se montre), menu ouvert ou non ; un
+// avis plus récent remplace le précédent. Pour les greffons (plugin.cpp : SarPluginApi.notice, refus d'un greffon).
+void avis(const std::string& texte, int secondes);
+
 // ---- services de l'hôte ----
 namespace hote {
 std::string nom_touche(unsigned scancode);   // present.cpp : nom de la touche sur le clavier du joueur (« A », « Espace »)
