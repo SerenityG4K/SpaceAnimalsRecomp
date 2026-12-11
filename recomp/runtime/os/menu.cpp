@@ -1078,9 +1078,54 @@ void dessiner_rappel(ui::Ctx& c) {
     invites(c2, ImVec2(a.x + pad_x, a.y + 6 * s), &in, 1, px, true);
 }
 
+// avis des greffons (menu.h, avis) : texte et durée sous verrou ; le décompte part de la première image qui le montre
+std::mutex g_avis_mx;
+std::string g_avis;
+int g_avis_secondes = 0;
+std::chrono::steady_clock::time_point g_avis_debut{};
+bool g_avis_montre = false;
+
+bool avis_visible() {
+    std::lock_guard<std::mutex> lk(g_avis_mx);
+    if (g_avis.empty()) return false;
+    const auto t = std::chrono::steady_clock::now();
+    if (!g_avis_montre) {
+        g_avis_montre = true;
+        g_avis_debut = t;
+    }
+    if (std::chrono::duration<double>(t - g_avis_debut).count() < g_avis_secondes) return true;
+    g_avis.clear();
+    return false;
+}
+
+void dessiner_avis(ui::Ctx& c) {
+    using namespace ui;
+    std::string t;
+    {
+        std::lock_guard<std::mutex> lk(g_avis_mx);
+        t = g_avis;
+    }
+    if (t.empty()) return;
+    const float s = c.s, px = 16 * s, hh = px + 14 * s, m = 14 * s, pad_x = 14 * s;
+    const ImVec2 tt = taille_de(c.f.gras, px, t.c_str());
+    const float w = std::min(tt.x + 2 * pad_x, c.w - 2 * m);
+    const ImVec2 a((c.w - w) * 0.5f, m), b((c.w + w) * 0.5f, m + hh);
+    c.d->AddRectFilled(a, b, rvb(0x030604, 215), 5 * s);
+    c.d->PushClipRect(a, b, true);
+    texte_milieu(c, c.f.gras, px, a.x + pad_x, (a.y + b.y) * 0.5f, kBlanc, t.c_str());
+    c.d->PopClipRect();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- interface (menu.h)
+void avis(const std::string& texte, int secondes) {
+    std::lock_guard<std::mutex> lk(g_avis_mx);
+    g_avis = texte;
+    g_avis_secondes = std::max(1, std::min(secondes, 600));
+    g_avis_montre = false;
+}
+
 bool touche(unsigned tv, unsigned scancode, bool repetee) {
     // F1 ouvre et ferme toujours ; Inser aussi, sauf si le joueur l'a donnée à une action du jeu
     bool bascule = tv == TV_F1;
@@ -1174,7 +1219,8 @@ bool a_dessiner() {
     } else if (g_ouvert) {
         manette_menu();
     }
-    return g_ouvert || settings().show_fps || rappel_visible();
+    const bool av = avis_visible();
+    return g_ouvert || settings().show_fps || rappel_visible() || av;
 }
 
 void dessiner(float w, float h) {
@@ -1187,6 +1233,7 @@ void dessiner(float w, float h) {
     if (settings().show_fps) dessiner_compteur(c);
     if (g_ouvert) dessiner_menu(c);
     else if (rappel_visible()) dessiner_rappel(c);
+    dessiner_avis(c);
 }
 
 }  // namespace menu

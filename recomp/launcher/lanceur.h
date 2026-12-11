@@ -63,7 +63,7 @@ constexpr const wchar_t* VERSION = L"1.2.0";            // si recomp/VERSION est
 constexpr const wchar_t* NOM = L"StarFox Remake [recompiled]";
 constexpr const wchar_t* DEPOT = L"SerenityG4K/SpaceAnimalsRecomp";   // releases GitHub (mises à jour)
 
-enum class Page { Aucune, Reglages, Controles, Construction, Graphismes };
+enum class Page { Aucune, Reglages, Controles, Construction, Graphismes, Mods };
 enum class Langue { Fr, En };
 
 // zones cliquables, déclarées par le dessin à chaque image
@@ -113,6 +113,9 @@ enum Zone : int {
     Z_TOUCHE0, Z_TOUCHE_FIN = Z_TOUCHE0 + NB_TOUCHES - 1,     // page Contrôles : une case par touche
     Z_ONGLET_SOURIS, Z_SOURIS_G, Z_SOURIS_D, Z_SOURIS_VIT_G, Z_SOURIS_VIT_D,   // onglet Souris : mode souris, vitesse
     Z_SOURIS_B0, Z_SOURIS_B_FIN = Z_SOURIS_B0 + 2 * NB_BOUTONS_SOURIS - 1,  // ‹ › du bouton de chaque bouton de la souris
+    Z_MENU_MODS, Z_MOD_INSTALLER, Z_MOD_DOSSIER,              // page Mods (2026-12-07) : installer un zip, ouvrir mods/
+    Z_MOD0, Z_MOD_FIN = Z_MOD0 + 15,                          // page Mods : activer / désactiver le mod de la ligne
+    Z_MODRET0, Z_MODRET_FIN = Z_MODRET0 + 15,                 // page Mods : retirer le mod de la ligne
 };
 
 // tâche en cours, lancée par le launcher (même protocole de lignes « @… »)
@@ -197,6 +200,15 @@ struct Question {
     int reponse = -1;         // 1 oui (OK), 0 non ; -1 : pas encore répondu
 };
 
+// Un mod installé (page Mods) : un dossier de <installation>/mods, décrit par son mod.json quand il en a un
+struct Mod {
+    std::string id;            // nom du dossier : celui de « mods = » dans recomp.ini
+    std::wstring nom, version, description;
+    bool actif = false;        // dans « mods = »
+    bool greffon = false;      // plugin/ (code natif)
+    bool crochets = false;     // hooks.txt : le jeu est à reconstruire quand il change
+};
+
 struct Construction {
     std::mutex lk;
     Tache tache = Tache::Construction;
@@ -256,6 +268,7 @@ struct App {
     bool rapport_en_cours = false;   // RAPPORT DE BUG : rapport.py tourne
     Construction cons;
     Question question;
+    std::vector<Mod> mods;       // page Mods : relu à chaque ouverture de la page (mods_lister)
     ULONGLONG t0 = 0;
 };
 
@@ -309,6 +322,9 @@ int raccourci_etat();
 // Question dans la fenêtre du launcher (type : MB_YESNO ou MB_OK, MB_ICONWARNING, MB_DEFBUTTON2 comme MessageBoxW) ;
 // rend vrai pour oui (ou OK). Attend la réponse en faisant tourner la fenêtre (images, messages, manettes).
 bool demander(const std::wstring& texte, UINT type);
+// page Mods : dossier des mods (<installation>/mods) et liste relue
+std::wstring mods_dossier();
+void mods_lister();
 
 // manette.cpp
 void manettes_lire();                 // une fois par image hors partie : SDL3 seulement quand une manette est branchée

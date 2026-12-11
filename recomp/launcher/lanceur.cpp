@@ -1787,7 +1787,174 @@ void rapport_de_bug() {
     }).detach();
 }
 
-void basculer(Page p) { g.page = g.page == p ? Page::Aucune : p; }
+// ---------------------------------------------------------------- page Mods (2026-12-07)
+// Les mods de <installation>/mods (runtime/os/plugin.cpp les y cherche) : activés par « mods = a, b » de recomp.ini,
+// que le jeu lit à son démarrage (settings.cpp), installés depuis un zip par mods.py (comme mkw-recomp). Les options
+// d'un mod sont dans le menu du jeu (F1, onglet Mods) : le launcher ne charge pas les greffons.
+std::vector<std::string> mods_actifs() {
+    std::vector<std::string> r;
+    for (const std::string& l0 : lignes_fichier(recomp_ini())) {
+        const std::string l = trim(l0);
+        const size_t eq = l.find('=');
+        if (l.empty() || l[0] == ';' || l[0] == '#' || eq == std::string::npos || trim(l.substr(0, eq)) != "mods") continue;
+        r.clear();   // la dernière ligne l'emporte, comme dans le jeu
+        const std::string v = l.substr(eq + 1);
+        for (size_t a = 0; a <= v.size();) {
+            size_t b = v.find(',', a);
+            if (b == std::string::npos) b = v.size();
+            const std::string m = trim(v.substr(a, b - a));
+            if (!m.empty() && std::find(r.begin(), r.end(), m) == r.end()) r.push_back(m);
+            a = b + 1;
+        }
+    }
+    return r;
+}
+
+void mods_actifs_ecrire(const std::vector<std::string>& actifs) {
+    std::string val;
+    for (const std::string& m : actifs) val += (val.empty() ? "" : ", ") + m;
+    std::vector<std::string> v = lignes_fichier(recomp_ini());
+    bool fait = false;
+    for (std::string& l : v) {
+        const std::string t = trim(l);
+        const size_t eq = t.find('=');
+        if (!t.empty() && t[0] != ';' && t[0] != '#' && eq != std::string::npos && trim(t.substr(0, eq)) == "mods") {
+            l = "mods = " + val;
+            fait = true;
+        }
+    }
+    if (!fait) {   // avec les réglages sans section, avant la première (le jeu ignore les sections : simple rangement)
+        const std::vector<std::string> bloc = {
+            "",
+            "; Mods activés : noms de dossiers de mods/, séparés par des virgules (page Mods du launcher).",
+            "; Enabled mods: folder names in mods/, separated by commas (the launcher's Mods page).",
+            "mods = " + val};
+        auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return !trim(l).empty() && trim(l)[0] == '['; });
+        while (pos != v.begin() && pos != v.end() && trim(*(pos - 1)).empty()) --pos;
+        v.insert(pos, bloc.begin(), bloc.end());
+    }
+    CreateDirectoryW(g.jeu.c_str(), nullptr);
+    FILE* f = _wfopen(recomp_ini().c_str(), L"wb");
+    if (!f) return;
+    for (const std::string& l : v) fprintf(f, "%s\r\n", l.c_str());
+    fclose(f);
+    jlog(L"mods enabled: %ls", wide(val.empty() ? std::string("(none)") : val).c_str());
+}
+
+void mod_basculer(int i) {
+    if (i < 0 || i >= (int)g.mods.size() || g.jeu_lance) return;
+    std::vector<std::string> a = mods_actifs();
+    const std::string& id = g.mods[i].id;
+    auto it = std::find(a.begin(), a.end(), id);
+    if (it != a.end()) a.erase(it);
+    else a.push_back(id);
+    mods_actifs_ecrire(a);   // le code du jeu ne change pas : fullbuild.py prend les crochets de tout mod installé
+    mods_lister();
+}
+
+// Les crochets (hooks.txt) de tout mod installé, activé ou non, entrent dans le code du jeu (fullbuild.py) : en
+// installer ou en retirer un demande de reconstruire le jeu, s'il est déjà construit.
+void mod_proposer_reconstruction() {
+    if (!g.jeu_pret || g.cons.active || g.jeu_lance) return;
+    if (demander(T("mod_reconstruire_q"), MB_YESNO)) lancer_construction(false);
+    else verifier_reconstruction();
+}
+
+void mod_retirer(int i) {
+    if (i < 0 || i >= (int)g.mods.size() || g.jeu_lance) return;
+    const Mod m = g.mods[i];
+    wchar_t q[512];
+    swprintf(q, 512, T("mod_retirer_q"), m.nom.c_str());
+    if (!demander(q, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)) return;
+    std::vector<std::string> a = mods_actifs();
+    a.erase(std::remove(a.begin(), a.end(), m.id), a.end());
+    mods_actifs_ecrire(a);
+    const std::wstring d = mods_dossier() + ch(L"/") + wide(m.id);
+#ifdef _WIN32
+    std::wstring de = d + L'\0';   // SHFileOperation : liste terminée par deux zéros
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = de.c_str();
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_ALLOWUNDO;   // à la corbeille
+    const bool ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+#else
+    const bool ok = d.find(L'\'') == std::wstring::npos && std::system(("rm -rf -- '" + utf8(d) + "'").c_str()) == 0;
+#endif
+    jlog(L"mod removed: %ls (%ls)", wide(m.id).c_str(), ok ? L"ok" : L"failed");
+    if (!ok) demander(T("mod_retirer_echec"), MB_OK | MB_ICONWARNING);
+    mods_lister();
+    if (ok && m.crochets) mod_proposer_reconstruction();
+}
+
+std::wstring choisir_zip() {
+#ifndef _WIN32
+    return plat_choisir_fichier(g.hwnd, T("mod_dialogue"), T("filtre_zip"), "zip", std::wstring());
+#else
+    std::wstring r;
+    IFileOpenDialog* d = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return r;
+    COMDLG_FILTERSPEC filtre[] = {{T("filtre_zip"), L"*.zip"}};
+    d->SetFileTypes(1, filtre);
+    d->SetTitle(T("mod_dialogue"));
+    if (SUCCEEDED(d->Show(g.hwnd))) {
+        IShellItem* it = nullptr;
+        if (SUCCEEDED(d->GetResult(&it))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                r = p;
+                CoTaskMemFree(p);
+            }
+            it->Release();
+        }
+    }
+    d->Release();
+    return r;
+#endif
+}
+
+// INSTALLER UN MOD : un zip choisi, extrait par mods.py dans mods/<id> ; puis l'activer, et reconstruire le jeu s'il
+// apporte des crochets
+void mod_installer() {
+    if (g.jeu_lance || g.cons.active) return;
+    const std::wstring zip = choisir_zip();
+    if (zip.empty()) return;
+    const std::wstring cmd = commande_python(g.recomp + ch(L"/launcher/mods.py"));
+    if (cmd.empty()) {
+        demander(T("pas_de_python"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::string s = sortie_commande(cmd + L" installer " + entre_guillemets(zip) + L" " + entre_guillemets(mods_dossier()), 120000);
+    const std::string erreur = apres_marque(s, "@erreur ");
+    const std::string id = apres_marque(s, "@mod ");
+    if (id.empty() || s.find("@ok") == std::string::npos) {
+        jlog(L"mod install failed: %ls: %ls", zip.c_str(), wide(erreur.empty() ? s : erreur).c_str());
+        wchar_t q[1024];
+        swprintf(q, 1024, T("mod_echec"), wide(erreur.empty() ? std::string("?") : erreur).c_str());
+        demander(q, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::wstring nom = wide(apres_marque(s, "@nom "));
+    const bool crochets = apres_marque(s, "@hooks ") == "1";
+    jlog(L"mod installed: %ls (%ls) from %ls%ls", wide(id).c_str(), nom.c_str(), zip.c_str(), crochets ? L", with hooks" : L"");
+    mods_lister();
+    std::vector<std::string> a = mods_actifs();
+    const bool deja = std::find(a.begin(), a.end(), id) != a.end();
+    wchar_t q[1024];
+    swprintf(q, 1024, T(deja ? "mod_mis_a_jour" : "mod_installe_q"), nom.c_str());
+    if (deja) demander(q, MB_OK);
+    else if (demander(q, MB_YESNO)) {
+        a.push_back(id);
+        mods_actifs_ecrire(a);
+        mods_lister();
+    }
+    if (crochets) mod_proposer_reconstruction();
+
+}
+
+void basculer(Page p) {
+    g.page = g.page == p ? Page::Aucune : p;
+    if (g.page == Page::Mods) mods_lister();
+}
 
 void action(int z) {
     if (g.question.active) {   // question à l'écran : seuls ses boutons répondent
@@ -1825,7 +1992,21 @@ void action(int z) {
         pad_affecter(i, e);
         return;
     }
+    if (z >= Z_MOD0 && z <= Z_MOD_FIN) {   // page Mods : activer / désactiver
+        mod_basculer(z - Z_MOD0);
+        return;
+    }
+    if (z >= Z_MODRET0 && z <= Z_MODRET_FIN) {   // page Mods : retirer (à la corbeille)
+        mod_retirer(z - Z_MODRET0);
+        return;
+    }
     switch (z) {
+    case Z_MENU_MODS: basculer(Page::Mods); return;
+    case Z_MOD_INSTALLER: mod_installer(); return;
+    case Z_MOD_DOSSIER:
+        CreateDirectoryW(mods_dossier().c_str(), nullptr);
+        ShellExecuteW(g.hwnd, L"open", mods_dossier().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
     case Z_ONGLET_CLAVIER: g.onglet_controles = 0; return;
     case Z_ONGLET_MANETTE: g.onglet_controles = 1; return;
     case Z_ONGLET_SOURIS: g.onglet_controles = 2; return;
@@ -2432,6 +2613,63 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }  // namespace
 
 int fils_effectifs() { return g.fils ? g.fils : std::max(1, g.fils_max - 1); }
+
+std::wstring mods_dossier() {
+    if (const wchar_t* e = _wgetenv(L"RECOMP_MODS_DIR"))   // comme le jeu (plugin.cpp)
+        if (*e) return e;
+    return parent(g.recomp) + ch(L"/mods");
+}
+
+namespace {
+// valeur d'une chaîne d'un objet JSON simple (mod.json) : « "cle": "valeur" », échappements de base ; vide sinon
+std::string champ_json(const std::string& s, const char* cle) {
+    const std::string k = std::string("\"") + cle + "\"";
+    size_t i = s.find(k);
+    if (i == std::string::npos) return {};
+    i = s.find_first_not_of(" \t\r\n", i + k.size());
+    if (i == std::string::npos || s[i] != ':') return {};
+    i = s.find_first_not_of(" \t\r\n", i + 1);
+    if (i == std::string::npos || s[i] != '"') return {};
+    std::string r;
+    for (i++; i < s.size() && s[i] != '"'; i++) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            const char e = s[++i];
+            r += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+        } else {
+            r += s[i];
+        }
+    }
+    return r.size() > 300 ? r.substr(0, 300) : r;
+}
+}  // namespace
+
+void mods_lister() {
+    g.mods.clear();
+    const std::vector<std::string> actifs = mods_actifs();
+    WIN32_FIND_DATAW fd;
+    const std::wstring base = mods_dossier();
+    HANDLE h = FindFirstFileW((base + ch(L"/*")).c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+            Mod m;
+            m.id = utf8(fd.cFileName);
+            const std::wstring d = base + ch(L"/") + fd.cFileName;
+            std::string json;
+            for (const std::string& l : lignes_fichier(d + ch(L"/mod.json"))) json += l + "\n";
+            m.nom = wide(champ_json(json, "name"));
+            if (m.nom.empty()) m.nom = fd.cFileName;
+            m.version = wide(champ_json(json, "version"));
+            m.description = wide(champ_json(json, "description"));
+            m.greffon = existe(d + ch(L"/plugin"));
+            m.crochets = existe(d + ch(L"/hooks.txt"));
+            m.actif = std::find(actifs.begin(), actifs.end(), m.id) != actifs.end();
+            g.mods.push_back(std::move(m));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(g.mods.begin(), g.mods.end(), [](const Mod& a, const Mod& b) { return a.nom < b.nom; });
+}
 int touches_prereglage_courant() { return prereglage_courant(); }   // pour dessin.cpp (page Contrôles)
 int raccourci_etat() {   // pour dessin.cpp (page Réglages) : relu au plus une fois par seconde
     const ULONGLONG t = GetTickCount64();

@@ -445,6 +445,8 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         else HLOG("cfg", "%s: %s = '%s' invalid (a, b, x, y, l, r, zl, zr, plus, minus, lstick, rstick, up, down, "
                          "left, right, ls_up … rs_right, left_sl, left_sr, right_sl, right_sr, none): ignored", src,
                   k.c_str(), v.c_str());
+    } else if (k == "mods") {   // greffons natifs (plugin.cpp) : lus au démarrage seulement
+        g_settings.mods = v;
     } else if (k == "show_fps") {
         bool b;
         if (parse_bool(v, &b)) g_settings.show_fps = b;

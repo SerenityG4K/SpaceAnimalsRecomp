@@ -553,13 +553,15 @@ void bouton_principal(float t) {
 }
 
 void menu() {
+    // sept entrées entre le bouton principal et le bloc de la copie : 29 unités de l'une à l'autre (MODS, 2026-12-07)
     struct { int id; const char* cle; float y; Page p; } items[] = {
-        {Z_MENU_GRAPHISMES, "graphismes", 262, Page::Graphismes},
-        {Z_MENU_REGLAGES, "reglages", 294, Page::Reglages},
-        {Z_MENU_CONTROLES, "controles", 326, Page::Controles},
-        {Z_MENU_CONSTRUCTION, "construction", 358, Page::Construction},
-        {Z_MENU_RAPPORT, "rapport", 390, Page::Aucune},
-        {Z_MENU_QUITTER, "quitter", 422, Page::Aucune},
+        {Z_MENU_GRAPHISMES, "graphismes", 256, Page::Graphismes},
+        {Z_MENU_REGLAGES, "reglages", 285, Page::Reglages},
+        {Z_MENU_CONTROLES, "controles", 314, Page::Controles},
+        {Z_MENU_MODS, "mods", 343, Page::Mods},
+        {Z_MENU_CONSTRUCTION, "construction", 372, Page::Construction},
+        {Z_MENU_RAPPORT, "rapport", 401, Page::Aucune},
+        {Z_MENU_QUITTER, "quitter", 430, Page::Aucune},
     };
     for (auto& it : items) {
         const bool actif = it.id != Z_MENU_QUITTER && it.id != Z_MENU_RAPPORT && g.page == it.p;
@@ -795,6 +797,44 @@ void page_reglages() {
     else swprintf(v, 64, L"%d", g.fils);
     selecteur(y, v, Z_FILS_G, Z_FILS_D);
     bouton_contour(PX0 + 24, PY1 - 46, PX0 + 262, PY1 - 18, T("reconstruire"), Z_RECONSTRUIRE, libre && g.copie_ok);
+}
+
+// Page Mods (2026-12-07) : les mods de <installation>/mods, activés ou non (« mods = » de recomp.ini), installés depuis
+// un zip (mods.py), retirés à la corbeille. Leurs options sont dans le menu du jeu (F1, onglet Mods).
+void page_mods() {
+    panneau(T("mods_titre"));
+    float y = PY0 + 58;
+    const bool libre = !g.jeu_lance && !g.cons.active;
+    texte(T("mods_aide"), F_PETIT, PX0 + 24, y, GRIS, 1.f, 0.f, 0, PX1 - PX0 - 48);
+    y += 28;
+    if (g.mods.empty()) {
+        texte(T("mods_aucun"), F_CORPS, PX0 + 24, y + 6, TEXTE, 0.8f);
+    }
+    const int n = std::min<int>((int)g.mods.size(), Z_MOD_FIN - Z_MOD0 + 1);
+    const float h = 50, ybas = PY1 - 60;
+    int montres = 0;
+    for (int i = 0; i < n && y + h <= ybas; i++, montres++) {
+        const Mod& m = g.mods[i];
+        rect(PX0 + 16, y, PX1 - 16, y + h - 6, NOIR, 0.45f);
+        cadre(PX0 + 16, y, PX1 - 16, y + h - 6, VERT, m.actif ? 0.45f : 0.14f);
+        std::wstring titre_m = m.nom;
+        if (!m.version.empty()) titre_m += L"  " + m.version;
+        texte(titre_m, F_CORPS, PX0 + 28, y + 5, m.actif ? BLANC : TEXTE, 1.f, 0.3f, 0, 360);
+        std::wstring sous = m.description;
+        if (sous.empty()) sous = wide(m.id);
+        if (m.crochets) sous = std::wstring(T("mods_crochets")) + L"  ·  " + sous;
+        texte(sous, F_PETIT, PX0 + 28, y + 25, m.crochets ? AMBRE : GRIS, 1.f, 0.f, 0, 340);
+        bouton_contour(PX1 - 232, y + 9, PX1 - 112, y + 35, T(m.actif ? "mod_actif" : "mod_inactif"), Z_MOD0 + i, libre);
+        bouton_contour(PX1 - 104, y + 9, PX1 - 28, y + 35, T("mod_retirer"), Z_MODRET0 + i, libre);
+        y += h;
+    }
+    if (montres < (int)g.mods.size()) {
+        wchar_t v[96];
+        swprintf(v, 96, T("mods_autres"), (int)g.mods.size() - montres);
+        texte(v, F_PETIT, PX0 + 28, y + 2, GRIS);
+    }
+    bouton_contour(PX0 + 24, PY1 - 46, PX0 + 262, PY1 - 18, T("mod_installer"), Z_MOD_INSTALLER, libre);
+    bouton_contour(PX0 + 274, PY1 - 46, PX0 + 470, PY1 - 18, T("mod_dossier"), Z_MOD_DOSSIER);
 }
 
 // Page Graphismes (2026-11-12, demande de l'utilisateur) : tout ce qui touche à l'image (recomp.ini du jeu). Le soir,
@@ -1924,6 +1964,7 @@ void dessin_image() {
     else if (g.page == Page::Controles) page_controles();
     else if (g.page == Page::Construction) page_construction(t);
     else if (g.page == Page::Graphismes) page_graphismes();
+    else if (g.page == Page::Mods) page_mods();
     bandeau(t);
     barre_haut();
     if (g.question.active) boite_question();
