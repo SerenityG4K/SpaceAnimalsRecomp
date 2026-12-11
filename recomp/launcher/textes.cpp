@@ -1,6 +1,7 @@
-// Textes du launcher, en français et en anglais.
+// Textes du launcher : le français et l'anglais ici, les autres langues dans langues/<code>.inc (textes_langues.cpp).
 #include "lanceur.h"
 
+#include <cstdlib>
 #include <cstring>
 
 namespace lz {
@@ -14,6 +15,21 @@ struct Texte {
 
 const Texte TEXTES[] = {
     {"sous_titre", L"REMAKE  [RECOMPILED]", L"REMAKE  [RECOMPILED]"},
+    {"langue_titre", L"LANGUE", L"LANGUAGE"},
+    {"copie_introuvable", L"Copie introuvable : ", L"Copy not found: "},
+    {"copie_non_reconnue", L"Copie non reconnue : il faut Star Fox avec la mise à jour 2.0.0 (v131072).",
+     L"Copy not recognized: Star Fox with update 2.0.0 (v131072) is required."},
+    {"quitter_tache", L"Une tâche est en cours (construction, shaders, mise à jour ou déplacement). L'arrêter et quitter ?",
+     L"A task is running (build, shaders, update or move). Stop it and quit?"},
+    {"ou", L"ou", L"or"},
+    {"pad_aucun", L"Aucun", L"None"},
+    {"pad_stick_g", L"Stick L", L"L stick"},
+    {"pad_stick_d", L"Stick R", L"R stick"},
+    {"pad_croix", L"Croix", L"D-pad"},
+    {"pad_micro", L"Micro", L"Mic"},
+    {"pad_palette_d", L"Palette D", L"Paddle R"},
+    {"pad_palette_g", L"Palette G", L"Paddle L"},
+    {"pad_pave", L"Pavé tactile", L"Touchpad"},
     {"ligne_version", L"PORT NATIF PC  ·  VERSION %ls", L"NATIVE PC PORT  ·  VERSION %ls"},
     {"recompiler", L"RECOMPILER LE JEU", L"BUILD THE GAME"},
     {"jouer", L"JOUER", L"PLAY"},
@@ -68,6 +84,28 @@ const Texte TEXTES[] = {
      L"   ·   gamepad and keyboard   ·   no emulation   ·   your files never leave your PC   ·   "},
     // réglages
     {"reg_titre", L"RÉGLAGES", L"SETTINGS"},
+    {"mods", L"MODS", L"MODS"},
+    {"mods_titre", L"MODS", L"MODS"},
+    {"mods_aide", L"Les mods activés se chargent au lancement du jeu. Leurs options : OPTIONS, ou dans le jeu F1, onglet Mods.",
+     L"Enabled mods load when the game starts. Their options: OPTIONS, or in the game F1, Mods tab."},
+    {"mods_aucun", L"Aucun mod installé.", L"No mod installed."},
+    {"mods_autres", L"… et %d autres (dossier mods)", L"… and %d more (mods folder)"},
+    {"mods_crochets", L"CHANGE LE CODE DU JEU", L"CHANGES THE GAME'S CODE"},
+    {"mod_actif", L"ACTIVÉ", L"ENABLED"},
+    {"mod_inactif", L"DÉSACTIVÉ", L"DISABLED"},
+    {"mod_retirer", L"RETIRER", L"REMOVE"},
+    {"mod_options", L"OPTIONS", L"OPTIONS"},
+    {"mod_installer", L"INSTALLER UN MOD (ZIP)", L"INSTALL A MOD (ZIP)"},
+    {"mod_dossier", L"OUVRIR LE DOSSIER", L"OPEN THE FOLDER"},
+    {"mod_dialogue", L"Choisir l'archive du mod", L"Choose the mod's archive"},
+    {"filtre_zip", L"Archive zip (*.zip)", L"Zip archive (*.zip)"},
+    {"mod_installe_q", L"« %ls » est installé.\n\nL'activer maintenant ?", L"\"%ls\" is installed.\n\nEnable it now?"},
+    {"mod_mis_a_jour", L"« %ls » est mis à jour.", L"\"%ls\" is updated."},
+    {"mod_echec", L"Le mod n'a pas pu être installé :\n\n%ls", L"The mod could not be installed:\n\n%ls"},
+    {"mod_reconstruire_q", L"Ce mod change le code du jeu : le jeu doit être reconstruit (seules les parties concernées sont refaites).\n\nReconstruire maintenant ?",
+     L"This mod changes the game's code: the game must be rebuilt (only the affected parts are redone).\n\nRebuild now?"},
+    {"mod_retirer_q", L"Retirer « %ls » ?\n\nSon dossier est supprimé (à la corbeille sous Windows) ; ses réglages restent.", L"Remove \"%ls\"?\n\nIts folder is deleted (to the Recycle Bin on Windows); its settings stay."},
+    {"mod_retirer_echec", L"Le dossier du mod n'a pas pu être retiré (le jeu est-il ouvert ?).", L"The mod's folder could not be removed (is the game open?)."},
     {"reg_copie", L"Copie du jeu", L"Game copy"},
     {"parcourir", L"Parcourir…", L"Browse…"},
     {"aucune", L"aucune", L"none"},
@@ -390,9 +428,72 @@ std::wstring nom_langue_jeu(const std::string& code) {
     return std::wstring(code.begin(), code.end());
 }
 
+// Langues du launcher : les mêmes codes, dans le même ordre, que celles de mkw-recomp (i18n/ui) ; le français et
+// l'anglais sont dans TEXTES, les autres dans langues/<code>.inc (textes_langues.cpp), où une clé absente donne l'anglais.
+const char* const LANGUES_UI[] = {"en", "ja", "fr", "de", "it", "es", "nl", "pt", "pt-BR", "ru", "zh-Hans", "zh-Hant", "ko",
+                                  "es-419", "ca", "gl", "eu", "pl", "tr", "uk", "th", "vi", "id", "ar", "hi"};
+const int NB_LANGUES_UI = (int)(sizeof LANGUES_UI / sizeof LANGUES_UI[0]);
+
+std::wstring nom_langue_ui(const std::string& code) {
+    static const struct { const char* code; const wchar_t* nom; } N[] = {
+        {"en", L"English"}, {"ja", L"日本語"}, {"fr", L"Français"}, {"de", L"Deutsch"}, {"it", L"Italiano"},
+        {"es", L"Español (España)"}, {"nl", L"Nederlands"}, {"pt", L"Português (Portugal)"},
+        {"pt-BR", L"Português (Brasil)"}, {"ru", L"Русский"}, {"zh-Hans", L"简体中文"}, {"zh-Hant", L"繁體中文"},
+        {"ko", L"한국어"}, {"es-419", L"Español (Latinoamérica)"}, {"ca", L"Català"}, {"gl", L"Galego"},
+        {"eu", L"Euskara"}, {"pl", L"Polski"}, {"tr", L"Türkçe"}, {"uk", L"Українська"}, {"th", L"ไทย"},
+        {"vi", L"Tiếng Việt"}, {"id", L"Bahasa Indonesia"}, {"ar", L"العربية"}, {"hi", L"हिन्दी"},
+    };
+    for (auto& n : N)
+        if (code == n.code) return n.nom;
+    return std::wstring(code.begin(), code.end());
+}
+
+bool langue_ui_connue(const std::string& code) {
+    for (int i = 0; i < NB_LANGUES_UI; i++)
+        if (code == LANGUES_UI[i]) return true;
+    return false;
+}
+
+// Langue du système (« pt-BR », « zh_TW », « de-AT ») → langue du launcher, comme mkw-recomp (ui_text.c,
+// system_menu_lang) : portugais du Brésil pour le Brésil seulement, chinois traditionnel pour l'écriture Hant, Taïwan,
+// Hong Kong et Macao, espagnol d'Amérique latine pour toute région sauf l'Espagne ; « en » pour une langue absente.
+std::string langue_ui_systeme() {
+    std::string tag;
+#ifdef _WIN32
+    wchar_t nom[LOCALE_NAME_MAX_LENGTH] = {};
+    if (LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), nom, LOCALE_NAME_MAX_LENGTH, 0) > 0)
+        tag = utf8(nom);
+#else
+    for (const char* v : {"LC_ALL", "LC_MESSAGES", "LANG"})
+        if (const char* e = getenv(v); e && *e && strcmp(e, "C") && strcmp(e, "POSIX")) {
+            tag = e;
+            break;
+        }
+#endif
+    if (tag.size() < 2) return "en";
+    const std::string lang = tag.substr(0, 2), reste = tag.substr(2);
+    if (!reste.empty() && reste[0] != '-' && reste[0] != '_') return "en";
+    if (lang == "pt") return reste.find("BR") != std::string::npos ? "pt-BR" : "pt";
+    if (lang == "es") return reste.size() >= 3 && reste.compare(1, 2, "ES") != 0 ? "es-419" : "es";
+    if (lang == "zh")
+        return reste.find("Hant") != std::string::npos || reste.find("TW") != std::string::npos ||
+                       reste.find("HK") != std::string::npos || reste.find("MO") != std::string::npos
+                   ? "zh-Hant"
+                   : "zh-Hans";
+    return langue_ui_connue(lang) ? lang : "en";
+}
+
+// textes_langues.cpp : le texte de cle dans une langue autre que le français et l'anglais, nullptr s'il n'y est pas
+const wchar_t* texte_langue(const std::string& langue, const char* cle);
+
 const wchar_t* T(const char* cle) {
     for (const Texte& t : TEXTES)
-        if (!strcmp(t.cle, cle)) return g.langue == Langue::Fr ? t.fr : t.en;
+        if (!strcmp(t.cle, cle)) {
+            if (g.langue == "fr") return t.fr;
+            if (g.langue != "en")
+                if (const wchar_t* x = texte_langue(g.langue, cle)) return x;
+            return t.en;
+        }
     return L"?";
 }
 
