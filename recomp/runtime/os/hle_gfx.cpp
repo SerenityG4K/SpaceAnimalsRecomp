@@ -107,6 +107,7 @@ bool wide_display(int* w, int* h) {
             int sw = 0, sh = 0;
             gfx_screen_size(&sw, &sh);
             r = sw > 0 && sh > 0 ? (double)sw / sh : 16.0 / 9;
+            if (r > 4.0) r = 4.0;   // comme parse_ratio : format automatique borné à 4:1 (pas de débordement)
         }
         int dw = (int)kDisplayW[mode];
         if (r > 16.0 / 9 + 0.01) dw = (int)lround(dh * r / 2) * 2;   // largeur paire
