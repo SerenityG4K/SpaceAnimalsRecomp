@@ -701,6 +701,11 @@ bool video() {
         SDL_SetHint(SDL_HINT_APP_NAME, "StarFox Remake [recompiled]");
         SDL_SetHint(SDL_HINT_APP_ID, "spaceanimalsrecomp");
         SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
+        // L'image est faite par cairo et copiée dans la surface de la fenêtre : la surface « accélérée » de SDL
+        // (une texture d'un rendu OpenGL) n'apporte rien et charge le pilote GL. Sous X11 / Xwayland avec le pilote
+        // NVIDIA, glXCreateContext y échoue (BadValue) et Xlib arrête le launcher au démarrage. La variable
+        // d'environnement SDL_FRAMEBUFFER_ACCELERATION l'emporte toujours sur ce choix.
+        SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
         if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
             fprintf(stderr, "lanceur: SDL video: %s\n", SDL_GetError());
             return false;
