@@ -4,6 +4,7 @@
 // Linux : les mêmes appels Direct2D et DirectWrite, réalisés sur cairo et pango (d2d_cairo.h) ; l'image est copiée dans
 // la surface de la fenêtre SDL.
 #include "lanceur.h"
+#include "explorateur.h"
 
 #ifdef _WIN32
 #include <d3d11.h>
@@ -1873,6 +1874,270 @@ int zone_sous(float x, float y) {
     return Z_AUCUNE;
 }
 
+// ---- explorateur de fichiers (explorateur.h) : un tiroir à droite, par-dessus l'accueil et les pages ; seules ses
+// zones restent cliquables. Repère : la fenêtre logique de 1000 × 600.
+namespace exd {
+constexpr float X0 = 330, X1 = LARGEUR, HAUT = 122, PIED = 522;
+constexpr float LIGNE_H = 26, LIGNE_PAS = 28, LIEU_H = 34, LIEU_PAS = 36;
+}  // namespace exd
+
+// pictogramme de s × s en traits (ex::ICONE_*)
+void icone_ex(int i, float x, float y, float s, uint32_t c, float a) {
+    const float e = 1.3f;
+    auto L = [&](float ax, float ay, float bx, float by) { ligne(x + ax * s, y + ay * s, x + bx * s, y + by * s, c, a, e); };
+    switch (i) {
+    case ex::ICONE_DOSSIER:
+        rect(x, y + .28f * s, x + s, y + .92f * s, c, a * 0.14f);
+        arrondi(x, y + .28f * s, x + s, y + .92f * s, 1.5f, c, a, false, e);
+        L(0, .28f, 0, .12f), L(0, .12f, .4f, .12f), L(.4f, .12f, .52f, .28f);
+        break;
+    case ex::ICONE_FICHIER:
+    case ex::ICONE_DOCUMENTS:
+        L(.15f, 0, .62f, 0), L(.62f, 0, .85f, .24f), L(.85f, .24f, .85f, 1), L(.85f, 1, .15f, 1), L(.15f, 1, .15f, 0);
+        L(.62f, 0, .62f, .24f), L(.62f, .24f, .85f, .24f);
+        if (i == ex::ICONE_DOCUMENTS) L(.3f, .5f, .7f, .5f), L(.3f, .7f, .7f, .7f);
+        break;
+    case ex::ICONE_PAQUET:
+        cadre(x + .1f * s, y + .18f * s, x + .9f * s, y + s, c, a, e);
+        L(.1f, .38f, .9f, .38f), L(.5f, .18f, .5f, .6f);
+        break;
+    case ex::ICONE_PROGRAMME:
+        cadre(x, y + .1f * s, x + s, y + .9f * s, c, a, e);
+        L(.22f, .35f, .4f, .5f), L(.4f, .5f, .22f, .65f), L(.5f, .66f, .75f, .66f);
+        break;
+    case ex::ICONE_DISQUE:
+        arrondi(x, y + .3f * s, x + s, y + .78f * s, 2.f, c, a, false, e);
+        rond(x + .78f * s, y + .54f * s, 1.4f, c, a, true);
+        break;
+    case ex::ICONE_PERSO:
+        L(0, .48f, .5f, .06f), L(.5f, .06f, 1, .48f);
+        cadre(x + .16f * s, y + .42f * s, x + .84f * s, y + s, c, a, e);
+        break;
+    case ex::ICONE_TELECHARGEMENTS:
+        L(.5f, 0, .5f, .66f), L(.24f, .42f, .5f, .68f), L(.5f, .68f, .76f, .42f), L(.08f, .95f, .92f, .95f);
+        break;
+    case ex::ICONE_BUREAU:
+    case ex::ICONE_ORDINATEUR:
+        cadre(x, y + .06f * s, x + s, y + .7f * s, c, a, e);
+        L(.5f, .7f, .5f, .9f), L(.25f, .92f, .75f, .92f);
+        break;
+    case ex::ICONE_STEAM:   // des livres
+        cadre(x + .05f * s, y + .1f * s, x + .3f * s, y + s, c, a, e);
+        cadre(x + .36f * s, y + .1f * s, x + .6f * s, y + s, c, a, e);
+        L(.7f, .16f, .95f, .1f), L(.95f, .1f, .98f, .98f), L(.98f, .98f, .74f, 1), L(.74f, 1, .7f, .16f);
+        break;
+    case ex::ICONE_CARTE:
+        L(.2f, .2f, .4f, 0), L(.4f, 0, .82f, 0), L(.82f, 0, .82f, 1), L(.82f, 1, .2f, 1), L(.2f, 1, .2f, .2f);
+        L(.45f, .14f, .45f, .3f), L(.6f, .14f, .6f, .3f);
+        break;
+    case ex::ICONE_RESEAU:
+        rond(x + .5f * s, y + .5f * s, .46f * s, c, a, false, e);
+        L(.04f, .5f, .96f, .5f), L(.5f, .04f, .5f, .96f);
+        break;
+    case ex::ICONE_CADENAS:
+        arrondi(x + .12f * s, y + .45f * s, x + .88f * s, y + s, 1.5f, c, a, false, e);
+        L(.3f, .45f, .3f, .25f), L(.7f, .45f, .7f, .25f), L(.3f, .25f, .5f, .05f), L(.5f, .05f, .7f, .25f);
+        break;
+    default:   // ICONE_ATTENTION
+        L(.5f, 0, 1, .95f), L(1, .95f, 0, .95f), L(0, .95f, .5f, 0), L(.5f, .35f, .5f, .65f);
+        rond(x + .5f * s, y + .8f * s, 1.2f, c, a, true);
+        break;
+    }
+}
+
+// Défilement d'une colonne : la ligne sélectionnée à la manette (ou au clavier) devient visible quand la sélection
+// change ; entre-temps la molette et le stick droit défilent librement. Rend le défilement borné.
+float suivre_ex(float defil, int z0, int n, float pas, float h, float vis) {
+    ex::Etat& s = ex::g_ex;
+    const int z = g.zone_survol;
+    if (g.pad_nav && z >= z0 && z < z0 + n && z != s.vu) {
+        s.vu = z;
+        const float y = (z - z0) * pas;
+        if (y < defil) defil = y;
+        if (y + h > defil + vis) defil = y + h - vis;
+    }
+    return std::clamp(defil, 0.f, std::max(0.f, n * pas - (pas - h) - vis));
+}
+
+void barre_defil(float x, float y0, float y1, float defil, float total) {
+    const float vis = y1 - y0;
+    if (total <= vis) return;
+    const float bh = std::max(18.f, vis * vis / total), by = y0 + (vis - bh) * (defil / (total - vis));
+    rect(x, y0, x + 2, y1, VERT, 0.10f);
+    rect(x, by, x + 2, by + bh, VERT, 0.55f);
+}
+
+void explorateur_dessin() {
+    using namespace exd;
+    ex::Etat& s = ex::g_ex;
+    g_zones.clear();
+    g_sels.clear();
+    g_onglets.clear();
+    rect(0, 0, LARGEUR, HAUTEUR, NOIR, 0.62f);
+    rect(X0, 0, X1, HAUTEUR, 0x010402, 0.97f);
+    ligne(X0, 0, X0, HAUTEUR, VERT, 0.45f);
+    equerres(X0 - 1, 1, X1 - 1, HAUTEUR - 1, 18, VERT, 0.9f);
+    // en-tête : le pictogramme, ce qui est choisi, fermer
+    icone_ex(s.req.mode == ex::Mode::Fichier ? ex::ICONE_FICHIER : ex::ICONE_DOSSIER, X0 + 24, 17, 16, VERT, 1.f);
+    texte(s.req.titre, F_PANNEAU, X0 + 50, 18, VERT, 1.f, 3.f, 0, X1 - X0 - 120);
+    {
+        const float x = X1 - 44, y = 14;
+        zone(D2D1::RectF(x, y, x + 26, y + 26), Z_EX_FERMER);
+        const uint32_t c = survol(Z_EX_FERMER) ? BLANC : GRIS;
+        ligne(x + 8, y + 8, x + 18, y + 18, c, 1.f, 1.2f);
+        ligne(x + 18, y + 8, x + 8, y + 18, c, 1.f, 1.2f);
+    }
+    ligne(X0 + 24, 48, X1 - 24, 48, VERT, 0.18f);
+    // le chemin : dossier parent, puis le chemin (ou « Ce PC »), puis ses étapes
+    const float py = 58, ph = 28;
+    bouton_contour(X0 + 24, py, X0 + 128, py + ph, T("ex_haut"), Z_EX_HAUT, ex::peut_monter());
+    rect(X0 + 138, py, X1 - 24, py + ph, NOIR, 0.65f);
+    cadre(X0 + 138, py, X1 - 24, py + ph, VERT, 0.32f);
+    texte(s.chemin.empty() ? std::wstring(T("ex_ordinateur")) : wide(s.chemin), F_CORPS, X0 + 150, py + 5,
+          s.chemin.empty() ? GRIS : TEXTE, 1.f, 0.f, 0, X1 - X0 - 186);
+    {
+        const std::vector<ex::Miette> m = ex::miettes();
+        float x = X0 + 26;
+        const float y = 94;
+        for (size_t i = 0; i < m.size(); i++) {
+            const bool der = i + 1 == m.size();
+            const int z = Z_EX_MIETTE0 + (int)i;
+            const float w = std::min(160.f, largeur_texte(mise(m[i].libelle, F_PETIT, 160.f, 0.3f)));
+            if (x + w > X1 - 30) break;
+            texte(m[i].libelle, F_PETIT, x, y, der ? BLANC : survol(z) ? BLANC : VERT_PALE, 1.f, 0.3f, 0, 160.f);
+            if (!der) {
+                zone(D2D1::RectF(x - 4, y - 3, x + w + 4, y + 17), z);
+                texte(L"›", F_PETIT, x + w + 6, y, GRIS);
+            }
+            x += w + 20;
+        }
+    }
+    // colonnes : les lieux à gauche (pas en mode Parcourir), le dossier ouvert à droite
+    float lx0 = X0 + 16;
+    const float cy0 = HAUT + 20, cy1 = PIED - 6;
+    if (!ex::parcourir()) {
+        const float a0 = X0 + 14, a1 = X0 + 202;
+        texte(T("ex_lieux"), F_PETIT, a0 + 8, HAUT, GRIS, 1.f, 2.f);
+        const int n = (int)s.places.size(), cour = ex::lieu_courant();
+        s.defil_lieux = suivre_ex(s.defil_lieux, Z_EX_LIEU0, n, LIEU_PAS, LIEU_H, cy1 - cy0);
+        g_dc->PushAxisAlignedClip(D2D1::RectF(a0 - 4, cy0, a1 + 4, cy1), D2D1_ANTIALIAS_MODE_ALIASED);
+        for (int i = 0; i < n; i++) {
+            const float y = cy0 + i * LIEU_PAS - s.defil_lieux;
+            if (y + LIEU_H < cy0 || y > cy1) continue;
+            const ex::Place& p = s.places[i];
+            const int z = Z_EX_LIEU0 + i;
+            const bool ici = i == cour, sv = survol(z);
+            if (sv) rect(a0, y, a1, y + LIEU_H, VERT, 0.16f);
+            if (ici) rect(a0, y + 7, a0 + 3, y + LIEU_H - 7, VERT, 1.f);
+            const uint32_t c = ici ? VERT : sv ? BLANC : VERT_PALE;
+            icone_ex(ex::icone_lieu(p.genre), a0 + 10, y + (LIEU_H - 14) / 2, 14, c, 1.f);
+            const std::wstring l = ex::libelle_lieu(p), d = ex::detail_lieu(p);
+            const float tx = a0 + 32, tw = a1 - tx - 4;
+            if (d.empty()) texte(l, F_CORPS, tx, y + 8, ici ? VERT : TEXTE, 1.f, 0.f, 0, tw);
+            else {
+                texte(l, F_CORPS, tx, y + 1, ici ? VERT : TEXTE, 1.f, 0.f, 0, tw);
+                texte(d, F_PETIT, tx, y + 18, GRIS, 1.f, 0.f, 0, tw);
+            }
+            zone(D2D1::RectF(a0, std::max(y, cy0), a1, std::min(y + LIEU_H, cy1)), z);
+        }
+        g_dc->PopAxisAlignedClip();
+        barre_defil(a1 + 2, cy0, cy1, s.defil_lieux, n * LIEU_PAS);
+        ligne(X0 + 210, HAUT, X0 + 210, PIED - 8, VERT, 0.16f);
+        lx0 = X0 + 218;
+    }
+    {
+        const float lx1 = X1 - 16, taille_d = lx1 - 12, date_d = taille_d - 84;
+        const bool disques = s.chemin.empty();
+        texte(T("ex_nom"), F_PETIT, lx0 + 34, HAUT, GRIS, 1.f, 2.f);
+        if (!disques) {
+            texte(T("ex_modifie"), F_PETIT, date_d, HAUT, GRIS, 1.f, 2.f, 2);
+            texte(T("ex_taille"), F_PETIT, taille_d, HAUT, GRIS, 1.f, 2.f, 2);
+        }
+        const int n = (int)s.lignes.size();
+        s.defil = suivre_ex(s.defil, Z_EX_LIGNE0, n, LIGNE_PAS, LIGNE_H, cy1 - cy0);
+        g_dc->PushAxisAlignedClip(D2D1::RectF(lx0 - 4, cy0, lx1 + 4, cy1), D2D1_ANTIALIAS_MODE_ALIASED);
+        const int i0 = std::max(0, (int)(s.defil / LIGNE_PAS) - 1);
+        for (int i = i0; i < n; i++) {
+            const float y = cy0 + i * LIGNE_PAS - s.defil;
+            if (y > cy1) break;
+            const ex::Entree& e = s.lignes[i];
+            const int z = Z_EX_LIGNE0 + i;
+            const bool sv = survol(z);
+            const float a = e.grise ? 0.42f : 1.f;
+            if (sv) rect(lx0, y, lx1, y + LIGNE_H, VERT, 0.16f);
+            icone_ex(ex::icone_entree(e), lx0 + 10, y + 6, 14, e.dossier || e.pris ? VERT : GRIS, a);
+            const float nd = disques || !e.detail.empty() ? taille_d - 150 : date_d - 96;
+            texte(wide(e.nom), F_CORPS, lx0 + 34, y + 5, sv ? BLANC : TEXTE, a, 0.f, 0, std::max(40.f, nd - lx0 - 34));
+            if (!e.detail.empty()) texte(wide(e.detail), F_PETIT, taille_d, y + 7, GRIS, a, 0.f, 2);
+            else {
+                const std::wstring d = ex::date_texte(e.mtime), t = e.dossier ? L"" : ex::taille_texte(e.taille);
+                if (!d.empty()) texte(d, F_PETIT, date_d, y + 7, GRIS, a, 0.f, 2);
+                if (!t.empty()) texte(t, F_PETIT, taille_d, y + 7, GRIS, a, 0.f, 2);
+            }
+            zone(D2D1::RectF(lx0, std::max(y, cy0), lx1, std::min(y + LIGNE_H, cy1)), z);
+        }
+        g_dc->PopAxisAlignedClip();
+        barre_defil(lx1 + 2, cy0, cy1, s.defil, n * LIGNE_PAS);
+        if (s.lignes.empty()) {   // dossier vide, rien de ce qui est demandé, dossier qui ne s'ouvre pas
+            std::wstring pq = ex::parcourir() ? T("ex_vide_dossier") : T("ex_vide");
+            int ic = ex::ICONE_DOSSIER;
+            if (s.liste.pb == ex::Liste::Refuse) pq = T("ex_refuse"), ic = ex::ICONE_CADENAS;
+            else if (s.liste.pb == ex::Liste::Absent) pq = T("ex_absent"), ic = ex::ICONE_ATTENTION;
+            else if (s.liste.pb == ex::Liste::Illisible) pq = T("ex_illisible"), ic = ex::ICONE_ATTENTION;
+            else if (s.caches > 0) {
+                wchar_t b[200];
+                swprintf(b, 200, T("ex_vide_caches"), s.caches);
+                pq = b;
+            }
+            const float cx = (lx0 + lx1) / 2, y = (cy0 + cy1) / 2 - 40;
+            icone_ex(ic, cx - 18, y, 36, GRIS, 0.6f);
+            texte_lignes(pq, F_CORPS, cx - 150, y + 50, 300, GRIS);
+        }
+    }
+    // pied : ce qui est demandé (ou pourquoi ce n'est pas possible), puis les boutons
+    ligne(X0 + 24, PIED, X1 - 24, PIED, VERT, 0.18f);
+    float d = X1 - 24;
+    const float by = PIED + 10, bh = 28;
+    if (s.req.mode == ex::Mode::Dossier) {
+        const bool ok = !s.chemin.empty() && s.liste.pb != ex::Liste::Absent;
+        const bool sv = ok && survol(Z_EX_UTILISER);
+        const float w = 190;
+        rect(d - w, by, d, by + bh, VERT, !ok ? 0.08f : sv ? 0.95f : 0.75f);
+        texte(T("ex_utiliser"), F_PETIT, d - w / 2, by + (bh - 15) / 2, ok ? NOIR : GRIS, 1.f, 2.f, 1);
+        if (ok) zone(D2D1::RectF(d - w, by, d, by + bh), Z_EX_UTILISER);
+        d -= w + 10;
+    }
+    if (ex::peut_ouvrir_systeme()) {
+        bouton_contour(d - 150, by, d, by + bh, T("ex_systeme"), Z_EX_SYSTEME);
+        d -= 160;
+    }
+    if (!s.chemin.empty() && !ex::parcourir()) {
+        bouton_contour(d - 120, by, d, by + bh, s.tout ? T("ex_moins") : T("ex_tout"), Z_EX_TOUT);
+        d -= 130;
+    }
+    texte_lignes(s.note, F_PETIT, X0 + 26, PIED + 9, std::max(80.f, d - X0 - 36), s.ton == 2 ? AMBRE : GRIS);
+    // aides : la manette quand il y en a une, sinon le clavier
+    std::wstring aide;
+    auto ajout = [&](const std::wstring& touche, const char* cle) {
+        if (!aide.empty()) aide += L"   ·   ";
+        aide += touche + L"  " + T(cle);
+    };
+    if (manettes().nb > 0) {
+        const int f = manettes().famille;
+        ajout(nom_entree(P_SUD, f), "ex_a_ouvrir");
+        ajout(nom_entree(P_EST, f), "ex_a_retour");
+        if (!ex::parcourir()) ajout(nom_entree(P_EPAULE_G, f), "ex_a_lieux");
+        ajout(nom_entree(P_EPAULE_D, f), "ex_a_liste");
+        if (!s.chemin.empty() && !ex::parcourir()) ajout(nom_entree(P_NORD, f), s.tout ? "ex_moins_court" : "ex_tout_court");
+        if (s.req.mode == ex::Mode::Dossier) ajout(nom_entree(P_OUEST, f), "ex_a_utiliser");
+    } else {
+        ajout(T("ex_t_entree"), "ex_a_ouvrir");
+        ajout(T("ex_t_echap"), "ex_a_retour");
+        ajout(T("ex_t_arriere"), "ex_haut_court");
+    }
+    texte(aide, F_PETIT, X0 + 26, 572, GRIS, 1.f, 0.5f, 0, X1 - X0 - 52);
+}
+
 // Question à l'écran (lanceur.cpp, demander) : par-dessus tout, seules ses zones restent cliquables
 void boite_question() {
     const Question& q = g.question;
@@ -1926,6 +2191,7 @@ void dessin_image() {
     else if (g.page == Page::Graphismes) page_graphismes();
     bandeau(t);
     barre_haut();
+    if (ex::g_ex.ouvert) explorateur_dessin();
     if (g.question.active) boite_question();
     cadre(0, 0, LARGEUR, HAUTEUR, VERT, 0.45f);
     if (g.pad_nav)   // sélection à la manette : un cadre autour de la zone choisie (la souris, elle, la survole)

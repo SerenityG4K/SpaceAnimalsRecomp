@@ -13,7 +13,7 @@ import subprocess
 import sys
 
 ICI = os.path.dirname(os.path.abspath(__file__))
-SOURCES = ["lanceur.cpp", "dessin.cpp", "video.cpp", "textes.cpp", "manette.cpp"]
+SOURCES = ["lanceur.cpp", "dessin.cpp", "video.cpp", "textes.cpp", "manette.cpp", "explorateur.cpp"]
 LIBS = ["-ld3d11", "-ldxgi", "-ld2d1", "-ldwrite", "-lwindowscodecs", "-lmfplat", "-lmfreadwrite", "-lmfuuid", "-lole32",
         "-loleaut32", "-luuid", "-lshell32", "-lshlwapi", "-ldwmapi", "-lwinmm"]
 

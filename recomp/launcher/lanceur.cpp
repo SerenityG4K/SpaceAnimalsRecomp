@@ -5,6 +5,7 @@
 // fullbuild.py) est cherché à côté, au-dessus, ou deux niveaux au-dessus. Le jeu construit est dans
 // recomp/build/full, les extraits vidéo dans recomp/launcher/extraits, les réglages du launcher dans lanceur.ini.
 #include "lanceur.h"
+#include "explorateur.h"
 
 #ifdef _WIN32
 #include <dwmapi.h>
@@ -893,52 +894,34 @@ void reglages_ecrire() {
 }
 
 // ---------------------------------------------------------------- choix de la copie
+// (2026-12-08) l'explorateur du launcher (explorateur.h) au lieu de la boîte du système : il se mène à la manette
 void choisir_copie() {
-#ifndef _WIN32
-    const std::wstring p = plat_choisir_fichier(g.hwnd, T("dialogue_titre"), T("filtre_nup"), "nup",
-                                                g.copie.empty() ? std::wstring() : parent(g.copie));
-    if (!p.empty()) {
-        g.copie = p;
-        g.copie_ok = verifier_copie(g.copie, g.copie_message);
-        config_ecrire();
-    }
-    return;
-#else
-    IFileOpenDialog* d = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return;
-    COMDLG_FILTERSPEC filtre[] = {{T("filtre_nup"), L"*.nup"}};
-    d->SetFileTypes(1, filtre);
-    d->SetTitle(T("dialogue_titre"));
-    if (!g.copie.empty()) {
-        IShellItem* dossier = nullptr;
-        if (SUCCEEDED(SHCreateItemFromParsingName(parent(g.copie).c_str(), nullptr, IID_PPV_ARGS(&dossier)))) {
-            d->SetFolder(dossier);
-            dossier->Release();
-        }
-    }
-    if (SUCCEEDED(d->Show(g.hwnd))) {
-        IShellItem* r = nullptr;
-        if (SUCCEEDED(d->GetResult(&r))) {
-            PWSTR p = nullptr;
-            if (SUCCEEDED(r->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
-                g.copie = p;
-                CoTaskMemFree(p);
-                g.copie_ok = verifier_copie(g.copie, g.copie_message);
-                config_ecrire();
-            }
-            r->Release();
-        }
-    }
-    d->Release();
-#endif
+    ex::Requete r;
+    r.mode = ex::Mode::Fichier;
+    r.but = "copie";
+    r.titre = T("dialogue_titre");
+    r.legende = T("ex_legende_nup");
+    r.exts = {"nup"};
+    if (!g.copie.empty()) r.depart = utf8(g.copie);   // son dossier, la ligne choisie
+    const std::wstring p = explorer(r);
+    if (p.empty()) return;
+    g.copie = p;
+    g.copie_ok = verifier_copie(g.copie, g.copie_message);
+    config_ecrire();
 }
 
 // Linux : bibliothèque FSR 4 du joueur (2026-12-01). Seul un fichier .so est proposé ; le jeu vérifie à son lancement
 // qu'il s'ouvre et offre l'API du FSR (fsr.cpp, charger), et le journal du jeu dit pourquoi sinon.
 void choisir_fsr4() {
 #ifndef _WIN32
-    const std::wstring p = plat_choisir_fichier(g.hwnd, T("dialogue_fsr4"), T("filtre_so"), "so",
-                                                g.reglages.fsr4_lib.empty() ? std::wstring() : parent(g.reglages.fsr4_lib));
+    ex::Requete r;
+    r.mode = ex::Mode::Fichier;
+    r.but = "fsr4";
+    r.titre = T("dialogue_fsr4");
+    r.legende = T("ex_legende_so");
+    r.exts = {"so"};
+    if (!g.reglages.fsr4_lib.empty()) r.depart = utf8(g.reglages.fsr4_lib);
+    const std::wstring p = explorer(r);
     if (p.empty()) return;
     g.reglages.fsr4_lib = p;
     reglages_ecrire();
@@ -1417,26 +1400,12 @@ void deplacer() {
     if (essai) {
         choix = essai;
     } else {
-#ifndef _WIN32
-        choix = plat_choisir_dossier(g.hwnd, T("dep_dialogue"));
-#else
-        IFileOpenDialog* d = nullptr;
-        if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return;
-        DWORD options = 0;
-        d->GetOptions(&options);
-        d->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        d->SetTitle(T("dep_dialogue"));
-        if (SUCCEEDED(d->Show(g.hwnd))) {
-            IShellItem* r = nullptr;
-            if (SUCCEEDED(d->GetResult(&r))) {
-                PWSTR p = nullptr;
-                if (SUCCEEDED(r->GetDisplayName(SIGDN_FILESYSPATH, &p)) && p) choix = p;
-                CoTaskMemFree(p);
-                r->Release();
-            }
-        }
-        d->Release();
-#endif
+        ex::Requete r;
+        r.mode = ex::Mode::Dossier;
+        r.but = "deplacement";
+        r.titre = T("dep_dialogue");
+        r.legende = T("ex_legende_dep");
+        choix = explorer(r);
     }
     if (choix.empty() || g.cons.active || g.jeu_lance) return;
     const std::wstring script = commande_python(g.recomp + ch(L"/launcher/deplacer.py"));
@@ -1794,6 +1763,10 @@ void action(int z) {
         if (z == Z_Q_OUI || z == Z_Q_NON) g.question.reponse = z == Z_Q_OUI;
         return;
     }
+    if (ex::g_ex.ouvert) {   // explorateur à l'écran : seules ses zones répondent
+        ex::action(z);
+        return;
+    }
     if (z >= Z_SOURIS_B0 && z <= Z_SOURIS_B_FIN) {   // onglet Souris : ‹ › du bouton de la Switch d'un bouton de la souris
         const int i = (z - Z_SOURIS_B0) / 2, sens = (z - Z_SOURIS_B0) % 2 ? 1 : -1;
         int& b = g.reglages.souris_boutons[i];   // aucune (-1), puis A … croix →, sticks, SL et SR (K_RSR)
@@ -1970,7 +1943,11 @@ uint32_t g_nav_prec = 0;      // entrées (et directions du stick) de l'image pr
 ULONGLONG g_nav_repete = 0;   // direction tenue : prochaine répétition
 int g_nav_nb = 0;             // manettes vues à l'image précédente
 // Zone choisie quand rien n'est sélectionné : le bouton par défaut d'une question, sinon JOUER
-int zone_defaut() { return g.question.active ? g.question.defaut : Z_PRINCIPAL; }
+int zone_defaut() {
+    if (g.question.active) return g.question.defaut;
+    if (ex::g_ex.ouvert) return ex::g_ex.lignes.empty() ? Z_EX_FERMER : Z_EX_LIGNE0;   // explorateur : la première ligne
+    return Z_PRINCIPAL;
+}
 }  // namespace
 
 void manette_naviguer() {
@@ -2008,6 +1985,15 @@ void manette_naviguer() {
             if (m >> p & 1) dir = p;
         g_nav_repete = t + 120;
     }
+    // explorateur de fichiers : ↑ ↓ dans une colonne passent à la ligne d'à côté, même hors de la vue (elle défile)
+    const bool explo = ex::g_ex.ouvert && !g.question.active;
+    if (dir >= 0 && explo && g.pad_nav && (dir == P_HAUT || dir == P_BAS) && ex::deplacer(dir == P_HAUT ? -1 : 1)) {
+        dir = -1;
+        g.sx = g.sy = -1;
+    } else if (dir >= 0 && explo && !(g.pad_nav && zone_presente(g.zone_survol))) {   // première direction : la liste
+        ex::vers_liste();
+        dir = -1;
+    }
     if (dir >= 0) {
         int z = g.pad_nav ? g.zone_survol : Z_AUCUNE;
         if (z == Z_AUCUNE || !zone_presente(z)) {   // première direction : JOUER, ou la première zone de l'écran
@@ -2043,6 +2029,25 @@ void manette_naviguer() {
         else if (appui(P_START)) {
             const int sel = g.pad_nav && zone_presente(g.zone_survol) ? g.zone_survol : g.question.defaut;
             g.question.reponse = sel == Z_Q_OUI;
+        }
+        return;
+    }
+    if (explo) {   // explorateur : B le dossier d'avant (puis fermer), X ce dossier, Y tout afficher, LB / RB les colonnes,
+                   // Start le gestionnaire de fichiers ; le stick droit fait défiler la liste
+        if (appui(P_EST)) ex::retour();
+        else if (appui(P_OUEST)) ex::utiliser();
+        else if (appui(P_NORD) && !ex::parcourir()) ex::basculer_tout();
+        else if (appui(P_EPAULE_G)) ex::vers_lieux();
+        else if (appui(P_EPAULE_D)) ex::vers_liste();
+        else if (appui(P_START)) ex::ouvrir_systeme();
+        static ULONGLONG t_prec = 0;
+        const float dt = std::min(0.05f, (t - t_prec) / 1000.f);
+        t_prec = t;
+        const float ry = e.axes[3];
+        if (std::fabs(ry) > 0.2f) {
+            const float k = (std::fabs(ry) - 0.2f) / 0.8f;
+            const bool lieux = g.zone_survol >= Z_EX_LIEU0 && g.zone_survol <= Z_EX_LIEU_FIN;
+            ex::defiler((ry < 0 ? -1.f : 1.f) * k * k * 1400.f * dt, lieux);
         }
         return;
     }
@@ -2129,6 +2134,28 @@ bool demander(const std::wstring& texte, UINT type) {
     g.pad_nav = nav;
     g.zone_survol = nav ? survol : Z_AUCUNE;
     return q.reponse == 1;
+}
+
+// Explorateur de fichiers (explorateur.h) : comme une question, il garde la fenêtre vivante jusqu'au choix
+std::wstring explorer(const ex::Requete& r) {
+    if (!g.hwnd || !IsWindowVisible(g.hwnd) || ex::g_ex.ouvert || g.question.active) return {};
+    const int survol = g.zone_survol;
+    const bool nav = g.pad_nav;
+    g.capture = g.capture_pad = -1;
+    g.pad_nav = manettes().nb > 0;   // une manette : la sélection est sur la liste dès l'ouverture
+    g.zone_survol = Z_AUCUNE;
+    if (g.pad_nav) g.sx = g.sy = -1;
+    ex::ouvrir(r);
+    jlog(L"file explorer opened (%ls)", r.mode == ex::Mode::Dossier ? L"folder" : r.mode == ex::Mode::Fichier ? L"file" : L"browse");
+    while (ex::g_ex.ouvert)
+        if (!boucle_tour()) {   // fermeture de l'application : rien de choisi, WM_QUIT rendu à la boucle principale
+            PostQuitMessage(0);
+            ex::fermer();
+        }
+    jlog(L"file explorer closed: %ls", ex::g_ex.choisi ? L"picked" : L"nothing picked");
+    g.pad_nav = nav;
+    g.zone_survol = nav ? survol : Z_AUCUNE;
+    return ex::g_ex.choisi ? wide(ex::g_ex.resultat) : std::wstring();
 }
 
 namespace {
@@ -2221,6 +2248,26 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
+        if (ex::g_ex.ouvert) {   // explorateur : Échap le dossier d'avant (puis fermer), Retour arrière le dossier parent,
+            if (m == WM_SYSKEYDOWN) break;   // Entrée la ligne sélectionnée, flèches comme la croix de la manette
+            // flèches en chiffres (VK_LEFT 0x25, VK_UP 0x26, VK_RIGHT 0x27, VK_DOWN 0x28)
+            if (w == VK_ESCAPE) ex::retour();
+            else if (w == VK_BACK) ex::monter();
+            else if (w == VK_RETURN) {
+                if (g.zone_survol != Z_AUCUNE && zone_presente(g.zone_survol)) action(g.zone_survol);
+            } else if (w >= 0x25 && w <= 0x28) {
+                const int dx = w == 0x25 ? -1 : w == 0x27 ? 1 : 0, dy = w == 0x26 ? -1 : w == 0x28 ? 1 : 0;
+                const bool la = g.zone_survol != Z_AUCUNE && zone_presente(g.zone_survol);
+                if (!la) ex::vers_liste();
+                else if (!(dy && ex::deplacer(dy))) {
+                    const int v = zone_voisine(g.zone_survol, dx, dy);
+                    if (v != Z_AUCUNE) g.zone_survol = v;
+                }
+                g.pad_nav = true;   // sélection affichée par le cadre, comme à la manette
+                g.sx = g.sy = -1;
+            }
+            return 0;
+        }
         if (g.capture_pad >= 0) {   // onglet Manette : Échap annule l'attente d'un appui sur la manette
             if (w == VK_ESCAPE) g.capture_pad = -1;
             return 0;
@@ -2252,6 +2299,10 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (m == WM_SYSKEYDOWN) break;
         if (w == VK_RETURN) action(Z_PRINCIPAL);
         else if (w == VK_ESCAPE) g.page = Page::Aucune;
+        return 0;
+    case WM_MOUSEWHEEL:   // explorateur : la colonne sous la souris défile (3 lignes par cran)
+        if (ex::g_ex.ouvert && !g.question.active)
+            ex::defiler(-(float)GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA * 84.f, g.sx >= 0 && g.sx < 330 + 210);
         return 0;
     case WM_SYSKEYUP:
     case WM_KEYUP:   // attente d'une touche : une touche modificatrice relâchée sans autre touche est donnée seule

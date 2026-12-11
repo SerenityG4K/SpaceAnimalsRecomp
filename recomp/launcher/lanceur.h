@@ -113,6 +113,12 @@ enum Zone : int {
     Z_TOUCHE0, Z_TOUCHE_FIN = Z_TOUCHE0 + NB_TOUCHES - 1,     // page Contrôles : une case par touche
     Z_ONGLET_SOURIS, Z_SOURIS_G, Z_SOURIS_D, Z_SOURIS_VIT_G, Z_SOURIS_VIT_D,   // onglet Souris : mode souris, vitesse
     Z_SOURIS_B0, Z_SOURIS_B_FIN = Z_SOURIS_B0 + 2 * NB_BOUTONS_SOURIS - 1,  // ‹ › du bouton de chaque bouton de la souris
+    // explorateur de fichiers (explorateur.h) : fermer, dossier parent, gestionnaire de fichiers, utiliser ce dossier,
+    // tout afficher ; étapes du chemin, lieux, lignes du dossier ouvert
+    Z_EX_FERMER, Z_EX_HAUT, Z_EX_SYSTEME, Z_EX_UTILISER, Z_EX_TOUT,
+    Z_EX_MIETTE0, Z_EX_MIETTE_FIN = Z_EX_MIETTE0 + 7,
+    Z_EX_LIEU0, Z_EX_LIEU_FIN = Z_EX_LIEU0 + 79,
+    Z_EX_LIGNE0, Z_EX_LIGNE_FIN = Z_EX_LIGNE0 + 19999,
 };
 
 // tâche en cours, lancée par le launcher (même protocole de lignes « @… »)
