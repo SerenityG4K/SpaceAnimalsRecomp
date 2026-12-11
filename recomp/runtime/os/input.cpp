@@ -24,6 +24,7 @@
 // (SDL_JOYSTICK_HIDAPI_COMBINE_JOY_CONS) ; un Joy-Con seul se tient à l'horizontale, comme une petite manette.
 #include "gfx.h"
 #include "menu.h"
+#include "plugin.h"
 #include "settings.h"
 
 #ifdef _WIN32
@@ -632,7 +633,7 @@ HostPad host_poll_input() {
     // pour le menu en jeu (menu.h) : entrées des manettes par position (un bit par Settings::P_*), sans les réglages du
     // joueur, et stick gauche de la première manette qui le penche
     uint32_t brut = 0;
-    int32_t brut_lx = 0, brut_ly = 0;
+    int32_t brut_lx = 0, brut_ly = 0, brut_ry = 0;
     if (g_sdl) {
         static int tour = 0;
 #ifdef _WIN32
@@ -660,6 +661,7 @@ HostPad host_poll_input() {
             p.ry = mix(p.ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
             brut_lx = mix(brut_lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
             brut_ly = mix(brut_ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
+            brut_ry = mix(brut_ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
         }
     }
     appliquer_vibrations(lire && !menu::ouvert());   // pas de vibrations pendant que le menu en jeu est ouvert
@@ -677,15 +679,19 @@ HostPad host_poll_input() {
         brut = e;
         brut_lx = dead(st.Gamepad.sThumbLX, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
         brut_ly = dead(st.Gamepad.sThumbLY, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE);
+        brut_ry = dead(st.Gamepad.sThumbRY, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE);
     }
 #endif
     // Menu en jeu : il lit la manette lui-même (le clavier lui vient de la fenêtre) ; ouvert, le jeu ne reçoit rien, et
     // rien non plus juste après sa fermeture tant qu'un bouton reste appuyé (celui qui l'a fermé ne passe pas au jeu).
-    menu::manette(brut, brut_lx, brut_ly);
+    menu::manette(brut, brut_lx, brut_ly, brut_ry);
     if (menu::masquer((p.buttons & 0xFFFF) == 0)) {
         const bool branchee = p.xinput;
         p = HostPad{};
         p.xinput = branchee;
+    } else if (const uint32_t pris = menu::entrees_prises()) {   // les boutons d'une notification d'un mod à tenir
+        for (int i = 0; i < Settings::PAD_NB; i++)
+            if (settings().pad[i] > 0 && settings().pad[i] < 32 && (pris >> settings().pad[i] & 1)) p.buttons &= ~kBoutons[i];
     }
     // diagnostic : RECOMP_AUTOPRESS=1 appuie sur A 100 ms toutes les 2 s (tests sans écran) ;
     // RECOMP_AUTOPRESS_UNTIL=s : seulement pendant les s premières secondes (écran titre), le jeu se
@@ -695,9 +701,11 @@ HostPad host_poll_input() {
     static const uint64_t t_first = GetTickCount64();
     bool pressing = autopress || (press_until >= 0 && GetTickCount64() - t_first < (uint64_t)press_until * 1000);
     const uint64_t ms = GetTickCount64() - t_first;
-    input_record(ms, p.buttons | stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT));
-    if (pressing && (GetTickCount64() % 2000) < 100) p.buttons |= BTN_A;
-    const uint64_t script = key_script_buttons(ms);
+    // partie en ligne d'un greffon (plugin.cpp, session_lock) : ni script, ni enregistrement, ni appui automatique
+    const bool session = plugin_session_verrouillee();
+    if (!session) input_record(ms, p.buttons | stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT));
+    if (pressing && !session && (GetTickCount64() % 2000) < 100) p.buttons |= BTN_A;
+    const uint64_t script = session ? 0 : key_script_buttons(ms);
     p.buttons |= script & ~((BTN_LS_LEFT | BTN_RS_LEFT) * 0xF);
     // directions de stick du script : stick penché à fond, sauf si le joueur le penche déjà
     auto dir = [&](uint64_t base, int i) { return (script & base << i) != 0; };

@@ -18,6 +18,7 @@
 #include "menu.h"
 #include "menu_ui.h"
 #include "menu_vk.h"
+#include "ui_hote.h"   // uih::langue : l'ordre des polices de secours
 
 #include "backends/imgui_impl_vulkan.h"
 
@@ -25,7 +26,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
+#include <map>
+#include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 #ifndef _WIN32
 #include <unistd.h>   // readlink : dossier du jeu, pour la police du paquet (charger_polices)
@@ -350,7 +356,145 @@ void texture(VkCommandBuffer cb, ImTextureData* tex) {
     tex->SetStatus(ImTextureStatus_OK);
 }
 
+// ---------------------------------------------------------------- textures des greffons (menu.h, textures)
+// Les pixels restent ici (copie du greffon) ; l'image GPU est faite au premier dessin qui s'en sert et reçoit chaque
+// nouvelle version dans le tampon de commandes de la présentation, avant la passe de rendu (envoyer_textures).
+constexpr int kTexGreffonsMax = 256;                  // toutes à la fois (le pool de descripteurs en a 272 de plus)
+constexpr uint64_t kOctetsGreffonsMax = 256ull << 20;  // leurs pixels, ensemble
+struct TexG {
+    int w = 0, h = 0;
+    std::vector<uint8_t> px;
+    uint64_t version = 1, version_gpu = 0;
+    Tex gpu;
+};
+std::mutex g_tg_mx;
+std::map<uint32_t, TexG> g_tg;
+uint32_t g_tg_suivant = 1;
+uint64_t g_tg_octets = 0;
+std::vector<Tex> g_tg_abandonnees;   // détruites par un greffon : rendues à g_morts sur le fil qui présente
+
+// les pixels du greffon (lignes de octets_ligne) en lignes serrées
+bool copier_pixels(int w, int h, const uint8_t* rgba, int octets_ligne, std::vector<uint8_t>* out) {
+    if (!rgba || octets_ligne < w * 4) return false;
+    out->resize((size_t)w * h * 4);
+    for (int y = 0; y < h; y++) memcpy(out->data() + (size_t)y * w * 4, rgba + (size_t)y * octets_ligne, (size_t)w * 4);
+    return true;
+}
+
+void ramasser_textures() {
+    std::lock_guard<std::mutex> lk(g_tg_mx);
+    for (const Tex& t : g_tg_abandonnees) g_morts.push_back({g_presentations, t});
+    g_tg_abandonnees.clear();
+}
+
+// les versions nouvelles des textures qui ont une image GPU, dans cb (avant la passe de rendu)
+void envoyer_textures(VkCommandBuffer cb) {
+    std::lock_guard<std::mutex> lk(g_tg_mx);
+    for (auto& [cle, t] : g_tg) {
+        if (!t.gpu.image || t.version_gpu == t.version) continue;
+        VkBuffer tampon = VK_NULL_HANDLE;
+        VkDeviceMemory tampon_mem = VK_NULL_HANDLE;
+        void* adresse = nullptr;
+        if (!creer_tampon(t.px.size(), &tampon, &tampon_mem, &adresse)) continue;   // réessayé à l'image suivante
+        memcpy(adresse, t.px.data(), t.px.size());
+        VkBufferImageCopy c{};
+        c.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        c.imageExtent = {(uint32_t)t.w, (uint32_t)t.h, 1};
+        disposition(cb, t.gpu.image, t.version_gpu ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_UNDEFINED,
+                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT, 0, VK_PIPELINE_STAGE_2_COPY_BIT,
+                    VK_ACCESS_2_TRANSFER_WRITE_BIT);
+        vkCmdCopyBufferToImage(cb, tampon, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        disposition(cb, t.gpu.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                    VK_PIPELINE_STAGE_2_COPY_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_2_SHADER_SAMPLED_READ_BIT);
+        g_morts.push_back({g_presentations, Tex{}, tampon, tampon_mem});
+        t.version_gpu = t.version;
+    }
+}
+
 // ---------------------------------------------------------------- polices
+// Polices de secours, fondues dans chaque police du menu : Bahnschrift, Segoe UI, Barlow ou Noto Sans n'ont que le
+// latin, le grec et le cyrillique. Dear ImGui (1.92) cherche une lettre dans la police puis dans chacune de celles-ci,
+// dans l'ordre, et ne lit que les lettres dessinées. Arabe (formes liées comprises, ecritures.cpp), devanagari, thaï,
+// puis le chinois, le japonais et le coréen, la langue du menu d'abord : les mêmes idéogrammes ont des tracés propres
+// à chacune. Lues une fois et gardées pour toutes les polices (l'atlas ne les libère pas).
+struct Secours {
+    std::vector<char> octets;
+    int face;   // dans un fichier .ttc
+    std::string nom;
+};
+std::vector<Secours> g_secours;
+
+bool lire_police(const std::string& chemin, int face, const char* nom) {
+    FILE* f = fopen(chemin.c_str(), "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    const long taille = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    Secours s{std::vector<char>(taille >= 12 && taille <= (64 << 20) ? (size_t)taille : 0), face, nom};
+    const bool lu = !s.octets.empty() && fread(s.octets.data(), 1, s.octets.size(), f) == s.octets.size();
+    fclose(f);
+    if (lu) g_secours.push_back(std::move(s));
+    return lu;
+}
+
+void charger_secours() {
+    static bool fait = false;   // une fois : les polices du menu peuvent être refaites, pas ces fichiers relus
+    if (fait) return;
+    fait = true;
+    const std::string lg = uih::langue();
+#ifdef _WIN32
+    const char* win = getenv("WINDIR");
+    const std::string d = std::string(win && *win ? win : "C:\\Windows") + "\\Fonts\\";
+    lire_police(d + "segoeui.ttf", 0, "Segoe UI (Arabic)");
+    if (!lire_police(d + "Nirmala.ttc", 0, "Nirmala UI (Devanagari)")) lire_police(d + "Nirmala.ttf", 0, "Nirmala UI (Devanagari)");
+    lire_police(d + "LeelawUI.ttf", 0, "Leelawadee UI (Thai)");
+    // idéogrammes : une police chinoise ou japonaise selon la langue ; le hangul : Malgun Gothic
+    const bool ko = lg == "ko";
+    if (ko) lire_police(d + "malgun.ttf", 0, "Malgun Gothic (Korean)");
+    if (lg == "ja") lire_police(d + "YuGothM.ttc", 0, "Yu Gothic (Japanese)");
+    else if (lg == "zh-Hant") lire_police(d + "msjh.ttc", 0, "Microsoft JhengHei (Traditional Chinese)");
+    else lire_police(d + "msyh.ttc", 0, "Microsoft YaHei (Chinese)");
+    if (!ko) lire_police(d + "malgun.ttf", 0, "Malgun Gothic (Korean)");
+#else
+    // Noto (SteamOS, Arch : /usr/share/fonts/noto et noto-cjk ; Debian, Ubuntu : truetype/noto et opentype/noto ;
+    // Fedora : google-noto*), sinon DejaVu Sans pour l'arabe
+    static const char* const dossiers[] = {"/usr/share/fonts/noto/", "/usr/share/fonts/truetype/noto/",
+                                           "/usr/share/fonts/google-noto/", "/usr/share/fonts/noto-cjk/",
+                                           "/usr/share/fonts/opentype/noto/", "/usr/share/fonts/google-noto-cjk/"};
+    auto premier = [&](std::initializer_list<const char*> fichiers, int face, const char* nom) {
+        for (const char* f : fichiers)
+            for (const char* d : dossiers)
+                if (lire_police(std::string(d) + f, face, nom)) return true;
+        return false;
+    };
+    if (!premier({"NotoSansArabicUI-Regular.ttf", "NotoSansArabic-Regular.ttf"}, 0, "Noto Sans Arabic") &&
+        !lire_police("/usr/share/fonts/TTF/DejaVuSans.ttf", 0, "DejaVu Sans (Arabic)"))
+        lire_police("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf", 0, "DejaVu Sans (Arabic)");
+    premier({"NotoSansDevanagariUI-Regular.ttf", "NotoSansDevanagari-Regular.ttf"}, 0, "Noto Sans Devanagari");
+    premier({"NotoSansThai-Regular.ttf", "NotoSansThaiUI-Regular.ttf"}, 0, "Noto Sans Thai");
+    // un fichier pour les quatre : ses faces sont japonaise, coréenne, chinoise simplifiée, traditionnelle (dans cet
+    // ordre dans NotoSansCJK-Regular.ttc), chacune avec les tracés de sa langue
+    const int face = lg == "ja" ? 0 : lg == "ko" ? 1 : lg == "zh-Hant" ? 3 : 2;
+    premier({"NotoSansCJK-Regular.ttc"}, face, "Noto Sans CJK");
+#endif
+    std::string noms;
+    for (const Secours& s : g_secours) noms += (noms.empty() ? "" : ", ") + s.nom;
+    logf("menu", "menu fallback fonts: %s", noms.empty() ? "none found" : noms.c_str());
+}
+
+// les polices de secours fondues dans la dernière police ajoutée à l'atlas
+void fondre_secours() {
+    for (Secours& s : g_secours) {
+        ImFontConfig cfg;
+        cfg.MergeMode = true;
+        cfg.FontNo = s.face;
+        cfg.FontDataOwnedByAtlas = false;   // g_secours les garde, pour chacune des polices du menu
+        snprintf(cfg.Name, sizeof cfg.Name, "%s", s.nom.c_str());
+        ImGui::GetIO().Fonts->AddFontFromMemoryTTF(s.octets.data(), (int)s.octets.size(), 18.0f, &cfg);
+    }
+}
+
 ImFont* police_fichier(const std::string& chemin, const char* nom) {
     FILE* f = fopen(chemin.c_str(), "rb");
     if (!f) return nullptr;
@@ -370,9 +514,12 @@ ImFont* police_fichier(const std::string& chemin, const char* nom) {
     }
     ImFontConfig cfg;
     snprintf(cfg.Name, sizeof cfg.Name, "%s", nom);
-    return ImGui::GetIO().Fonts->AddFontFromMemoryTTF(octets, (int)taille, 18.0f, &cfg);
+    ImFont* police = ImGui::GetIO().Fonts->AddFontFromMemoryTTF(octets, (int)taille, 18.0f, &cfg);
+    if (police) fondre_secours();
+    return police;
 }
 void charger_polices() {
+    charger_secours();
     ImFont* texte = nullptr;
     ImFont* gras = nullptr;
     const char* nom = "";
@@ -415,6 +562,7 @@ void charger_polices() {
 #endif
     if (!texte) {
         texte = ImGui::GetIO().Fonts->AddFontDefaultVector();
+        if (texte) fondre_secours();
         nom = "Dear ImGui's own font";
     }
     if (!gras) gras = texte;
@@ -447,7 +595,7 @@ bool demarrer() {
     ii.Device = g.dev;
     ii.QueueFamily = g.famille;
     ii.Queue = g.file;              // pour les envois du backend, qui ne servent jamais (texture ci-dessus)
-    ii.DescriptorPoolSize = 16;     // son propre pool : les jeux de descripteurs des textures
+    ii.DescriptorPoolSize = 16 + kTexGreffonsMax;   // son propre pool : les jeux de descripteurs des textures (greffons compris)
     ii.MinImageCount = 2;
     ii.ImageCount = g.en_vol + 2;   // ses tampons de sommets, à tour de rôle : jamais un que le GPU lit encore
     ii.UseDynamicRendering = true;
@@ -507,6 +655,7 @@ void enregistrer(VkCommandBuffer cb, VkImage image, VkImageView vue, uint32_t w,
     ImGui::Render();
     ImDrawData* dd = ImGui::GetDrawData();
     g_presentations++;
+    ramasser_textures();
     faucher();
     if (!image || !vue) return;
     bool textures_ok = true;   // une texture qui n'a pas pu être faite n'a pas de descripteur : rien ne doit l'échantillonner
@@ -517,6 +666,7 @@ void enregistrer(VkCommandBuffer cb, VkImage image, VkImageView vue, uint32_t w,
             if (tex->Status != ImTextureStatus_OK && tex->Status != ImTextureStatus_Destroyed) textures_ok = false;
         }
     dd->Textures = nullptr;   // fait ci-dessus : l'envoi du backend attendrait la file
+    envoyer_textures(cb);
     if (!textures_ok) {   // le dessin de cette image est laissé ; la texture est redemandée à la suivante
         static bool dit = false;
         if (!dit) dit = true, logf("menu", "a texture could not be made (out of video memory?): the menu waits for it");
@@ -604,6 +754,7 @@ void presenter(VkCommandBuffer cb, uint32_t index, uint32_t w, uint32_t h) {
     if (!menu::a_dessiner()) {   // rien à montrer : ce qui est abandonné est détruit quand même, le moment venu
         if (g_pret) {
             g_presentations++;
+            ramasser_textures();
             faucher();
         }
         return;
@@ -615,6 +766,58 @@ void presenter(VkCommandBuffer cb, uint32_t index, uint32_t w, uint32_t h) {
 }
 
 }  // namespace vk
+
+namespace textures {
+uint32_t creer(int w, int h, const uint8_t* rgba, int octets_ligne) {
+    if (w < 1 || h < 1 || w > 4096 || h > 4096) return 0;
+    std::vector<uint8_t> px;
+    if (!vk::copier_pixels(w, h, rgba, octets_ligne, &px)) return 0;   // (hors verrou : le greffon peut fauter là)
+    std::lock_guard<std::mutex> lk(vk::g_tg_mx);
+    if ((int)vk::g_tg.size() >= vk::kTexGreffonsMax || vk::g_tg_octets + px.size() > vk::kOctetsGreffonsMax) return 0;
+    const uint32_t t = vk::g_tg_suivant++;
+    vk::TexG& e = vk::g_tg[t];
+    e.w = w, e.h = h;
+    vk::g_tg_octets += px.size();
+    e.px = std::move(px);
+    return t;
+}
+bool mettre_a_jour(uint32_t t, const uint8_t* rgba, int octets_ligne) {
+    int w = 0, h = 0;
+    {
+        std::lock_guard<std::mutex> lk(vk::g_tg_mx);
+        auto it = vk::g_tg.find(t);
+        if (it == vk::g_tg.end()) return false;
+        w = it->second.w, h = it->second.h;
+    }
+    std::vector<uint8_t> px;
+    if (!vk::copier_pixels(w, h, rgba, octets_ligne, &px)) return false;
+    std::lock_guard<std::mutex> lk(vk::g_tg_mx);
+    auto it = vk::g_tg.find(t);
+    if (it == vk::g_tg.end()) return false;
+    it->second.px = std::move(px);
+    it->second.version++;
+    return true;
+}
+void detruire(uint32_t t) {
+    std::lock_guard<std::mutex> lk(vk::g_tg_mx);
+    auto it = vk::g_tg.find(t);
+    if (it == vk::g_tg.end()) return;
+    if (it->second.gpu.image) vk::g_tg_abandonnees.push_back(it->second.gpu);
+    vk::g_tg_octets -= it->second.px.size();
+    vk::g_tg.erase(it);
+}
+uint64_t id(uint32_t t, int* w, int* h) {
+    if (!t || !vk::g_pret) return 0;
+    std::lock_guard<std::mutex> lk(vk::g_tg_mx);
+    auto it = vk::g_tg.find(t);
+    if (it == vk::g_tg.end()) return 0;
+    vk::TexG& e = it->second;
+    if (!e.gpu.image && !vk::creer_texture((uint32_t)e.w, (uint32_t)e.h, &e.gpu)) return 0;
+    if (w) *w = e.w;
+    if (h) *h = e.h;
+    return (uint64_t)e.gpu.jeu;
+}
+}  // namespace textures
 
 const ui::Polices& ui::polices() { return vk::g_polices; }
 std::vector<std::string> hote::cartes() { return vk::g_cartes; }

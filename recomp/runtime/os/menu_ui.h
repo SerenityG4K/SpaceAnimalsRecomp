@@ -9,7 +9,9 @@
 #include <cfloat>
 #include <cmath>
 #include <cstring>
+#include <string>
 
+#include "ecritures.h"
 #include "imgui.h"
 
 namespace hos {
@@ -56,12 +58,43 @@ struct Ctx {
     int point_valider = 1, point_retour = 3;   // boutons de façade qui valident et reviennent : 0 haut, 1 droite, 2 gauche, 3 bas
 };
 
+// Un texte prêt pour Dear ImGui (ecritures.h) : arabe lié, ि devant sa consonne, marques invisibles ôtées. Pour
+// presque tout texte, t lui-même, sans copie. Mesures et renvois à la ligne se font sur ce texte-là ; chaque ligne
+// est ensuite dessinée dans l'ordre où elle se voit (ligne()).
+struct Ecrit {
+    std::string s;
+    const char* t;
+    const char* fin;
+    unsigned besoins;
+    explicit Ecrit(const char* a, const char* z = nullptr) : t(a), fin(z ? z : a + strlen(a)) {
+        besoins = ecritures::besoins(t, fin);
+        if (besoins & ecritures::kAFormer) {
+            s = ecritures::former(t, fin);
+            t = s.c_str();
+            fin = t + s.size();
+        }
+    }
+    Ecrit(const Ecrit&) = delete;
+    Ecrit& operator=(const Ecrit&) = delete;
+    // [a, b), un morceau de ce texte, dessiné à p : de droite à gauche s'il le faut
+    void ligne(Ctx& c, ImFont* font, float px, ImVec2 p, ImU32 col, const char* a, const char* b) const {
+        if (besoins & ecritures::kDroiteGauche) {
+            const std::string v = ecritures::ordre_visuel(a, b);
+            c.d->AddText(font, px, p, col, v.c_str(), v.c_str() + v.size());
+        } else {
+            c.d->AddText(font, px, p, col, a, b);
+        }
+    }
+};
+
 inline ImVec2 taille_de(ImFont* font, float px, const char* t, float retour = 0) {
-    return font->CalcTextSizeA(px, FLT_MAX, retour, t);
+    const Ecrit e(t);
+    return font->CalcTextSizeA(px, FLT_MAX, retour, e.t, e.fin);
 }
 inline float texte(Ctx& c, ImFont* font, float px, ImVec2 p, ImU32 col, const char* t) {
-    c.d->AddText(font, px, p, col, t);
-    return font->CalcTextSizeA(px, FLT_MAX, 0, t).x;
+    const Ecrit e(t);
+    e.ligne(c, font, px, p, col, e.t, e.fin);
+    return font->CalcTextSizeA(px, FLT_MAX, 0, e.t, e.fin).x;
 }
 /// Plus grande taille, par pas, à laquelle le texte tient dans `place` (px s'il y tient ; jamais sous min_px)
 inline float taille_qui_tient(ImFont* font, float px, float min_px, float pas, float place, const char* t) {
@@ -70,8 +103,10 @@ inline float taille_qui_tient(ImFont* font, float px, float min_px, float pas, f
 }
 /// Texte renvoyé à la ligne à `largeur` pixels, lignes à 1,3 em (le renvoi de Dear ImGui les met à 1 em : trop serré
 /// à lire) ; rend sa hauteur. Les sauts de ligne du texte sont gardés. dessine faux : mesure seulement
-inline float paragraphe(Ctx& c, ImFont* font, float px, ImVec2 p, ImU32 col, const char* t, float largeur, bool dessine = true) {
-    const char* fin = t + strlen(t);
+inline float paragraphe(Ctx& c, ImFont* font, float px, ImVec2 p, ImU32 col, const char* texte_, float largeur, bool dessine = true) {
+    const Ecrit e(texte_);
+    const char* t = e.t;
+    const char* fin = e.fin;
     float y = 0;
     while (t < fin) {
         if (*t == '\n') {
@@ -79,14 +114,14 @@ inline float paragraphe(Ctx& c, ImFont* font, float px, ImVec2 p, ImU32 col, con
             t++;
             continue;
         }
-        const char* fin_ligne = strchr(t, '\n');
+        const char* fin_ligne = (const char*)memchr(t, '\n', fin - t);
         if (!fin_ligne) fin_ligne = fin;
         const char* coupe = font->CalcWordWrapPosition(px, t, fin_ligne, largeur);
         if (coupe == t) {   // un mot plus large que la ligne : une lettre au moins, entière en UTF-8
             coupe = t + 1;
             while (coupe < fin_ligne && ((unsigned char)*coupe & 0xC0) == 0x80) coupe++;
         }
-        if (dessine) c.d->AddText(font, px, ImVec2(p.x, p.y + y), col, t, coupe);
+        if (dessine) e.ligne(c, font, px, ImVec2(p.x, p.y + y), col, t, coupe);
         y += px * 1.3f;
         t = coupe;
         while (t < fin_ligne && *t == ' ') t++;
@@ -124,11 +159,14 @@ inline void ombre(Ctx& c, ImVec2 a, ImVec2 b, float etendue, float force) {
 }
 
 // ---- les invites : les touches, ou les boutons d'une manette repérés par leur position (toute disposition) ----
-enum Signe { kHautBas, kGaucheDroite, kOnglets, kValider, kRetour, kTouche_ };
+// kNord, kOuest : les boutons du haut et de gauche de la façade (Y et X d'une manette Xbox ; F et X au clavier), ceux des
+// raccourcis des mods ; kSansSigne : le mot seul (un raccourci sans bouton, pour la souris)
+enum Signe { kHautBas, kGaucheDroite, kOnglets, kValider, kRetour, kTouche_, kNord, kOuest, kSansSigne };
 struct Invite {
     Signe g;
     const char* quoi;
     const char* touche = nullptr;   // kTouche_ : le nom d'une touche, montré au clavier comme à la manette
+    bool eteinte = false;           // le mot en gris (un raccourci SAR_UI_DISABLED)
 };
 /// Un signe en p (son coin haut gauche ; la ligne fait px + 10 points de haut) ; rend sa largeur. dessine faux : mesure
 inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
@@ -141,6 +179,7 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
         }
         return w;
     };
+    if (in.g == kSansSigne) return 0;
     if (in.g == kTouche_) return touche(p.x, in.touche);
     if (!c.pad) {
         switch (in.g) {
@@ -160,6 +199,8 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
             return w + 3 * s + touche(p.x + w + 3 * s, "E");
         }
         case kValider: return touche(p.x, in.touche ? in.touche : "Enter");
+        case kNord: return touche(p.x, "F");
+        case kOuest: return touche(p.x, "X");
         default: return touche(p.x, in.touche ? in.touche : "Esc");
         }
     }
@@ -186,7 +227,7 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
         c.d->AddRectFilled(m - ImVec2(lg, bras), m + ImVec2(lg, bras), v ? kEteint : kEncre, bras * 0.5f);
         c.d->AddRectFilled(m - ImVec2(bras, bras), m + ImVec2(bras, bras), kEncre);
     } else {   // les boutons de façade, quatre points : celui qui valide ou qui revient est plein
-        const int plein = in.g == kValider ? c.point_valider : c.point_retour;
+        const int plein = in.g == kValider ? c.point_valider : in.g == kNord ? 0 : in.g == kOuest ? 2 : c.point_retour;
         const ImVec2 en[4] = {m + ImVec2(0, -r * 0.5f), m + ImVec2(r * 0.5f, 0), m + ImVec2(-r * 0.5f, 0), m + ImVec2(0, r * 0.5f)};
         for (int i = 0; i < 4; i++) {
             if (i == plein) c.d->AddCircleFilled(en[i], r * 0.27f, kEncre);
@@ -199,9 +240,13 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
 inline float invites(Ctx& c, ImVec2 p, const Invite* liste, int n, float px, bool dessine) {
     const float s = c.s, hh = px + 10 * s, x0 = p.x;
     for (int i = 0; i < n; i++) {
-        if (dessine) texte_milieu(c, c.f.texte, px, p.x, p.y + hh * 0.5f, kTexte, liste[i].quoi);
-        p.x += taille_de(c.f.texte, px, liste[i].quoi).x + 7 * s;
-        p.x += signe(c, px, p, liste[i], dessine) + 22 * s;
+        if (dessine) texte_milieu(c, c.f.texte, px, p.x, p.y + hh * 0.5f, liste[i].eteinte ? kGris : kTexte, liste[i].quoi);
+        p.x += taille_de(c.f.texte, px, liste[i].quoi).x;
+        if (liste[i].g != kSansSigne) {
+            p.x += 7 * s;
+            p.x += signe(c, px, p, liste[i], dessine);
+        }
+        p.x += 22 * s;
     }
     return n ? p.x - x0 - 22 * s : 0;
 }

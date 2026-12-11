@@ -16,6 +16,9 @@ Thank you for helping SpaceAnimalsRecomp. A few rules keep the project healthy a
   also checked with `verifier.py complet`: a new install built from scratch in a folder with spaces, without MSYS2,
   then the game, the game without Vulkan pipeline libraries, and the launcher.
 - The launcher's French and English texts are in `recomp/launcher/textes.cpp`.
+- The in-game menu's French and English texts are in `recomp/runtime/os/menu.cpp` (`TEXTES`) and the `T("ui_...")`
+  calls of `ui_coeur.cpp` and `ui_mods.cpp`; its 23 other languages are in `recomp/runtime/os/langues/<code>.inc`, one
+  line per key (keep every `%d`, `%%` and `\n`). A key missing from a language shows in English.
 - Developer notes, debugging switches and what was learned about the game: `docs/DEV-NOTES-fr.md`.
 
 By contributing, you agree that your contribution is licensed under the project's license (GPL-3.0) and that

@@ -15,9 +15,15 @@
 #include "audio_out.h"
 #include "menu_ui.h"
 #include "settings.h"
+#include "textes_runtime.h"
+#include "ui_hote.h"   // uih::langue : la langue du menu
+#include "ui_mods.h"
+#include "plugin/sar_ui.h"   // SAR_UI_BUTTON_* : les raccourcis des mods
 
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -34,7 +40,7 @@ namespace {
 enum : unsigned {
     TV_RETOUR = 0x08, TV_TAB = 0x09, TV_ENTREE = 0x0D, TV_ECHAP = 0x1B, TV_ESPACE = 0x20, TV_PAGE_HAUT = 0x21,
     TV_PAGE_BAS = 0x22, TV_GAUCHE = 0x25, TV_HAUT = 0x26, TV_DROITE = 0x27, TV_BAS = 0x28, TV_INSER = 0x2D,
-    TV_SUPPR = 0x2E, TV_E = 0x45, TV_Q = 0x51, TV_F1 = 0x70,
+    TV_SUPPR = 0x2E, TV_E = 0x45, TV_F = 0x46, TV_Q = 0x51, TV_X = 0x58, TV_F1 = 0x70, TV_F2 = 0x71,
 };
 constexpr unsigned SC_INSER = 0xE052;   // scancode de la touche Inser
 
@@ -242,8 +248,13 @@ const Texte TEXTES[] = {
     {"l_ko", "Coréen", "Korean"},
     {"l_zh-Hans", "Chinois simplifié", "Simplified Chinese"},
     {"l_zh-Hant", "Chinois traditionnel", "Traditional Chinese"},
+    // une valeur en pour cent (curseurs) ; la touche Maj dans une combinaison (« Maj + F2 »)
+    {"fmt_pourcent", "%d %%", "%d%%"},
+    {"maj", "Maj", "Shift"},
 };
-bool g_fr = false;
+// la langue du menu, celle des pages des mods (uih::langue : le choix du launcher, sinon celle du jeu) ; les langues
+// autres que le français et l'anglais dans langues/<code>.inc (textes_runtime.cpp), l'anglais pour une clé absente
+std::string g_langue = "en";
 const char* T(const char* cle) {
     static const std::unordered_map<std::string, const Texte*> table = [] {
         std::unordered_map<std::string, const Texte*> m;
@@ -252,11 +263,14 @@ const char* T(const char* cle) {
     }();
     const auto it = table.find(cle);
     if (it == table.end()) return cle;
-    return g_fr ? it->second->fr : it->second->en;
+    if (g_langue == "fr") return it->second->fr;
+    if (g_langue != "en")
+        if (const char* t = textes::chercher(g_langue, cle)) return t;
+    return it->second->en;
 }
 std::string pourcent(int v) {
     char b[24];
-    snprintf(b, sizeof b, g_fr ? "%d %%" : "%d%%", v);
+    snprintf(b, sizeof b, T("fmt_pourcent"), v);
     return b;
 }
 
@@ -388,7 +402,8 @@ void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à 
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 
 // ---------------------------------------------------------------- lignes
-enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_NB };
+// V_MOD : l'onglet Mods ou un onglet d'un greffon (ui_mods.cpp, g_onglet_mod), après les trois du runtime
+enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_MOD, V_NB };
 enum Genre { G_CHOIX, G_CURSEUR, G_PAGE, G_ACTION };
 enum Action { AC_AUCUNE, AC_QUITTER };
 struct Ligne {
@@ -467,7 +482,7 @@ int nb_lignes(int vue) {
 
 // ---------------------------------------------------------------- état
 struct Ev {
-    enum { TOUCHE, BASCULE, MOLETTE, CLIC } type;
+    enum { TOUCHE, BASCULE, MOLETTE, CLIC, CARACTERE } type;
     unsigned tv = 0, sc = 0;
     bool repetee = false;
     int n = 0;
@@ -477,7 +492,8 @@ std::vector<Ev> g_evs;   // évènements de la fenêtre, en attente du fil qui p
 std::atomic<bool> g_ouvert{false};
 std::atomic<bool> g_relache{false};   // menu juste fermé : le jeu ne reçoit rien tant qu'un bouton reste appuyé
 std::atomic<uint32_t> g_pad{0};
-std::atomic<int32_t> g_pad_lx{0}, g_pad_ly{0};
+std::atomic<uint32_t> g_pris{0};   // entrées (bits Settings::P_*) qu'une notification à tenir prend au jeu
+std::atomic<int32_t> g_pad_lx{0}, g_pad_ly{0}, g_pad_ry{0};
 
 bool g_pret = false;
 int g_vue = V_GRAPHISMES;
@@ -485,6 +501,8 @@ int g_sel[V_NB] = {}, g_defil[V_NB] = {};
 std::atomic<int> g_attente{0};   // 0 non, 1 le prochain bouton de la manette, 2 la prochaine touche : pour la ligne choisie
 bool g_confirme = false;   // « Quitter le jeu » attend son deuxième appui
 bool g_pad_dernier = false;   // la dernière entrée venait d'une manette
+int g_onglet_mod = -1;        // V_MOD : -1 l'onglet Mods, k l'onglet k des greffons
+bool g_seule = false;         // ouvert pour la fenêtre surgissante d'un mod seule (le panneau n'est pas montré)
 uint32_t g_pad_avant = 0, g_pad_ignore = 0;
 int g_dir = -1;            // direction tenue à la manette (0 haut, 1 bas, 2 gauche, 3 droite), -1 aucune
 std::chrono::steady_clock::time_point g_dir_t, g_t0;
@@ -551,6 +569,7 @@ void ouvrir() {
     g_ouvert = true;
 }
 void fermer() {
+    g_seule = false;
     g_attente = 0;
     g_confirme = false;
     enregistrer();
@@ -601,7 +620,7 @@ std::string nom_entree(int e) { return T(("e_" + std::to_string(e)).c_str()); }
 std::string nom_combinaison(unsigned t) {
     std::string r;
     if (t & Settings::MODIF_CTRL) r += "Ctrl + ";
-    if (t & Settings::MODIF_SHIFT) r += g_fr ? "Maj + " : "Shift + ";
+    if (t & Settings::MODIF_SHIFT) r += std::string(T("maj")) + " + ";
     if (t & Settings::MODIF_ALT) r += "Alt + ";
     return r + hote::nom_touche(t & 0xFFFF);
 }
@@ -609,11 +628,27 @@ std::string nom_combinaison(unsigned t) {
 // ---------------------------------------------------------------- actions
 enum Act { A_HAUT, A_BAS, A_GAUCHE, A_DROITE, A_VALIDER, A_RETOUR, A_ONGLET_G, A_ONGLET_D };
 
+// onglets : les trois du runtime, puis Mods et ceux des greffons quand un mod est activé
+int nb_onglets_mods() { return plugin_nombre() > 0 ? 1 + mods::nb_onglets() : 0; }
+int nb_onglets() { return V_NB_ONGLETS + nb_onglets_mods(); }
+int onglet_courant() {
+    if (g_vue == V_MOD) return V_NB_ONGLETS + 1 + g_onglet_mod;
+    return g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
+}
 void aller_onglet(int o) {
-    g_vue = (o % V_NB_ONGLETS + V_NB_ONGLETS) % V_NB_ONGLETS;
+    const int n = nb_onglets();
+    o = (o % n + n) % n;
     g_confirme = false;
     g_attente = 0;
+    if (o < V_NB_ONGLETS) {
+        g_vue = o;
+        return;
+    }
+    g_vue = V_MOD;
+    g_onglet_mod = o - V_NB_ONGLETS - 1;
+    mods::ouvrir_onglet(g_onglet_mod);
 }
+mods::Act act_mods(int a);
 void pas_de_valeur(const Ligne& l, int sens) {
     if (!l.v) return;
     int v = g_c.*l.v + sens * l.pas;
@@ -623,6 +658,19 @@ void pas_de_valeur(const Ligne& l, int sens) {
     changer(l, v);
 }
 void agir(Act a) {
+    if (mods::modal()) {   // une question ou la fenêtre surgissante d'un mod tient les entrées
+        if (a <= A_RETOUR) mods::agir_modal(act_mods(a));
+        if (g_seule && !mods::modal()) fermer();
+        return;
+    }
+    if (g_seule) {   // la fenêtre surgissante s'est fermée d'elle-même
+        fermer();
+        return;
+    }
+    if (g_vue == V_MOD && a <= A_RETOUR) {
+        if (!mods::agir(act_mods(a))) fermer();   // Retour à la racine de l'onglet : le menu se ferme
+        return;
+    }
     const int n = nb_lignes(g_vue);
     int& sel = g_sel[g_vue];
     if (a != A_VALIDER) g_confirme = false;
@@ -631,8 +679,7 @@ void agir(Act a) {
     case A_BAS: sel = (sel + 1) % n; return;
     case A_ONGLET_G:
     case A_ONGLET_D: {
-        const int o = g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
-        aller_onglet(o + (a == A_ONGLET_D ? 1 : -1));
+        aller_onglet(onglet_courant() + (a == A_ONGLET_D ? 1 : -1));
         return;
     }
     case A_RETOUR:
@@ -673,6 +720,24 @@ void agir(Act a) {
         pas_de_valeur(l, a == A_GAUCHE ? -1 : 1);
     }
 }
+mods::Act act_mods(int a) {
+    switch (a) {
+    case A_HAUT: return mods::HAUT;
+    case A_BAS: return mods::BAS;
+    case A_GAUCHE: return mods::GAUCHE;
+    case A_DROITE: return mods::DROITE;
+    case A_VALIDER: return mods::VALIDER;
+    default: return mods::RETOUR;
+    }
+}
+
+// les invites des raccourcis des mods à la dernière image : un clic dessus les active
+struct ZoneRaccourci {
+    ImVec2 a, b;
+    int g;
+    std::string id;
+};
+std::vector<ZoneRaccourci> g_zones_raccourcis;
 
 // ---------------------------------------------------------------- entrées
 void touche_menu(const Ev& e) {
@@ -690,6 +755,17 @@ void touche_menu(const Ev& e) {
         }
         return;
     }
+    if (mods::saisie()) {   // une ligne de texte d'un mod : les caractères viennent de WM_CHAR (retour arrière compris)
+        if (e.tv == TV_ENTREE && !e.repetee) mods::saisie_valider();   // (pas la touche choisie du clavier à l'écran)
+        else if (e.tv == TV_ECHAP && !e.repetee) agir(A_RETOUR);
+        return;
+    }
+    if (e.tv == TV_F2 && !e.repetee) {   // la notification d'un mod la plus récente
+        mods::presser_notification();
+        return;
+    }
+    // le raccourci d'un mod (SAR_UI_HOME_SHORTCUT) : F pour le bouton Y, X pour X
+    if ((e.tv == TV_F || e.tv == TV_X) && !e.repetee && mods::raccourci(e.tv == TV_F ? SAR_UI_BUTTON_Y : SAR_UI_BUTTON_X)) return;
     switch (e.tv) {
     case TV_HAUT: agir(A_HAUT); break;
     case TV_BAS: agir(A_BAS); break;
@@ -733,6 +809,18 @@ void clic_menu(int bouton) {
     }
     float x, y;
     if (!hote::souris(&x, &y)) return;
+    if (mods::clic_notification(x, y)) return;
+    if (mods::modal()) {
+        mods::clic_modal(x, y);
+        if (g_seule && !mods::modal()) fermer();
+        return;
+    }
+    for (const ZoneRaccourci& z : g_zones_raccourcis)
+        if (x >= z.a.x && x < z.b.x && y >= z.a.y && y < z.b.y) {
+            mods::activer_raccourci(z.g, z.id);
+            return;
+        }
+    if (g_vue == V_MOD && mods::clic(x, y)) return;
     const Zone* z = zone_sous(x, y, Z_LIGNE);
     if (!z) return;
     if (z->genre == Z_ONGLET) {
@@ -801,6 +889,23 @@ void manette_menu() {
         g_dir_t = t + milliseconds(dir < 2 ? 90 : 70);
         agir((Act)dir);
     }
+    // stick droit : fait défiler la page d'un mod (onglet Mods, ou une fenêtre d'un mod par-dessus), plus vite à fond
+    // (jusqu'à 1400 px/s) ; le focus ne bouge pas
+    {
+        static steady_clock::time_point t_prec = t;
+        const float dt = std::min(0.05f, duration<float>(t - t_prec).count());
+        t_prec = t;
+        const float ry = g_pad_ry.load() / 32767.0f;
+        if (std::fabs(ry) > 0.2f && (g_vue == V_MOD || mods::modal())) {
+            const float k = (std::fabs(ry) - 0.2f) / 0.8f;
+            mods::defiler((ry > 0 ? -1.0f : 1.0f) * k * k * 1400.0f * dt);   // vers le haut : y positif (Switch)
+        }
+    }
+    if ((nouveaux & bit(Settings::P_BACK)) && !(e & bit(Settings::P_START))) mods::presser_notification();
+    // le raccourci d'un mod : le bouton du haut (Y) ou de gauche (X) de la façade, quand il ne valide ni ne revient
+    for (const auto& [p, b] : {std::make_pair((int)Settings::P_NORD, (uint32_t)SAR_UI_BUTTON_Y),
+                               std::make_pair((int)Settings::P_OUEST, (uint32_t)SAR_UI_BUTTON_X)})
+        if ((nouveaux & bit(p)) && p != entree_valider() && p != entree_retour() && mods::raccourci(b)) return;
     if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
     else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
     else if (nouveaux & bit(Settings::P_EPAULE_G)) agir(A_ONGLET_G);
@@ -818,7 +923,7 @@ bool bascule_manette() {
 
 void init() {
     g_pret = true;
-    g_fr = language_code().compare(0, 2, "fr") == 0;
+    g_langue = textes::catalogue(uih::langue());
     g_cartes = hote::cartes();
     g_c = choix_de(settings());
     g_c.volume = audio_out::volume();
@@ -912,30 +1017,56 @@ void dessiner_menu(ui::Ctx& c) {
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
     // ---- onglets (et le titre de la page ouverte, à droite)
-    const int onglet = g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
+    const int onglet = onglet_courant();
     static const char* const noms_onglets[V_NB_ONGLETS] = {"o_graphismes", "o_controles", "o_jeu"};
-    float x = a.x + bord;
-    for (int i = 0; i < V_NB_ONGLETS; i++) {
-        const char* nom = T(noms_onglets[i]);
-        const float tw = taille_de(c.f.titre, 18 * s, nom).x;
-        texte_milieu(c, c.f.titre, 18 * s, x, y + h_onglets * 0.5f, i == onglet ? kVert : kGris, nom);
-        if (i == onglet) c.d->AddRectFilled(ImVec2(x, y + h_onglets - 3 * s), ImVec2(x + tw, y + h_onglets), kVert);
-        g_zones.push_back({ImVec2(x - 12 * s, y), ImVec2(x + tw + 12 * s, y + h_onglets), Z_ONGLET, i});
-        x += tw + 34 * s;
+    {
+        // les trois du runtime, puis Mods et ceux des greffons ; plus petits s'ils ne tiennent pas
+        const int no = nb_onglets();
+        std::vector<std::string> noms;
+        std::vector<int> badges;
+        for (int i = 0; i < no; i++) {
+            noms.push_back(i < V_NB_ONGLETS ? T(noms_onglets[i]) : mods::titre_onglet(i - V_NB_ONGLETS - 1));
+            badges.push_back(i > V_NB_ONGLETS ? mods::badge_onglet(i - V_NB_ONGLETS - 1) : 0);
+        }
+        float opx = 18 * s, ecart = 34 * s;
+        auto largeur = [&] {
+            float l = 0;
+            for (auto& nm : noms) l += taille_de(c.f.titre, opx, nm.c_str()).x + ecart;
+            return l;
+        };
+        while (opx > 12 * s && largeur() > pw - 2 * bord - 160 * s) opx -= s, ecart = std::max(18 * s, ecart - 2 * s);
+        float x = a.x + bord;
+        for (int i = 0; i < no; i++) {
+            const char* nom = noms[i].c_str();
+            const float tw = taille_de(c.f.titre, opx, nom).x;
+            texte_milieu(c, c.f.titre, opx, x, y + h_onglets * 0.5f, i == onglet ? kVert : kGris, nom);
+            if (i == onglet) c.d->AddRectFilled(ImVec2(x, y + h_onglets - 3 * s), ImVec2(x + tw, y + h_onglets), kVert);
+            if (badges[i]) c.d->AddCircleFilled(ImVec2(x + tw + 5 * s, y + h_onglets * 0.3f), 3.5f * s, kVert);
+            g_zones.push_back({ImVec2(x - 12 * s, y), ImVec2(x + tw + 12 * s, y + h_onglets), Z_ONGLET, i});
+            x += tw + ecart;
+        }
     }
-    if (g_vue >= V_NB_ONGLETS)
+    const float y_onglets = y;
+    if (g_vue == V_MANETTE || g_vue == V_CLAVIER)
         texte_milieu_droite(c, c.f.titre, 15 * s, b.x - bord, y + h_onglets * 0.5f, kVertPale, T(g_vue == V_MANETTE ? "p_manette" : "p_clavier"));
     y += h_onglets;
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
-    // ---- lignes
+    // ---- lignes ; un onglet de mod : son contenu (ui_mods.cpp), la description de l'élément choisi en aide
+    Vu choisie;
+    if (g_vue == V_MOD) {
+        std::string titre_page;
+        mods::dessiner_contenu(c, ImVec2(a.x, y), ImVec2(b.x, y + visibles * h_ligne), &choisie.aide, &titre_page);
+        if (!titre_page.empty())
+            texte_milieu_droite(c, c.f.titre, 15 * s, b.x - bord, y_onglets + h_onglets * 0.5f, kVertPale, titre_page.c_str());
+        choisie.genre = mods::a_valeur(mods::GAUCHE) ? G_CHOIX : G_PAGE;
+    } else {
     int& sel = g_sel[g_vue];
     int& defil = g_defil[g_vue];
     sel = std::clamp(sel, 0, n - 1);
     if (sel < defil) defil = sel;
     if (sel >= defil + visibles) defil = sel - visibles + 1;
     defil = std::clamp(defil, 0, std::max(0, n - visibles));
-    Vu choisie;
     const float px = 18 * s;
     for (int k = 0; k < visibles && defil + k < n; k++) {
         const int i = defil + k;
@@ -952,7 +1083,12 @@ void dessiner_menu(ui::Ctx& c) {
         const float xr = b.x - bord;
         const ImU32 col = v.alerte || v.attend ? kAmbre : choisi ? kVert : kVertPale;
         if (v.genre == G_CURSEUR) {
-            const float fl = 16 * s, nombre = 64 * s, piste = 190 * s, x1 = xr - fl - nombre, x0 = x1 - piste, ep = 3 * s;
+            // la place du nombre : la plus large des valeurs qu'un curseur montre dans cette langue (100 %, et les mots de
+            // zéro, « Off », « Muet »), pour que la piste ne bouge pas quand la valeur change
+            float nombre = 64 * s;
+            for (const std::string& t : {pourcent(100), std::string(T("aucune")), std::string(T("muet")), v.valeur})
+                nombre = std::max(nombre, taille_de(c.f.gras, px, t.c_str()).x + 12 * s);
+            const float fl = 16 * s, piste = 190 * s, x1 = xr - fl - nombre, x0 = x1 - piste, ep = 3 * s;
             c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x1, ym + ep), alpha(kVertFonce, 0.45f), ep);
             c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x0 + piste * v.part, ym + ep), choisi ? kVert : kVertFonce, ep);
             c.d->AddCircleFilled(ImVec2(x0 + piste * v.part, ym), 7 * s, choisi ? kBlanc : kVertPale);
@@ -984,6 +1120,7 @@ void dessiner_menu(ui::Ctx& c) {
         const float piste = visibles * h_ligne, hb = piste * visibles / n, yb0 = y + piste * defil / n;
         c.d->AddRectFilled(ImVec2(b.x - 5 * s, yb0 + 2 * s), ImVec2(b.x - 2 * s, yb0 + hb - 2 * s), alpha(kVert, 0.55f), 2 * s);
     }
+    }   // (pas un onglet de mod)
     y += visibles * h_ligne;
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
@@ -1020,10 +1157,19 @@ void dessiner_menu(ui::Ctx& c) {
     {
         const char* entree = T("t_entree");
         const char* echap = T("t_echap");
-        const bool page = g_vue >= V_NB_ONGLETS;
+        const bool page = g_vue == V_MANETTE || g_vue == V_CLAVIER;
         std::vector<Invite> v;
         if (g_attente) {
             v.push_back({kTouche_, T("i_retour"), echap});
+        } else if (g_vue == V_MOD && mods::saisie()) {
+            v.push_back({kValider, T("i_valider"), entree});
+            v.push_back({kRetour, T("i_retour"), echap});
+        } else if (g_vue == V_MOD) {
+            v.push_back({kHautBas, T("i_choisir")});
+            if (choisie.genre == G_CHOIX) v.push_back({kGaucheDroite, T("i_changer")});
+            v.push_back({kValider, T("i_valider"), entree});
+            v.push_back({kOnglets, T("i_onglet")});
+            v.push_back({kRetour, T("i_retour"), echap});
         } else {
             v.push_back({kHautBas, T("i_choisir")});
             if (choisie.genre == G_CHOIX || choisie.genre == G_CURSEUR) v.push_back({kGaucheDroite, T("i_changer")});
@@ -1031,11 +1177,26 @@ void dessiner_menu(ui::Ctx& c) {
             if (!page) v.push_back({kOnglets, T("i_onglet")});
             v.push_back({kRetour, T(page ? "i_retour" : "i_fermer"), echap});
         }
+        // les raccourcis des mods (SAR_UI_HOME_SHORTCUT) d'abord, à gauche de celles du runtime (sar_ui.h)
+        g_zones_raccourcis.clear();
+        const std::vector<mods::Raccourci> rs = g_attente ? std::vector<mods::Raccourci>() : mods::raccourcis();
+        for (size_t i = 0; i < rs.size(); i++) {
+            const uint32_t bt = rs[i].bouton;
+            Invite in{bt == SAR_UI_BUTTON_Y ? kNord : bt == SAR_UI_BUTTON_X ? kOuest : kSansSigne, rs[i].titre.c_str()};
+            in.eteinte = !rs[i].actif;
+            v.insert(v.begin() + (long)i, in);
+        }
         float ipx = 15 * s;
         const float place = pw - 2 * bord;
         while (ipx > 9 * s && invites(c, ImVec2(0, 0), v.data(), (int)v.size(), ipx, false) > place) ipx -= s;
         const float iw = invites(c, ImVec2(0, 0), v.data(), (int)v.size(), ipx, false), ih = ipx + 10 * s;
-        invites(c, ImVec2(b.x - bord - iw, y + (h_invites - ih) * 0.5f), v.data(), (int)v.size(), ipx, true);
+        const ImVec2 p0(b.x - bord - iw, y + (h_invites - ih) * 0.5f);
+        invites(c, p0, v.data(), (int)v.size(), ipx, true);
+        for (size_t i = 0; i < rs.size(); i++) {   // la place de chacun : ce qui le précède, puis lui
+            const float x0 = p0.x + (i ? invites(c, ImVec2(0, 0), v.data(), (int)i, ipx, false) + 22 * s : 0);
+            const float w = invites(c, ImVec2(0, 0), &v[i], 1, ipx, false);
+            g_zones_raccourcis.push_back({ImVec2(x0 - 6 * s, y), ImVec2(x0 + w + 6 * s, y + h_invites), rs[i].g, rs[i].id});
+        }
     }
 
     // ---- souris : la ligne sous le curseur est choisie quand il bouge (jamais pendant une attente)
@@ -1043,10 +1204,11 @@ void dessiner_menu(ui::Ctx& c) {
     if (hote::souris(&mx, &my) && (std::fabs(mx - g_souris_x) > 1 || std::fabs(my - g_souris_y) > 1)) {
         const bool premier = g_souris_x < 0;
         g_souris_x = mx, g_souris_y = my;
-        if (!premier && !g_attente) {
+        if (!premier && !g_attente && g_vue == V_MOD) mods::survol(mx, my);
+        if (!premier && !g_attente && g_vue != V_MOD) {
             for (const Zone& z : g_zones)
-                if (z.genre == Z_LIGNE && mx >= z.a.x && mx < z.b.x && my >= z.a.y && my < z.b.y && sel != z.i) {
-                    sel = z.i;
+                if (z.genre == Z_LIGNE && mx >= z.a.x && mx < z.b.x && my >= z.a.y && my < z.b.y && g_sel[g_vue] != z.i) {
+                    g_sel[g_vue] = z.i;
                     g_confirme = false;
                     g_pad_dernier = false;
                 }
@@ -1078,9 +1240,54 @@ void dessiner_rappel(ui::Ctx& c) {
     invites(c2, ImVec2(a.x + pad_x, a.y + 6 * s), &in, 1, px, true);
 }
 
+// avis des greffons (menu.h, avis) : texte et durée sous verrou ; le décompte part de la première image qui le montre
+std::mutex g_avis_mx;
+std::string g_avis;
+int g_avis_secondes = 0;
+std::chrono::steady_clock::time_point g_avis_debut{};
+bool g_avis_montre = false;
+
+bool avis_visible() {
+    std::lock_guard<std::mutex> lk(g_avis_mx);
+    if (g_avis.empty()) return false;
+    const auto t = std::chrono::steady_clock::now();
+    if (!g_avis_montre) {
+        g_avis_montre = true;
+        g_avis_debut = t;
+    }
+    if (std::chrono::duration<double>(t - g_avis_debut).count() < g_avis_secondes) return true;
+    g_avis.clear();
+    return false;
+}
+
+void dessiner_avis(ui::Ctx& c) {
+    using namespace ui;
+    std::string t;
+    {
+        std::lock_guard<std::mutex> lk(g_avis_mx);
+        t = g_avis;
+    }
+    if (t.empty()) return;
+    const float s = c.s, px = 16 * s, hh = px + 14 * s, m = 14 * s, pad_x = 14 * s;
+    const ImVec2 tt = taille_de(c.f.gras, px, t.c_str());
+    const float w = std::min(tt.x + 2 * pad_x, c.w - 2 * m);
+    const ImVec2 a((c.w - w) * 0.5f, m), b((c.w + w) * 0.5f, m + hh);
+    c.d->AddRectFilled(a, b, rvb(0x030604, 215), 5 * s);
+    c.d->PushClipRect(a, b, true);
+    texte_milieu(c, c.f.gras, px, a.x + pad_x, (a.y + b.y) * 0.5f, kBlanc, t.c_str());
+    c.d->PopClipRect();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- interface (menu.h)
+void avis(const std::string& texte, int secondes) {
+    std::lock_guard<std::mutex> lk(g_avis_mx);
+    g_avis = texte;
+    g_avis_secondes = std::max(1, std::min(secondes, 600));
+    g_avis_montre = false;
+}
+
 bool touche(unsigned tv, unsigned scancode, bool repetee) {
     // F1 ouvre et ferme toujours ; Inser aussi, sauf si le joueur l'a donnée à une action du jeu
     bool bascule = tv == TV_F1;
@@ -1119,8 +1326,17 @@ void clic(int bouton) {
     g_evs.push_back(e);
 }
 
-void manette(uint32_t entrees, int32_t lx, int32_t ly) {
+void caractere(uint32_t cp) {
+    if (!g_ouvert.load()) return;
+    std::lock_guard<std::mutex> lk(g_ev_mx);
+    Ev e{Ev::CARACTERE};
+    e.n = (int)cp;
+    g_evs.push_back(e);
+}
+
+void manette(uint32_t entrees, int32_t lx, int32_t ly, int32_t ry) {
     g_pad.store(entrees, std::memory_order_relaxed);
+    g_pad_ry.store(ry, std::memory_order_relaxed);
     g_pad_lx.store(lx, std::memory_order_relaxed);
     g_pad_ly.store(ly, std::memory_order_relaxed);
 }
@@ -1133,6 +1349,7 @@ bool masquer(bool neutre) {
     return false;
 }
 bool ouvert() { return g_ouvert.load(std::memory_order_relaxed); }
+uint32_t entrees_prises() { return g_pris.load(std::memory_order_relaxed); }
 
 bool a_dessiner() {
     if (!g_pret) init();
@@ -1162,6 +1379,10 @@ bool a_dessiner() {
             touche_menu(e);
         } else if (e.type == Ev::CLIC) {
             clic_menu(e.n);
+        } else if (e.type == Ev::CARACTERE) {
+            mods::caractere((uint32_t)e.n);
+        } else if (e.type == Ev::MOLETTE && (g_vue == V_MOD || mods::modal())) {
+            mods::molette(e.n);
         } else if (e.type == Ev::MOLETTE && !g_attente) {   // la molette fait défiler les lignes
             const int n = nb_lignes(g_vue);
             g_sel[g_vue] = std::clamp(g_sel[g_vue] - e.n, 0, n - 1);
@@ -1174,7 +1395,22 @@ bool a_dessiner() {
     } else if (g_ouvert) {
         manette_menu();
     }
-    return g_ouvert || settings().show_fps || rappel_visible();
+    // la fenêtre surgissante d'un mod, demandée menu fermé : le menu s'ouvre pour elle seule (le jeu n'a plus les entrées)
+    const bool dessus = mods::a_dessiner();
+    {   // la notification d'un mod à répondre pendant la partie : ses boutons ne vont plus au jeu (input.cpp)
+        const int entree[5] = {0, Settings::P_NORD, Settings::P_OUEST, entree_valider(), entree_retour()};
+        g_pris.store(mods::tenir_notifications(!g_ouvert, g_pad.load(), entree), std::memory_order_relaxed);
+    }
+    if (!g_ouvert && mods::surgissante_seule()) {
+        ouvrir();
+        g_seule = true;
+    } else if (g_ouvert && g_seule && !mods::modal()) {
+        fermer();
+    }
+    if (g_ouvert && g_vue == V_MOD && nb_onglets_mods() == 0) g_vue = V_JEU;   // plus de mod (refusé)
+    if (g_vue == V_MOD) g_onglet_mod = mods::onglet_ouvert();   // un onglet de mod retiré (ou en panne) : sa place change
+    const bool av = avis_visible();
+    return g_ouvert || settings().show_fps || rappel_visible() || av || dessus;
 }
 
 void dessiner(float w, float h) {
@@ -1185,8 +1421,10 @@ void dessiner(float w, float h) {
     c.point_valider = point(entree_valider());
     c.point_retour = point(entree_retour());
     if (settings().show_fps) dessiner_compteur(c);
-    if (g_ouvert) dessiner_menu(c);
-    else if (rappel_visible()) dessiner_rappel(c);
+    if (g_ouvert && !g_seule) dessiner_menu(c);
+    else if (!g_ouvert && rappel_visible()) dessiner_rappel(c);
+    mods::dessiner_dessus(c, g_ouvert && !g_seule);   // fenêtre surgissante, question, notifications des mods
+    dessiner_avis(c);
 }
 
 }  // namespace menu

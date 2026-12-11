@@ -114,6 +114,12 @@ def compile_one(cxx, src, obj, flags):
         # couche hôte (runtime/os) : dépend aussi de ses propres en-têtes
         extra = b"".join(open(os.path.join(osdir, h), "rb").read()
                          for h in sorted(os.listdir(osdir)) if h.endswith(".h"))
+        # et de ses tables de textes (langues/*.inc, incluses par textes_runtime.cpp) : une traduction corrigée
+        # recompile
+        langues = os.path.join(osdir, "langues")
+        if os.path.isdir(langues):
+            extra += b"".join(open(os.path.join(langues, f), "rb").read()
+                              for f in sorted(os.listdir(langues)) if f.endswith(".inc"))
     cles = cles_objet(flags, open(src, "rb").read(), extra)
     key = cles[0]
     stamp = obj + ".key"

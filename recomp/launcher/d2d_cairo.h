@@ -521,7 +521,18 @@ public:
         x->l = pango_layout_new(d2d_pango());
         x->largeur = largeur;
         pango_layout_set_font_description(x->l, f->fd);
-        const std::string u = d2d_utf8(s, n);
+        std::string u = d2d_utf8(s, n);
+        // arabe : Pango prend le sens du paragraphe à sa première lettre forte, donc « StarFoxMP : … » ou « 3/8 … »
+        // seraient de gauche à droite ; une marque de droite à gauche (U+200F) en tête fixe le sens, comme
+        // DirectWrite sous Windows (dessin.cpp, mise). Un paragraphe de droite à gauche inverse l'alignement :
+        // « droite » y est le bord gauche, où le launcher place le texte.
+        for (UINT32 i = 0; i < n; i++)
+            if ((s[i] >= 0x0600 && s[i] <= 0x06FF) || (s[i] >= 0x0750 && s[i] <= 0x077F) || (s[i] >= 0xFB50 && s[i] <= 0xFDFF) ||
+                (s[i] >= 0xFE70 && s[i] <= 0xFEFF)) {
+                u.insert(0, "\xE2\x80\x8F");
+                pango_layout_set_alignment(x->l, PANGO_ALIGN_RIGHT);
+                break;
+            }
         pango_layout_set_text(x->l, u.c_str(), (int)u.size());
         pango_layout_set_width(x->l, (int)std::min(largeur * PANGO_SCALE, 2.0e9f));
         if (f->retour) {
@@ -696,6 +707,23 @@ public:
         cairo_set_source_surface(cr, s, 0, 0);
         cairo_pattern_set_filter(cairo_get_source(cr), mode == D2D1_INTERPOLATION_MODE_LINEAR ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST);
         cairo_paint(cr);
+        cairo_restore(cr);
+    }
+    // l'image entière étirée dans r (les images des mods, greffons.h) ; source partielle non prise en charge
+    void DrawBitmap(ID2D1Bitmap* b, const D2D1_RECT_F& r, float opacite = 1.f,
+                    D2D1_BITMAP_INTERPOLATION_MODE mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, const D2D1_RECT_F* = nullptr) {
+        if (!b || !b->s) return;
+        const int w = cairo_image_surface_get_width(b->s), h = cairo_image_surface_get_height(b->s);
+        if (w <= 0 || h <= 0 || r.right <= r.left || r.bottom <= r.top) return;
+        cairo_save(cr);
+        cairo_rectangle(cr, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        cairo_clip(cr);
+        cairo_translate(cr, r.left, r.top);
+        cairo_scale(cr, (r.right - r.left) / w, (r.bottom - r.top) / h);
+        cairo_set_source_surface(cr, b->s, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr),
+                                 mode == D2D1_BITMAP_INTERPOLATION_MODE_LINEAR ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST);
+        cairo_paint_with_alpha(cr, opacite);
         cairo_restore(cr);
     }
     void PushLayer(const D2D1_LAYER_PARAMETERS1* p, void*) {
