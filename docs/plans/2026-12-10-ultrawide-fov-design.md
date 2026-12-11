@@ -90,7 +90,8 @@ horizontal view automatically.
 - **Live FOV slider (landed) — multiplier on native FOV, all cameras:**
   1. `fov` is a percent multiplier on each camera's native vertical FOV (default `100` = 1.0×, range 50–200,
      step 5 in F1). Above 100 the view widens; below 100 it zooms in.
-  2. `curseur(V_GRAPHISMES, "fov", …, ap_fov)` updates the live setting. `begin_frame()` clamps and latches
+  2. `g_lignes` uses a custom `Ligne{V_GRAPHISMES, G_CURSEUR, "fov", &Choix::fov, 50, 200, 5, …, ap_fov}`
+     because `curseur()` hardcodes 0–100; `ap_fov` updates the live setting. `begin_frame()` clamps and latches
      `settings().fov` once per `g.cur_frame`; `draw_verrouille()` snapshots `g.fov`, so partial submissions of
      one frame use one multiplier.
   3. Each bank-7 UBO bind in both vertex and fragment stages is intercepted when `fov != 100` and
@@ -111,8 +112,9 @@ horizontal view automatically.
 - The PR #52 aspect-ratio adaptation, F1 persistence, aspect-cvar injection, live FOV patch, and guard tests are
   implemented on `port/macos-arm64`.
 - HDR remains future work in `recomp/DARWIN-DEFERRED.md`.
-- Volumetric fog compute is not yet FOV-aligned; until that follow-up lands, users should turn Fog off in F1
-  Graphics or set `volumetric_fog = false` when `fov != 100`.
+- `volumetric_fog` defaults to `true`; toggling it in F1 is restart-applied (`relance = true`). Its compute is not
+  yet FOV-aligned, so when `fov != 100` users should turn Fog off in F1 Graphics or set `volumetric_fog = false`.
+  On Windows the F1 Fog row is hidden, so the INI setting is the only workaround there.
 - Remaining interactive/runtime verification and cosmetic follow-ups are tracked in `recomp/DARWIN-DEFERRED.md`.
 
 ## Verification

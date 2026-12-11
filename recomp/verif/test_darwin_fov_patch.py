@@ -271,6 +271,7 @@ def compiled_probe(tmp_path_factory):
     return exe
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin-only FOV patch probe")
 @pytest.mark.parametrize("mode", ["math", "memory", "cache", "frame"])
 def test_compiled_fov_guards(compiled_probe, mode):
     run = subprocess.run([str(compiled_probe), mode], capture_output=True, text=True, timeout=10)
