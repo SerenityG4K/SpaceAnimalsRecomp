@@ -1,7 +1,8 @@
 # Ultrawide (Hor+) + live FOV slider — design
 
-Date: 2026-12-10. Status: design approved-pending. Target: macOS ARM64 port (`port/macos-arm64`),
-Apple M2 Pro, the owner's 3440×1440 (43:18 ≈ 21:9) display. Keep Windows/Linux behavior intact.
+Date: 2026-12-10. Status: design approved and implemented on `port/macos-arm64` (final review READY).
+Target: macOS ARM64 port (`port/macos-arm64`), Apple M2 Pro, the owner's 3440×1440 (43:18 ≈ 21:9) display.
+Keep Windows/Linux behavior intact.
 
 ## Intent and why
 
@@ -86,33 +87,33 @@ horizontal view automatically.
   4. HUD/menus stay 16:9 centered (the engine keeps its 16:9 canvas; nothing to do). Present fills the window.
   5. macOS-specific verify: `present.cpp gfx_screen_size` already reports the host display; confirm the host
      window + swapchain + present copy fill the wide ratio (no ≤2px bars). Add the F1 menu aspect row.
-- **Live FOV slider (new) — multiplier on native FOV, all cameras:**
-  1. `fov` setting = a multiplier on each camera's native vertical FOV (default 1.0×, range ~0.5×–2.0×,
-     step 0.05×). 1.0× = the game's native framing; >1 = wider (see more), <1 = tighter (zoom in).
-  2. `curseur(V_GRAPHISMES, "fov", &Choix::fov, pas, tx_fov, "fov", ap_fov)`; `ap_fov` applies live.
-  3. Each frame, read the camera's native vertical FOV from its VP matrix (`dlss_plans_camera` math,
-     `vk_render.cpp:7210`: `fovY = 2·atan(l/ly)`, `l=√(v[3]²+v[7]²+v[11]²)`, `ly=√(v[1]²+v[5]²+v[9]²)`),
-     compute `fovY_new = mult × fovY_native`, and scale the VP y row `(v[1],v[5],v[9])` by
-     `tan(fovY_native/2)/tan(fovY_new/2)`. Applied to every camera (gameplay, cutscene, PiP) so cutscenes keep
-     their relative framing. The matrix is the prepass bank 7 words 32-47 (current VP) and 96-111 (previous-frame
-     VP — `vk_render.cpp:7142 memcpy(k.vp_jeu_prec, f+96, …)`). **Critical (grill): scale BOTH the current and
-     previous VP y-rows by the same factor in the UBO copy** (guest memory untouched, like the fog fix) — the
-     prepass computes motion vectors from current-vs-previous VP, so patching only the current VP smears TAA every
-     frame. Builder confirms the exact UBO/words, combined VP vs separate projection, and near/far handling.
-     Horizontal FOV follows via the aspect (Hor+).
-  4. No restart: the patch reads the live multiplier each frame; the slider's apply callback updates it.
+- **Live FOV slider (landed) — multiplier on native FOV, all cameras:**
+  1. `fov` is a percent multiplier on each camera's native vertical FOV (default `100` = 1.0×, range 50–200,
+     step 5 in F1). Above 100 the view widens; below 100 it zooms in.
+  2. `curseur(V_GRAPHISMES, "fov", …, ap_fov)` updates the live setting. `begin_frame()` clamps and latches
+     `settings().fov` once per `g.cur_frame`; `draw_verrouille()` snapshots `g.fov`, so partial submissions of
+     one frame use one multiplier.
+  3. Each bank-7 UBO bind in both vertex and fragment stages is intercepted when `fov != 100` and
+     `mem_valid(addr, range)` covers the whole descriptor. The renderer copies the bank into a ring-buffer slice
+     (guest memory is untouched) and scales complete column-major Y rows, translation included:
+     - split-projection words 17/21/25/29 and current-VP words 33/37/41/45 by one per-binding `factor` derived
+       from the current VP's own native vertical FOV;
+     - previous-VP words 97/101/105/109 by an independent `prev_factor` derived from the previous VP's own
+       native vertical FOV.
+     Invalid, orthographic, or tangent-pole-crossing matrices stay native; an unusable previous VP does not block
+     the current one.
+  4. Patched slices use a 2-entry cache keyed by bank generation, guest address, byte range, FOV, and the full
+     original bytes, so alternating stage bindings and in-place guest updates do not re-copy every draw.
+     Horizontal FOV follows the aspect ratio (Hor+).
 
-## What's left to the builder
+## Implementation notes (landed)
 
-- Exact PR #52 aspect-ratio diff to adapt (fetch Liam-Newell:hdr-ultrawide-rebased, isolate the
-  "Aspect ratio" commit; exclude HDR commits).
-- The precise projection-matrix patch for live vertical FOV (which UBO/words; how to separate the
-  projection from the view-projection; near/far handling; cutscene vs gameplay FOV).
-- FOV range/default and slider step; persistence in recomp.ini.
-- macOS verification: title, training, Corneria combat, cutscenes, the two centering screens;
-  HUD/menu placement at 21:9; the 16:9-backdrop limit; snapshot/readback oracles.
-- Guard tests (tamper-verified) for the aspect setting + cvar injection + FOV patch wiring.
-- Document HDR as future work in DARWIN-DEFERRED.md / the plan.
+- The PR #52 aspect-ratio adaptation, F1 persistence, aspect-cvar injection, live FOV patch, and guard tests are
+  implemented on `port/macos-arm64`.
+- HDR remains future work in `recomp/DARWIN-DEFERRED.md`.
+- Volumetric fog compute is not yet FOV-aligned; until that follow-up lands, users should turn Fog off in F1
+  Graphics or set `volumetric_fog = false` when `fov != 100`.
+- Remaining interactive/runtime verification and cosmetic follow-ups are tracked in `recomp/DARWIN-DEFERRED.md`.
 
 ## Verification
 

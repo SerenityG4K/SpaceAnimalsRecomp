@@ -266,11 +266,13 @@ const std::string kCleFormat = std::string(R"(
 ; autre de 4:3 à 4:1 (43:18 pour un 3440×1440). Plus large que 16:9, la vue s'étend vers les côtés sans se
 ; déformer ; l'interface reste en 16:9 au centre. Réglage lu au lancement. fov : champ de vision vertical en % de
 ; celui du jeu (50 à 200 ; 100 = le cadrage du jeu ; au-delà on voit plus large, en deçà on zoome), réglable
-; pendant la partie (menu F1).
+; pendant la partie (menu F1). Si fov n'est pas 100, désactivez Brouillard (F1, Graphismes) ou mettez
+; volumetric_fog = false : son calcul n'est pas encore aligné sur ce réglage.
 ; aspect_ratio: image shape, auto (the screen's own) or a width:height ratio — 16:9, 21:9, 32:9, or another from
 ; 4:3 to 4:1 (43:18 for a 3440×1440). Wider than 16:9, the view extends to the sides without stretching; the
 ; interface stays 16:9 centered. Read at launch. fov: vertical field of view in % of the game's own (50 to 200;
-; 100 = the game's framing; above you see wider, below you zoom in), adjustable while playing (F1 menu).
+; 100 = the game's framing; above you see wider, below you zoom in), adjustable while playing (F1 menu). If fov
+; is not 100, turn Fog off (F1, Graphics) or set volumetric_fog = false: its compute is not yet FOV-aligned.
 )") + kLigneAspect + kLigneFov;
 
 std::string trim(const std::string& s) {

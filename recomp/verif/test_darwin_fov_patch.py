@@ -1,12 +1,21 @@
+#!/usr/bin/env python3
 """Guard the live bank-7 binding and run its real C++ math offline."""
+import os
 import re
-import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-RENDERER = Path(__file__).resolve().parents[1] / "runtime/os/vk_render.cpp"
+HERE = os.path.dirname(os.path.abspath(__file__))
+RECOMP = os.path.dirname(HERE)
+sys.path.insert(0, RECOMP)
+
+import build  # noqa: E402
+import plateforme  # noqa: E402
+
+RENDERER = Path(build.RUNTIME) / "os" / "vk_render.cpp"
 
 
 def _fov_block(source):
@@ -248,15 +257,17 @@ def compiled_probe(tmp_path_factory):
     block = _fov_block(source)
     factor = re.search(r"^double fov_vp_factor\([^\n]+\) \{.*?^\}", source, re.M | re.S)
     assert factor, "missing production VP factor helper"
-    cxx = shutil.which("c++")
-    if not cxx:
-        pytest.skip("C++ compiler unavailable for the FOV probe")
+    cxx, nom, _ = build.compilateur_genere()
+    if nom != "clang":
+        raise RuntimeError(f"expected clang, got {nom}")
+    target = plateforme.cible_darwin(cxx)
     probe = (PROBE.replace("@FACTOR@", factor[0]).replace("@INTERCEPT@", block)
              .replace("@PATCH_HELPER@", _patch_helper(source)).replace("@LATCH@", _fov_latch(source)))
     exe = tmp_path_factory.mktemp("fov") / "fov_probe"
-    build = subprocess.run([cxx, "-std=c++17", "-x", "c++", "-o", str(exe), "-"],
-                           input=probe, capture_output=True, text=True, timeout=30)
-    assert build.returncode == 0, build.stderr
+    compile_run = subprocess.run(
+        [cxx, *build.BASE_FLAGS, "-O1", "-w", *target, "-x", "c++", "-o", str(exe), "-"],
+        input=probe, capture_output=True, text=True, timeout=30)
+    assert compile_run.returncode == 0, compile_run.stderr
     return exe
 
 

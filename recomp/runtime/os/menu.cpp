@@ -98,9 +98,11 @@ const Texte TEXTES[] = {
     {"fov", "Champ de vision", "Field of view"},
     {"fov_aide",
      "Multiplicateur du champ de vision vertical, pour toutes les caméras. 1.00x : le cadrage du jeu ; au-delà on "
-     "voit plus, en deçà on zoome. Vaut tout de suite.",
+     "voit plus, en deçà on zoome. Vaut tout de suite. Si le champ change, désactivez Brouillard dans Graphismes "
+     "ou mettez volumetric_fog = false : son calcul n'est pas encore aligné.",
      "Vertical field of view multiplier, for every camera. 1.00x: the game's framing; beyond you see more, below "
-     "you zoom in. Applies at once."},
+     "you zoom in. Applies at once. When changing FOV, turn Fog off in F1 Graphics or set volumetric_fog = false: "
+     "volumetric fog compute is not yet FOV-aligned."},
     {"dlss", "DLSS (NVIDIA)", "DLSS (NVIDIA)"},
 #ifdef _WIN32
     {"dlss_aide",
