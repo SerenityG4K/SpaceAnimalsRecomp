@@ -309,6 +309,14 @@ long-tail limitations (§9) are ratified, not regressions.
 - **Cold-compile stutter (Class B):** first Corneria load ~13 s on cold full-pipeline compiles; a
   warm `pipelines.cache` + batch-PSO (961ad4a) mitigate it. A further prewarm could smooth first
   load; not a correctness issue.
+- **HDR10 (upstream PR #52, deferred):** the ultrawide change adopts only the aspect-ratio
+  mechanism from the PR. The HDR10 output path is separate future work; this change leaves SDR
+  presentation unchanged.
+- **Compute-stage FOV alignment (volumetric fog, deferred):** at `fov != 100`, graphics use a
+  patched projection, but the volume shadow/light injection and other volumetric compute passes
+  still reconstruct rays with the game's native `P[21]`/`P[25]` and inverse view. Align the whole
+  producer/reprojection path before treating volumetric fog as FOV-correct. In bank 7, words 48–63
+  are inverse view and must stay unchanged; no reads of words 64–95 were found in the shader cache.
 - **Opt-ins still default-OFF (ratified):** FP16 (`RECOMP_FP16`, precision tradeoff) and optimal
   attachment layouts (`RECOMP_OPTIMAL_LAYOUTS`, target-re-read feedback hazard) — see §9.
 - **Deliberate long-tail (§9):** Opus/GameChat voice silent, ~100-140 ms audio latency, mouse mode
