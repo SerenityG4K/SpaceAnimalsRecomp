@@ -67,7 +67,7 @@ std::shared_ptr<Service> make_nfp_user() {
             int32_t n = 0;
             if (!r.c.empty() && r.c[0].addr && r.c[0].size >= 8) {
                 const uint64_t joueur1 = 0;   // manette du joueur 1
-                memcpy((void*)r.c[0].addr, &joueur1, 8);
+                memcpy(guest_ptr<void>(r.c[0].addr), &joueur1, 8);
                 n = 1;
             }
             r.push<int32_t>(n);
@@ -161,7 +161,7 @@ struct Registrar {
                 if (r.cmd == 0) {   // GenerateRandomBytes → B
                     static std::mt19937_64 rng(std::random_device{}());
                     auto b = r.out_buf();
-                    for (uint64_t i = 0; i < b.size; i++) ((uint8_t*)b.addr)[i] = (uint8_t)rng();
+                    for (uint64_t i = 0; i < b.size; i++) guest_ptr<uint8_t>(b.addr)[i] = (uint8_t)rng();
                     return true;
                 }
                 return false;

@@ -4,9 +4,10 @@
 //   1. valeurs par défaut ;
 //   2. recomp.ini à côté de l'exécutable (ou --config <fichier>) ; créé avec les valeurs par défaut
 //      s'il n'existe pas ;
-//   3. variables d'environnement RECOMP_REFRESH, RECOMP_RESOLUTION, RECOMP_NATIVE_RES, RECOMP_WINDOW,
-//      RECOMP_LANGUAGE (développement) ;
-//   4. options --refresh <Hz>, --resolution <auto|720|1080|1440|2160>, --native-res <0|1>, --window, --language.
+//   3. variables d'environnement RECOMP_REFRESH, RECOMP_RESOLUTION (classe ou « largeur x hauteur »),
+//      RECOMP_NATIVE_RES, RECOMP_WINDOW, RECOMP_LANGUAGE, RECOMP_ASPECT, RECOMP_RESOLUTION_OVERSAMPLE
+//      (développement) ;
+//   4. options --refresh <Hz>, --resolution <auto|720|1080|1440|2160|WxH>, --native-res <0|1>, --window, --language.
 // Les réglages sont lus une fois au lancement : un changement s'applique au lancement suivant. Sauf ceux que le menu en
 // jeu (menu.cpp, F1) change pendant la partie : fenêtre, vibrations, touches du clavier, boutons de la manette, netteté
 // du FSR, compteur d'images, taille du menu (settings_vivants) ; il écrit aussi les autres dans recomp.ini, pour le
@@ -21,13 +22,37 @@ namespace hos {
 
 struct Settings {
     int refresh_rate = 60;           // Hz de l'écran virtuel : 60, 90 ou 120 (30 à 240 acceptés)
-    int resolution = 0;              // 0 = auto (d'après l'écran de l'hôte), sinon 720 / 1080 / 1440 / 2160
+    int resolution = 0;              // 0 = auto (d'après l'écran de l'hôte), sinon 720 / 1080 / 1440 / 2160, ou la
+                                     // hauteur d'une taille exacte « largeur x hauteur » (3440x1440) avec resolution_w
+    int resolution_w = 0;             // largeur d'une résolution exacte (0 = classe de hauteur, la largeur suit le
+                                     // format) ; bornée 360..7680, ratio de 16:9 à 4:1 (analyse dans settings.cpp)
+    // true : l'image peut dépasser la grille de pixels de l'écran (surexéchantillonnage, comportement d'avant le
+    // plafond) ; false par défaut : la taille demandée est réduite pour tenir dans l'écran. Trappe de secours sans
+    // ligne de menu ni modèle ini : variable d'environnement RECOMP_RESOLUTION_OVERSAMPLE ou clé écrite à la main
+    // dans recomp.ini (le menu ne réécrit que ses clés : elle survit à chaque sauvegarde F1).
+    bool resolution_oversample = false;
     bool native_resolution = true;   // rendu interne à la résolution de sortie (sinon 50 % + agrandissement)
     // Échelle du rendu 3D en % de la résolution de sortie (67 à 100) : le moteur rend plus petit, fait son
     // anticrénelage temporel à cette taille, puis agrandit l'image (upsample.frag, bilinéaire). native_resolution =
     // false (ancien « Comme la console », scène 3D noire jusqu'au 2026-11-12 : à 50 %, réseaux DLSS et NDSR de la
     // console, intraduisibles, désormais coupés dans recomp_cvars) vaut 67 si render_scale n'est pas donné.
     int render_scale = 100;
+    // Format de l'image (clé aspect_ratio, RECOMP_ASPECT) : largeur et hauteur du ratio du rendu 3D (16/9, 21/9,
+    // 32/9… de 4/3 à 4/1) ; 0/0 = auto, le ratio de l'écran de l'hôte mesuré en pixels réels au lancement (43/18
+    // sur un 3440×1440). Plus large que 16:9, la vue s'étend horizontalement (Hor+ : on voit plus sur les côtés,
+    // sans déformation) ; l'interface reste en 16:9 au centre. auto par défaut sous macOS, 16:9 ailleurs. Lu au
+    // lancement : un changement s'applique au lancement suivant.
+#ifdef __APPLE__
+    int aspect_x = 0;
+    int aspect_y = 0;
+#else
+    int aspect_x = 16;
+    int aspect_y = 9;
+#endif
+    // Champ de vision vertical en % de celui du jeu (clé fov, 50 à 200) : 100 = le cadrage du jeu, au-delà on voit
+    // plus large, en deçà on zoome. Multiplicateur appliqué à toutes les caméras, cinématiques comprises ; relu à
+    // chaque image (vk_render.cpp), le menu en jeu peut donc le changer pendant la partie (settings_vivants).
+    int fov = 100;
     // DLSS de NVIDIA à la place de l'anticrénelage temporel du jeu (dlss.cpp) : 0 non, 1 DLAA (rendu natif), 2 qualité
     // (67 %), 3 équilibré (58 %), 4 performances (50 %), 5 ultra performances (33 %). En super résolution (2 à 5),
     // l'échelle du rendu 3D suit le mode au lieu de render_scale. Cartes NVIDIA RTX seulement, avec nvngx_dlss.dll à
@@ -106,6 +131,16 @@ struct Settings {
     // textures sautés, caches d'enregistrement et d'appels indirects, attente active entre fils du jeu) : false les
     // coupe toutes d'un coup (comme la 1.0.3), à essayer si un défaut d'image ou un plantage apparaît.
     bool fast_rendering = true;
+    // Envoi des textures en chevauchement (essai, classe C, macOS) : soumet les copies GPU des textures par morceaux
+    // (128 Mo) entre deux dessins, pendant que le CPU désentrelace les suivantes, au lieu d'un seul lot soumis à la fin.
+    // false : envoi synchrone (défaut). Lu à chaque envoi (vk_render.cpp) ; RECOMP_OVERLAP_UPLOAD passe devant.
+    bool overlap_upload = false;
+    // FP16 (essai, macOS) : RelaxedPrecision sur les flottants des shaders de fragments/calcul (MoltenVK -> half).
+    // false par défaut ; la précision réduite peut changer le rendu. Relu au chargement des shaders (relance).
+    bool fp16 = false;
+    // Dispositions d'image optimales pendant la passe (essai, macOS) : laisse AGX compresser ; GENERAL au repos.
+    // false par défaut (feedback : une cible relue dans sa propre passe). Relance.
+    bool optimal_layouts = false;
     // Cadence régulière (2026-11-19, issue n° 41) : chaque image est montrée à l'instant de son vblank virtuel, comme
     // dans la file d'affichage de la console, au lieu de l'être dès qu'elle est prête (nvn_gpu.cpp, Item::Present).
     bool frame_pacing = true;

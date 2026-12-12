@@ -57,10 +57,10 @@ std::vector<std::string> g_unresolved_names;
 template <class T>
 T rd(uint64_t a) {
     T v;
-    memcpy(&v, (const void*)a, sizeof v);
+    memcpy(&v, guest_ptr<const void>(a), sizeof v);
     return v;
 }
-void wr64(uint64_t a, uint64_t v) { memcpy((void*)a, &v, 8); }
+void wr64(uint64_t a, uint64_t v) { memcpy(guest_ptr<void>(a), &v, 8); }
 
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) & ~(a - 1); }
 
@@ -83,7 +83,7 @@ void relocate(size_t mi) {
     auto sym_value = [&](uint32_t idx, bool& ok) -> uint64_t {
         ok = true;
         const Sym s = rd<Sym>(B + d.symtab + (uint64_t)idx * d.syment);
-        const char* name = (const char*)(B + d.strtab + s.name);
+        const char* name = guest_ptr<const char>(B + d.strtab + s.name);
         uint8_t bind = s.info >> 4;
         if (bind == 0 /*LOCAL*/ && s.shndx) return B + s.value;
         if (*name) {
@@ -274,18 +274,18 @@ void load_modules(const std::string& manifest) {
         uint64_t msize = align_up(m.size, 0x1000);
         if (m.base < CODE_BASE || m.base + msize > CODE_END) panic("%s: base outside the code area", m.name.c_str());
         if (!mem_commit(m.base, msize)) panic("%s: cannot map", m.name.c_str());
-        if (fread((void*)m.base, 1, m.size, fp) != m.size) panic("%s: incomplete read", m.name.c_str());
+        if (fread(guest_ptr<void>(m.base), 1, m.size, fp) != m.size) panic("%s: incomplete read", m.name.c_str());
         fclose(fp);
         // MOD0
         uint32_t mod0 = rd<uint32_t>(m.base + 4);
-        if (memcmp((void*)(m.base + mod0), "MOD0", 4)) panic("%s: MOD0 missing", m.name.c_str());
+        if (memcmp(guest_ptr<const void>(m.base + mod0), "MOD0", 4)) panic("%s: MOD0 missing", m.name.c_str());
         int32_t dyn = rd<int32_t>(m.base + mod0 + 4), bs = rd<int32_t>(m.base + mod0 + 8),
                 be = rd<int32_t>(m.base + mod0 + 12);
         m.dynamic = mod0 + dyn;
         m.bss_off = mod0 + bs;
         m.bss_end = mod0 + be;
         if (m.bss_end > m.size) panic("%s: .bss outside the image", m.name.c_str());
-        memset((void*)(m.base + m.bss_off), 0, m.bss_end - m.bss_off);
+        memset(guest_ptr<void>(m.base + m.bss_off), 0, m.bss_end - m.bss_off);
         // carte mémoire : text RX, ro R, data+bss RW (états Code / CodeData)
         mem_set(m.base, align_up(m.text_size, 0x1000), MS_CODE, MP_RX);
         mem_set(m.base + m.ro_off, m.data_off - m.ro_off, MS_CODE, MP_R);
@@ -315,12 +315,13 @@ void load_modules(const std::string& manifest) {
         d.nsym = d.strtab > d.symtab ? (d.strtab - d.symtab) / d.syment : 0;
         for (uint64_t i = 0; i < d.nsym; i++) {
             Sym s = rd<Sym>(m.base + d.symtab + i * d.syment);
-            const char* name = (const char*)(m.base + d.strtab + s.name);
+            const char* name = guest_ptr<const char>(m.base + d.strtab + s.name);
             if (!*name) continue;
             if (!s.shndx) {
                 m.imports.emplace_back(name);
                 continue;
             }
+            if ((s.info >> 4) == 0 /*STB_LOCAL*/) continue;   // un symbole local n'est pas une exportation dynamique
             m.exports.emplace_back(name, m.base + s.value);
         }
         HLOG("loader", "%-8s 0x%llx  %6.1f MB  %zu exports", m.name.c_str(), (unsigned long long)m.base,

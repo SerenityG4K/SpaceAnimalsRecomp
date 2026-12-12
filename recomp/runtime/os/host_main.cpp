@@ -19,8 +19,12 @@
 #include <dlfcn.h>
 #include <execinfo.h>
 #include <signal.h>
+#if defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
+#endif
+#ifndef __APPLE__
 #include <sys/sysinfo.h>
+#endif
 #include <sys/utsname.h>
 #include <ucontext.h>
 #endif
@@ -30,7 +34,11 @@
 #include <csignal>
 #include <exception>
 #include <new>
+#if defined(_WIN32) || !defined(__APPLE__)
 #include <malloc.h>
+#else
+#include <malloc/malloc.h>
+#endif
 #include <vector>
 #include <chrono>
 #include <cstdio>
@@ -46,10 +54,15 @@ namespace hos {
 int g_verbose = 1;
 bool g_trace_nvn = false;
 extern void (*g_dump_host_thread)(void* handle, uint64_t id);
+#ifdef __APPLE__
+extern "C" void darwin_begin_low_latency_activity();   // darwin_activity.mm : anti App Nap / veille, minuteries précises
+#endif
 
 namespace {
 std::mutex g_log_lock;
 FILE* g_logfile = nullptr;
+std::string g_logpath;   // chemin du journal courant (rotation continue : le volume ne dépasse pas le plafond)
+size_t g_log_bytes = 0;  // octets écrits dans le journal courant depuis la dernière rotation
 const auto g_t0 = std::chrono::steady_clock::now();
 
 // Chemin du profil Windows (le dossier personnel, qui porte le nom d'utilisateur) remplacé par %USERPROFILE% dans
@@ -107,6 +120,23 @@ void vlog(const char* tag, const char* fmt, va_list ap) {
         fputs(msg, g_logfile);
         fputc('\n', g_logfile);
         fflush(g_logfile);
+        g_log_bytes += strlen(head) + strlen(msg) + 1;
+        // Rotation continue (volume) : au-delà du plafond (RECOMP_LOG_MAX_MB, défaut 64 Mo ; 0 = illimité), on garde
+        // le fichier courant + une sauvegarde .1, donc le journal ne dépasse jamais ~2× le plafond en jeu prolongé.
+        static const size_t cap = [] {
+            const char* e = getenv("RECOMP_LOG_MAX_MB");
+            long mb = e ? atol(e) : 64;
+            return mb > 0 ? (size_t)mb * 1024 * 1024 : (size_t)-1;
+        }();
+        if (g_log_bytes > cap && !g_logpath.empty()) {
+            fclose(g_logfile);
+            const std::string old = g_logpath + ".1";
+            remove(old.c_str());
+            rename(g_logpath.c_str(), old.c_str());
+            g_logfile = fopen(g_logpath.c_str(), "w");
+            g_log_bytes = 0;
+            if (g_logfile) { fputs("[journal tourné : contenu précédent dans .1]\n", g_logfile); fflush(g_logfile); }
+        }
     }
 }
 
@@ -215,14 +245,14 @@ void print_guest_state() {
         uint64_t a = (base & ~7ull) - 0x20;
         if (!mem_valid(a, 0x60)) continue;
         for (int i = 0; i < 0x60; i += 0x20) {
-            uint64_t* q = (uint64_t*)(a + i);
+            uint64_t* q = guest_ptr<uint64_t>(a + i);
             HLOG("crash", "  [0x%llx] %016llx %016llx %016llx %016llx", (unsigned long long)(a + i),
                  (unsigned long long)q[0], (unsigned long long)q[1], (unsigned long long)q[2],
                  (unsigned long long)q[3]);
         }
     }
     if (uint64_t g = find_export("__stack_chk_guard"))
-        HLOG("crash", "  __stack_chk_guard = %016llx", (unsigned long long)*(uint64_t*)g);
+        HLOG("crash", "  __stack_chk_guard = %016llx", (unsigned long long)*guest_ptr<uint64_t>(g));
 }
 
 std::atomic<int> g_crashing{0};
@@ -232,9 +262,14 @@ std::atomic<int> g_crashing{0};
 // code d'erreur de la faute de page (bit 1 : écriture).
 void sig_crash(int sig, siginfo_t* si, void* ucv) {
     const ucontext_t* uc = (const ucontext_t*)ucv;
-    const uint64_t rip = (uint64_t)uc->uc_mcontext.gregs[REG_RIP];
-    const uint64_t a = (uint64_t)si->si_addr;
-    const bool ecriture = (uc->uc_mcontext.gregs[REG_ERR] & 2) != 0;
+    const uint64_t rip = PLAT_UC_RIP(uc);
+    uint64_t a = (uint64_t)si->si_addr;
+    // macOS translate la mémoire invitée de RECOMP_MEM_OFFSET (GPTR, cpu.h) : une faute dans la fenêtre
+    // invitée arrive avec l'adresse hôte, alors que mem_fault, mem_query et le reste du rapport (piles,
+    // registres, dumps) raisonnent en adresses canoniques invitées ; la fenêtre réservée n'appartient
+    // qu'à l'invité, la correspondance est sans ambiguïté (identité quand RECOMP_MEM_OFFSET est nul).
+    if (a - (AS_BASE + (uint64_t)RECOMP_MEM_OFFSET) < AS_END - AS_BASE) a -= (uint64_t)RECOMP_MEM_OFFSET;
+    const bool ecriture = (PLAT_UC_ERR(uc) & 2) != 0;
     if (sig == SIGSEGV && mem_fault(a, ecriture)) return;   // (rien à engager sous Linux : toujours 0)
     if (g_crashing++) {
         for (;;) pause();
@@ -693,12 +728,25 @@ void journal_systeme() {
         while (!version.empty() && (version.back() == '\n' || version.back() == '\r' || version.back() == ' ')) version.pop_back();
     }
 #ifndef _WIN32
-    // Linux : distribution (/etc/os-release), noyau, processeur (/proc/cpuinfo), mémoire (sysinfo). AVX2 par CPUID
-    // (__builtin_cpu_supports lit une table que le compiler-rt de zig ne remplit pas : « NO » à tort)
+    // Linux : AVX2 par CPUID (__builtin_cpu_supports lit une table que le compiler-rt de zig ne remplit pas : « NO »
+    // à tort). Apple silicon a NEON dans la cible arm64 obligatoire du port ; x86 reste la mesure de Linux/macOS Intel.
+#if defined(__x86_64__) || defined(__i386__)
     const auto avx2 = [] {
         unsigned a = 0, b = 0, c = 0, d = 0;
         return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (1u << 5));
     };
+    const std::string simd = std::string("AVX2 ") + (avx2() ? "yes" : "NO");
+#elif defined(__arm64__) || defined(__aarch64__)
+    const std::string simd = "NEON yes";
+#else
+    const std::string simd = "SIMD ?";
+#endif
+#ifdef __APPLE__
+    std::string os = "macOS", cpu = "?";
+    char marque[256] = {};
+    size_t taille_marque = sizeof marque;
+    if (!sysctlbyname("machdep.cpu.brand_string", marque, &taille_marque, nullptr, 0)) cpu = marque;
+#else
     std::string os = "Linux", cpu = "?";
     if (FILE* f = fopen("/etc/os-release", "r")) {
         char l[256];
@@ -719,13 +767,14 @@ void journal_systeme() {
             }
         fclose(f);
     }
+#endif
     utsname un{};
     uname(&un);
     struct sysinfo si{};
     sysinfo(&si);
-    HLOG("main", "SpaceAnimalsRecomp %s; %s (kernel %s); %s, %ld threads, AVX2 %s; RAM %.1f GB (%.1f available)",
-         version.c_str(), os.c_str(), un.release, cpu.c_str(), sysconf(_SC_NPROCESSORS_ONLN),
-         avx2() ? "yes" : "NO", (double)si.totalram * si.mem_unit / 1073741824.0,
+    HLOG("main", "SpaceAnimalsRecomp %s; %s (kernel %s); %s, %ld threads, %s; RAM %.1f GB (%.1f available)",
+         version.c_str(), os.c_str(), un.release, cpu.c_str(), sysconf(_SC_NPROCESSORS_ONLN), simd.c_str(),
+         (double)si.totalram * si.mem_unit / 1073741824.0,
          memoire_validable_libre_go());
     // Horloge du noyau et coût d'une lecture de l'heure. Sur certains portables (AMD surtout), le noyau écarte le
     // compteur du processeur au démarrage (« tsc: Marking TSC unstable ») et lit l'heure par hpet : un appel système
@@ -833,6 +882,19 @@ int main(int argc, char** argv) {
         setlocale(LC_NUMERIC, "C");
     }
 #endif
+#ifdef __APPLE__
+    // MoltenVK : compilation des pipelines sur plusieurs cœurs (réduit les gels classe B ; revue agy). Posé au
+    // démarrage mono-fil avant SDL/Vulkan : init() tourne sur le fil GPU après SDL_Vulkan_LoadLibrary (trop tard,
+    // et en concurrence avec getenv). overwrite=0 : une valeur explicite de l'utilisateur passe devant.
+    setenv("MVK_CONFIG_SHOULD_MAXIMIZE_CONCURRENT_COMPILATION", "1", 0);
+    // Math rapides du compilateur MSL : regagne la régression ~4 ms sur M1 (MoltenVK issue 1209) et accélère les
+    // shaders de fragments limités par le débit. overwrite=0 : une valeur explicite passe devant.
+    // RECOMP_NO_MVK_FAST_MATH=1 : laisse le défaut du pilote (ON_DEMAND sur MoltenVK récent).
+    if (!getenv("RECOMP_NO_MVK_FAST_MATH")) setenv("MVK_CONFIG_FAST_MATH_ENABLED", "1", 0);
+    // Anti App Nap / veille système+écran / minuteries précises (fenêtre occultée, --precompile, cinématiques sans entrée).
+    // Ne corrige pas le halving fps d'un lancement direct : cela reste le mode de lancement (tools/lancer_macos.py).
+    darwin_begin_low_latency_activity();
+#endif
     dpi_compatible();   // avant toute fenêtre (et avant SDL)
 #ifdef _WIN32
     SetConsoleOutputCP(CP_UTF8);
@@ -859,15 +921,22 @@ int main(int argc, char** argv) {
         }
     for (int i = 1; i < argc; i++)
         if (!strcmp(argv[i], "--precompile")) {   // shaders compilés pour ce GPU, sans le jeu (launcher : premier lancement)
-            char exe[MAX_PATH];
-            GetModuleFileNameA(nullptr, exe, MAX_PATH);
-            std::string d = exe;
+            std::string d;
+            if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+                d = e;
+                if (d.back() != '/' && d.back() != '\\') d += PSEP;
+            } else {
+                char exe[MAX_PATH];
+                GetModuleFileNameA(nullptr, exe, MAX_PATH);
+                d = exe;
+                d = d.substr(0, d.find_last_of("\\/") + 1);
+            }
             // le travail se fait dans un processus enfant (precompile.log) ; le parent, qui le surveille et isole un
             // shader qui ferait planter le pilote, écrit precompile_controle.log
             if (logpath == "recomp_run.log")
-                logpath = d.substr(0, d.find_last_of("\\/") + 1) +
-                          (getenv("RECOMP_PRECOMPILE_ENFANT") ? "precompile.log" : "precompile_controle.log");
+                logpath = d + (getenv("RECOMP_PRECOMPILE_ENFANT") ? "precompile.log" : "precompile_controle.log");
             g_logfile = fopen(logpath.c_str(), "w");
+            g_logpath = logpath; g_log_bytes = 0;
             // recomp.ini et RECOMP_* : sans eux, « gpu = … » était ignoré ici et la précompilation se faisait pour la
             // carte du choix automatique, pas pour celle que le jeu utilise ensuite
             settings_init(argc, argv);
@@ -883,6 +952,7 @@ int main(int argc, char** argv) {
         manifest = d + PSEP "manifest.txt";
     }
     g_logfile = fopen(logpath.c_str(), "w");
+    g_logpath = logpath; g_log_bytes = 0;
     journal_systeme();           // version, Windows, processeur, mémoire : en tête de chaque journal (rapport de bug)
 #ifdef _WIN32
     HLOG("main", "Windows display scaling of the main screen: %u %% (%s)", GetDpiForSystem() * 100 / 96, g_dpi_mode);
@@ -943,7 +1013,7 @@ int main(int argc, char** argv) {
     mem_set(RTLD_DATA, 0x1000, MS_CODEDATA, MP_RW);
     if (uint64_t p = find_export("_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE")) {
         uint64_t slot = RTLD_DATA;
-        memcpy((void*)p, &slot, 8);
+        memcpy(guest_ptr<void>(p), &slot, 8);
     }
     gfx_init();
     hle_os_init();

@@ -70,7 +70,8 @@ def main():
             objs.append(o)
     rt = [os.path.join(build.RUNTIME, "runtime.cpp"), os.path.join(build.RUNTIME, "fp.cpp")]
     osdir = os.path.join(build.RUNTIME, "os")
-    rt += sorted(os.path.join(osdir, f) for f in os.listdir(osdir) if f.endswith(".cpp"))
+    rt += sorted(os.path.join(osdir, f) for f in os.listdir(osdir)
+                 if f.endswith(".cpp") or (plateforme.DARWIN and f.endswith(".mm")))
     rt += IMGUI_SOURCES
     rtobj = os.path.join(FULL, "rt")
     os.makedirs(rtobj, exist_ok=True)
@@ -82,7 +83,16 @@ def main():
                                 # les écritures vectorielles alignées (vmovdqa) deviennent non alignées (même vitesse)
                                 "-Wa,-muse-unaligned-vector-move"] + IMGUI_FLAGS
     cxx = "g++"
-    if plateforme.LINUX:
+    if plateforme.DARWIN:
+        # macOS : clang++ d'Apple, même cible arm64 explicite que le code généré ; jamais les drapeaux Win32/x86.
+        cxx = plateforme.clang_cxx_darwin()
+        inc, _ = plateforme.sdl3()
+        flags = build.BASE_FLAGS + ["-O" + a.O, "-g1", "-Wall", "-Wno-unused-function",
+                                    "-I" + os.path.join(build.RUNTIME, "third_party"),
+                                    *plateforme.cible_darwin(cxx)] + IMGUI_FLAGS
+        if inc:
+            flags.append("-I" + inc)
+    elif plateforme.LINUX:
         # Linux : zig (clang) pour le runtime comme pour le code généré ; en-têtes de SDL3 fournis (fenêtre, son, clavier)
         cxx = build.compilateur_genere()[0]
         inc, _ = plateforme.sdl3()
@@ -97,7 +107,10 @@ def main():
         futs = []
         for s in rt:
             o = os.path.join(rtobj, os.path.splitext(os.path.basename(s))[0] + ".o")
-            futs.append((s, o, ex.submit(build.compile_one, cxx, s, o, flags_imgui if s in IMGUI_SOURCES else flags)))
+            fl = flags_imgui if s in IMGUI_SOURCES else flags
+            if s.endswith(".mm"):   # shim Objective-C++ macOS (NSProcessInfo : anti App Nap / veille)
+                fl = fl + ["-x", "objective-c++", "-fobjc-arc"]
+            futs.append((s, o, ex.submit(build.compile_one, cxx, s, o, fl)))
         for s, o, f in futs:
             _, err = f.result()
             if err:
@@ -119,7 +132,7 @@ def main():
         version = "0.0.0"
     chiffres = ([int(x) for x in version.split(".") if x.isdigit()] + [0, 0, 0, 0])[:4]
     rc = ""
-    if plateforme.LINUX:   # pas de ressources sous Linux (icône et description : fichier .desktop du paquet)
+    if plateforme.LINUX or plateforme.DARWIN:   # pas de ressources Windows sous Linux/macOS
         version = None
     elif os.path.exists(os.path.join(FULL, "icone.ico")):
         rc += '1 ICON "../icone.ico"\n'
@@ -133,7 +146,7 @@ def main():
            '        END\n    END\n'
            '    BLOCK "VarFileInfo"\n    BEGIN\n        VALUE "Translation", 0x0409, 1200\n    END\nEND\n'
            ).format(v=",".join(str(c) for c in chiffres), t=version)
-    if rc and not plateforme.LINUX:
+    if rc and not plateforme.LINUX and not plateforme.DARWIN:
         with open(os.path.join(rtobj, "icone.rc"), "w", encoding="utf-8") as fp:
             fp.write(rc)
         try:
@@ -163,7 +176,16 @@ def main():
            "-latomic", "-lwinmm", "-lgdi32", "-luser32", "-lole32",
            "-lmfplat", "-lmfreadwrite", "-lmfuuid",   # extraits vidéo (record.cpp)
            "-Wl,--disable-high-entropy-va"]
-    if plateforme.LINUX:
+    if plateforme.DARWIN:
+        # Mach-O arm64 : pas de bibliothèques Win32 ni d'ASLR à désactiver. SDL3 vient d'outils/ ou de Homebrew ;
+        # le rpath absolu sert au développement, les rpaths @executable_path préparent un futur paquet autonome.
+        _, lib = plateforme.sdl3()
+        cmd = [cxx, *plateforme.cible_darwin(cxx), "-o", part, "@" + rsp, "-lpthread",
+               "-Wl,-rpath,@executable_path/../Frameworks", "-Wl,-rpath,@executable_path"]
+        cmd += (["-L" + lib] if lib else []) + ["-lSDL3", "-framework", "Foundation"]
+        if lib:
+            cmd.append("-Wl,-rpath," + lib)
+    elif plateforme.LINUX:
         # SDL3 : libSDL3.so.0 fournie dans outils/sdl3/lib, trouvée par le chemin relatif à l'exécutable
         # (<racine>/recomp/build/full/recomp_main : outils/ du paquet ou recomp/outils des sources), sinon celle du système
         _, lib = plateforme.sdl3()
@@ -191,6 +213,12 @@ def main():
     if os.path.dirname(os.path.abspath(a.out)) != FULL:
         shutil.copy(os.path.join(FULL, "manifest.txt"), os.path.dirname(os.path.abspath(a.out)))
     print(f"OK {a.out} ({os.path.getsize(a.out) / 1e6:.0f} MB, {len(objs)} objects) [{time.time() - t0:.1f} s]")
+    if plateforme.DARWIN and os.path.abspath(a.out) == os.path.join(FULL, "recomp_main"):
+        # Paquet .app automatique à chaque édition de liens du build complet : double-clic sans environnement.
+        subprocess.run([sys.executable, os.path.join(HERE, "paquet_macos.py"),
+                        "--exe", os.path.abspath(a.out),
+                        "--out", os.path.join(HERE, "..", "build", "SpaceAnimalsRecomp.app")],
+                       capture_output=True, text=True)
 
 
 if __name__ == "__main__":

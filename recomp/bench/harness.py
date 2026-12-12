@@ -40,7 +40,46 @@ from guest import (THUNK_SIZE, SCRATCH_BASE, SCRATCH_SIZE, SENTINEL, STACK_BASE,
 RESULTS = os.path.join(HERE, "results")
 MD = capstone.Cs(capstone.CS_ARCH_ARM64, capstone.CS_MODE_ARM)
 ST_NAMES = {0: "ok", 1: "trap", 2: "unimpl", 3: "limit", 4: "badtarget", 5: "badret", 6: "undef",
-            "fault": "fault"}
+            7: "fault", "fault": "fault"}
+
+def bench_library_path(name):
+    ext = ".dylib" if sys.platform == "darwin" else ".dll"
+    return os.path.join(ROOT, "build", f"{name}_bench{ext}")
+
+def fuzz_artifact_suffix(negative_control=False):
+    return "_mutated" if negative_control else ""
+
+
+def fuzz_library_path(name, negative_control=False):
+    ext = ".dylib" if sys.platform == "darwin" else ".dll"
+    suffix = fuzz_artifact_suffix(negative_control)
+    return os.path.join(ROOT, "build", f"fuzz_{name}{suffix}{ext}")
+
+
+def fuzz_result_path(module, negative_control=False):
+    suffix = fuzz_artifact_suffix(negative_control)
+    return os.path.join(RESULTS, f"{module}_fuzz{suffix}.json")
+
+
+def counter_json(counter):
+    return {k: counter[k] for k in sorted(counter)}
+
+
+def record_end_status(ends, accepted, by_verdict, uc, recomp, verdict):
+    pair = f"{uc}/{recomp}"
+    ends[pair] += 1
+    by_verdict[verdict][pair] += 1
+    if verdict == "PASS":
+        accepted[pair] += 1
+
+
+def end_status_json(ends, accepted, by_verdict):
+    return {
+        "pairs": counter_json(ends),
+        "accepted": counter_json(accepted),
+        "by_verdict": {verdict: counter_json(counts)
+                       for verdict, counts in sorted(by_verdict.items())},
+    }
 
 
 def disasm(word, pc):
@@ -244,7 +283,7 @@ def build_module_dll(name, base=None, log=print, sample=0, max_closure=0):
         out = os.path.join(ROOT, "out", name)
         files = rc.write(out)
     rc.roots = roots
-    dll = os.path.join(ROOT, "build", f"{name}_bench.dll")
+    dll = bench_library_path(name)
     t0 = time.time()
     build.build([f for f in files], dll, os.path.join(ROOT, "build", "obj", f"{name}_bench"),
                 opt="-O1", defs=build.BENCH_DEFS, log=log)
@@ -263,6 +302,8 @@ def cmd_func(args):
     per_func = collections.defaultdict(collections.Counter)
     total = collections.Counter()
     ends = collections.Counter()
+    accepted_ends = collections.Counter()
+    ends_by_verdict = collections.defaultdict(collections.Counter)
     t0 = time.time()
     total_steps = 0
     for f in funcs:
@@ -275,15 +316,18 @@ def cmd_func(args):
             total_steps += r["steps_uc"]
             per_func[f][r["verdict"]] += 1
             total[r["verdict"]] += 1
-            ends[f"{r['uc']}/{r['recomp']}"] += 1
+            record_end_status(ends, accepted_ends, ends_by_verdict,
+                              r["uc"], r["recomp"], r["verdict"])
             if r["verdict"] != "PASS":
                 results.append(r)
     dt = time.time() - t0
     os.makedirs(RESULTS, exist_ok=True)
     path = os.path.join(RESULTS, f"{args.module}_func.json")
-    json.dump(dict(module=args.module, trials=args.trials, totals=total,
-                   per_func={hx(k): v for k, v in per_func.items()}, failures=results),
-              open(path, "w", encoding="utf-8"), indent=1)
+    payload = dict(module=args.module, trials=args.trials, totals=total,
+                   end_status=end_status_json(ends, accepted_ends, ends_by_verdict),
+                   per_func={hx(k): v for k, v in per_func.items()}, failures=results)
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, indent=1)
     print(f"{args.module}: {len(funcs)} fonctions × {args.trials} essais, "
           f"{total_steps} instructions comparées pas à pas [{dt:.1f} s]")
     print("  verdicts :", dict(total))
@@ -343,25 +387,62 @@ def collect_insns(m, limit=None, filt=None, sample=0):
 
 
 def gen_fuzz_cpp(insns, path, mutate=None):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "w", encoding="utf-8", newline="\n") as fp:
-        fp.write("// Tests unitaires générés (une instruction par fonction). Dérivé du jeu.\n")
-        fp.write('#include "cpu.h"\n\n')
+    """Écrit le fichier de tests générés et renvoie la preuve d'application des mutations.
+
+    Chaque mutation OLD=NEW est appliquée en chaîne (dans l'ordre, sur le texte déjà muté)
+    et comptée séparément : nombre de substitutions et d'instructions touchées. Les compteurs
+    mesurent l'application des remplacements, pas leur effet net — une auto-substitution
+    (OLD=NEW) ou une chaîne qui se renverse compte des substitutions sans changer aucun octet.
+    L'arbitre net est `source_differs_from_clean` : comparaison octet par octet de la source
+    mutée finale contre le rendu propre exact, produit par le même code de génération."""
+    specs = []
+    for m in mutate or ():
+        a, sep, b = m.partition("=")
+        if not sep or not a:
+            raise ValueError(f"mutation invalide, forme OLD=NEW avec OLD non vide attendue : {m!r}")
+        specs.append(dict(mutation=m, old=a, new=b, substitutions=0, instructions_affected=0))
+    stats = {"affected": 0}
+
+    def render(mutating):
+        out = ["// Tests unitaires générés (une instruction par fonction). Dérivé du jeu.\n",
+               '#include "cpu.h"\n\n']
         for k, i in enumerate(insns):
             code = i.code
-            for m in mutate or ():   # test du banc lui-même : corruption volontaire
-                a, b = m.split("=", 1)
-                code = code.replace(a, b)
-            fp.write(f"static void t_{k}(CPUState* ctx) {{ /* {i.pc:x}: {disasm(i.word, i.pc)} */ "
-                     f"{code} }}\n")
-        fp.write("\nstatic const uint64_t k_addrs[] = {\n")
+            if mutating:
+                hit = False
+                for spec in specs:   # test du banc lui-même : corruption volontaire
+                    n = code.count(spec["old"])
+                    if n:
+                        spec["substitutions"] += n
+                        spec["instructions_affected"] += 1
+                        hit = True
+                        code = code.replace(spec["old"], spec["new"])
+                stats["affected"] += 1 if hit else 0
+            out.append(f"static void t_{k}(CPUState* ctx) {{ /* {i.pc:x}: {disasm(i.word, i.pc)} */ "
+                       f"{code} }}\n")
+        out.append("\nstatic const uint64_t k_addrs[] = {\n")
         for k in range(len(insns)):
-            fp.write(f"    {hx(FUZZ_BASE + 4 * k)},\n")
-        fp.write("};\nstatic const RecompFn k_fns[] = {\n")
+            out.append(f"    {hx(FUZZ_BASE + 4 * k)},\n")
+        out.append("};\nstatic const RecompFn k_fns[] = {\n")
         for k in range(len(insns)):
-            fp.write(f"    t_{k},\n")
-        fp.write("};\n")
-        fp.write(f"static int s_reg = (rt_register_functions(k_addrs, k_fns, {len(insns)}), 0);\n")
+            out.append(f"    t_{k},\n")
+        out.append("};\n")
+        out.append(f"static int s_reg = (rt_register_functions(k_addrs, k_fns, {len(insns)}), 0);\n")
+        return "".join(out)
+
+    text = render(mutating=True)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fp:
+        fp.write(text)
+    return {
+        "total_substitutions": sum(s["substitutions"] for s in specs),
+        "instructions_affected": stats["affected"],
+        "per_mutation": [dict(mutation=s["mutation"], substitutions=s["substitutions"],
+                              instructions_affected=s["instructions_affected"])
+                         for s in specs],
+        # sans mutation demandée la source EST le rendu propre : False par construction
+        "source_differs_from_clean": bool(specs) and text != render(mutating=False),
+    }
 
 
 def _oracle_sminmax(i, st, fr, bench, base_addr):
@@ -400,11 +481,33 @@ def cmd_fuzz(args):
         filt = lambda i: i.fp and (prev is None or prev(i))  # noqa: E731
     insns = collect_insns(m, args.limit, filt, args.sample)
     print(f"{args.module}: {len(insns)} mots d'instruction distincts à tester")
-    src = os.path.join(ROOT, "out", f"fuzz_{args.module}", "fuzz.cpp")
-    gen_fuzz_cpp(insns, src, args.mutate)
-    dll = os.path.join(ROOT, "build", f"fuzz_{args.module}.dll")
+    negative_control = bool(args.mutate)
+    artifact_suffix = fuzz_artifact_suffix(negative_control)
+    artifact_name = f"fuzz_{args.module}{artifact_suffix}"
+    src = os.path.join(ROOT, "out", artifact_name, "fuzz.cpp")
+    application = gen_fuzz_cpp(insns, src, args.mutate)
+    if negative_control:
+        # un contrôle dont la source générée est identique à la version propre produirait
+        # une bibliothèque identique : il ne prouverait rien tout en se présentant comme un
+        # contrôle négatif valide. L'arbitre est la comparaison d'octets, pas les compteurs de
+        # substitutions (une auto-substitution ou une chaîne réversible compte sans rien changer).
+        # Refus avant compilation, sans résultat JSON.
+        if not application["source_differs_from_clean"]:
+            print(f"ERREUR : contrôle de mutation vacu pour {args.module} — la source générée "
+                  f"est identique à la version propre ({application['total_substitutions']} "
+                  f"substitution(s) comptée(s) parmi {list(args.mutate)}) ; la bibliothèque "
+                  f"serait identique et la run ne prouverait rien. Exécution refusée.",
+                  file=sys.stderr)
+            return 2
+        for entry in application["per_mutation"]:
+            if not entry["substitutions"]:
+                print(f"  AVERTISSEMENT : mutation {entry['mutation']!r} sans effet "
+                      f"(0 substitution)", file=sys.stderr)
+        print(f"  contrôle de mutation : {application['total_substitutions']} substitutions "
+              f"dans {application['instructions_affected']} instructions")
+    dll = fuzz_library_path(args.module, negative_control)
     t0 = time.time()
-    build.build([src], dll, os.path.join(ROOT, "build", "obj", f"fuzz_{args.module}"), opt="-O1",
+    build.build([src], dll, os.path.join(ROOT, "build", "obj", artifact_name), opt="-O1",
                 defs=["-DRECOMP_BENCH"])
     print(f"  DLL compilée [{time.time() - t0:.1f} s]")
     bench = Bench(args.module, dll, args.base)
@@ -412,6 +515,9 @@ def cmd_fuzz(args):
     bench.reset_memory(rng0)
     win_lo, win_hi = 0x2000, 0x12000
     by_op = collections.defaultdict(collections.Counter)
+    ends = collections.Counter()
+    accepted_ends = collections.Counter()
+    ends_by_verdict = collections.defaultdict(collections.Counter)
     fails = []
     t0 = time.time()
     for k, i in enumerate(insns):
@@ -454,6 +560,7 @@ def cmd_fuzz(args):
                 # bogue connu de la référence : on vérifie notre résultat avec un oracle Python
                 if REF_BUG_ORACLES[i.op](i, st, fr, bench, base_addr):
                     verdict = "REFBUG"
+            record_end_status(ends, accepted_ends, ends_by_verdict, su, sr, verdict)
             if base_addr is not None:
                 # remettre la fenêtre mémoire à l'état initial
                 lo = base_addr - win_lo
@@ -471,9 +578,18 @@ def cmd_fuzz(args):
     for c in by_op.values():
         tot.update(c)
     os.makedirs(RESULTS, exist_ok=True)
-    path = os.path.join(RESULTS, f"{args.module}_fuzz.json")
-    json.dump(dict(module=args.module, totals=tot, by_op={k: dict(v) for k, v in by_op.items()},
-                   failures=fails), open(path, "w", encoding="utf-8"), indent=1)
+    path = fuzz_result_path(args.module, negative_control)
+    payload = dict(module=args.module,
+                   run_kind="negative_mutation_control" if negative_control else "clean",
+                   negative_control=negative_control,
+                   mutations=list(args.mutate or []),
+                   mutation_application=application,
+                   totals=tot,
+                   end_status=end_status_json(ends, accepted_ends, ends_by_verdict),
+                   by_op={k: dict(v) for k, v in by_op.items()},
+                   failures=fails)
+    with open(path, "w", encoding="utf-8") as fp:
+        json.dump(payload, fp, indent=1)
     print(f"  {sum(tot.values())} exécutions [{dt:.1f} s] : {dict(tot)}")
     bad = sorted(((k, v) for k, v in by_op.items() if v["FAIL"]), key=lambda x: -x[1]["FAIL"])
     for k, v in bad[:40]:

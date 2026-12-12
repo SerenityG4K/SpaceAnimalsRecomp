@@ -11,6 +11,10 @@
 #include <psapi.h>
 #else
 #include "plat_linux.h"
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#endif
 #include <shared_mutex>
 #endif
 
@@ -24,6 +28,10 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+#ifndef RECOMP_MEM_OFFSET
+#define RECOMP_MEM_OFFSET 0
+#endif
 
 namespace hos {
 namespace {
@@ -1503,6 +1511,23 @@ std::map<uint64_t, uint64_t> g_engage;   // début → fin des plages engagées 
 std::mutex g_epingle_mx;
 std::map<std::pair<uint64_t, uint64_t>, int> g_epingles;
 
+// Adresses canoniques invitées → adresses hôte. Sous macOS, [AS_BASE, AS_END) est déplacée de
+// RECOMP_MEM_OFFSET (GPTR dans cpu.h) ; les métadonnées Horizon ci-dessus restent en adresses invitées.
+inline uint64_t hote_adresse(uint64_t a) { return a + (uint64_t)RECOMP_MEM_OFFSET; }
+inline void* hote_pointeur(uint64_t a) { return (void*)(uintptr_t)hote_adresse(a); }
+inline uint64_t hote_page_taille() {
+    static const uint64_t n = (uint64_t)sysconf(_SC_PAGESIZE);
+    return n;
+}
+inline uint64_t hote_page_bas(uint64_t a) {
+    const uint64_t m = hote_page_taille() - 1;
+    return a & ~m;
+}
+inline uint64_t hote_page_haut(uint64_t a) {
+    const uint64_t m = hote_page_taille() - 1;
+    return (a + m) & ~m;
+}
+
 void engage_ajouter(uint64_t a, uint64_t b) {   // verrou exclusif tenu
     auto it = g_engage.upper_bound(a);
     if (it != g_engage.begin() && std::prev(it)->second >= a) {
@@ -1531,17 +1556,72 @@ void engage_retirer(uint64_t a, uint64_t b) {   // verrou exclusif tenu
         if (e > b) it = g_engage.emplace(b, e).first, ++it;
     }
 }
+
+bool engage_chevauche(uint64_t a, uint64_t b) {   // verrou partagé ou exclusif tenu
+    auto it = g_engage.upper_bound(a);
+    if (it != g_engage.begin() && std::prev(it)->second > a) return true;
+    return it != g_engage.end() && it->first < b;
+}
+bool engage_couvre(uint64_t a, uint64_t b) {   // verrou partagé ou exclusif tenu : [a, b) entièrement engagé ?
+    while (a < b) {
+        auto it = g_engage.upper_bound(a);
+        if (it == g_engage.begin()) return false;
+        --it;
+        if (it->second <= a) return false;
+        a = it->second;
+    }
+    return true;
+}
 }  // namespace
 
 void mem_init() {
-    void* p = mmap((void*)AS_BASE, AS_END - AS_BASE, PROT_NONE,
+#ifdef __APPLE__
+    // La réserve par mmap anonyme, comme sous Linux, et non mach_vm_map : les fenêtres d'une réserve
+    // MEMORY_OBJECT_NULL ne peuvent pas être importées par Metal (newBufferWithBytesNoCopy renvoie nil,
+    // vkAllocateMemory -2), alors que la mémoire mmap anonyme s'importe.
+    // MAP_FIXED remplace silencieusement les mappages existants (Darwin n'a pas de MAP_FIXED_NOREPLACE) :
+    // l'occupation de la fenêtre est sondée d'abord, sinon la panic de garde ne pouvait plus jamais
+    // se déclencher — régression attestée par test_reservation_refuses_to_replace_occupied_host_memory.
+    {
+        mach_vm_address_t sonde = (mach_vm_address_t)(uintptr_t)hote_pointeur(AS_BASE);
+        mach_vm_size_t taille = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t nb = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        const kern_return_t kr = mach_vm_region(mach_task_self(), &sonde, &taille, VM_REGION_BASIC_INFO_64,
+                                                (vm_region_info_t)&info, &nb, &obj);
+        // toute erreur autre que KERN_INVALID_ADDRESS (plus de mappages au-delà) : échec ferme —
+        // tomber en avant vers le MAP_FIXED destructeur serait pire que la panic
+        if (kr != KERN_SUCCESS && kr != KERN_INVALID_ADDRESS)
+            panic("cannot probe the guest address space [0x%llx, 0x%llx) (host [0x%llx, 0x%llx), mach_vm_region error %d)",
+                  (unsigned long long)AS_BASE, (unsigned long long)AS_END,
+                  (unsigned long long)(uintptr_t)hote_pointeur(AS_BASE), (unsigned long long)(uintptr_t)hote_pointeur(AS_END), (int)kr);
+        if (kr == KERN_SUCCESS && sonde < (mach_vm_address_t)(uintptr_t)hote_pointeur(AS_END))
+            panic("cannot reserve the guest address space [0x%llx, 0x%llx) (host [0x%llx, 0x%llx) occupied at host 0x%llx)",
+                  (unsigned long long)AS_BASE, (unsigned long long)AS_END,
+                  (unsigned long long)(uintptr_t)hote_pointeur(AS_BASE), (unsigned long long)(uintptr_t)hote_pointeur(AS_END),
+                  (unsigned long long)sonde);
+        // fenêtre TOCTOU entre la sonde et le MAP_FIXED : acceptée — mem_init tourne au tout début du
+        // processus, avant tout fil de travail ou allocation concurrente dans la plage cible
+    }
+    void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
+                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+    if (p != hote_pointeur(AS_BASE)) {
+        const int err = errno;
+        if (p != MAP_FAILED) munmap(p, AS_END - AS_BASE);
+        panic("cannot reserve the guest address space [0x%llx, 0x%llx) (error %d: %s)", (unsigned long long)AS_BASE,
+              (unsigned long long)AS_END, err, strerror(err));
+    }
+#else
+    void* p = mmap(hote_pointeur(AS_BASE), AS_END - AS_BASE, PROT_NONE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (p != (void*)AS_BASE) {
+    if (p != hote_pointeur(AS_BASE)) {
         const int err = errno;
         if (p != MAP_FAILED) munmap(p, AS_END - AS_BASE);   // noyau trop ancien (sans MAP_FIXED_NOREPLACE) : ailleurs
         panic("cannot reserve the guest address space [0x%llx, 0x%llx) (error %d: %s)", (unsigned long long)AS_BASE,
               (unsigned long long)AS_END, err, strerror(err));
     }
+#endif
     g_regs.clear();
     g_regs[AS_BASE] = Reg{AS_END, MS_FREE, MP_NONE, 0};
 }
@@ -1549,11 +1629,16 @@ void mem_init() {
 bool mem_commit(uint64_t addr, uint64_t size) {
     if (!size) return true;
     const uint64_t a = addr & ~0xfffull, b = (addr + size + 0xfff) & ~0xfffull;
-    if (mprotect((void*)a, b - a, PROT_READ | PROT_WRITE)) {
+    // Les permissions se règlent à la page hôte (16 Ko sur Apple Silicon) ; g_engage garde la
+    // granularité canonique de 4 Ko pour mem_valid et les services Horizon.
+    const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+    // Le verrou couvre le mprotect, comme dans mem_ensure : les engagements concurrents ne doivent
+    // pas s'intercaler entre la protection et la comptabilité.
+    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+    if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
         HLOG("mem", "commit failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
         return false;
     }
-    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
     engage_ajouter(a, b);
     return true;
 }
@@ -1571,7 +1656,41 @@ bool mem_released_intact(uint64_t, uint64_t, uint64_t) { return false; }
 void mem_release_vivant(uint64_t, uint64_t, uint64_t, bool) {}
 void mem_restore(uint64_t, uint64_t) {}
 void mem_release_stats(RelStats* s) { memset(s, 0, sizeof *s); }
-bool mem_ensure(uint64_t, uint64_t) { return true; }
+bool mem_ensure(uint64_t addr, uint64_t size) {
+    if (!size) return true;
+    // Les pages vidées ou jamais engagées de la plage sont des trous PROT_NONE ; le pilote (Metal du moins)
+    // refuse d'importer ou de lire une plage qui en contient. Tout est réengagé d'un coup : les pages déjà
+    // accessibles ne changent pas, les trous deviennent des pages zéro — exactement ce qu'on y lirait.
+    // En dehors de l'espace invité (mémoire hôte passée au noyau ou au pilote) : rien à faire, comme avant.
+    // Fin saturée contre le débordement : addr + size peut boucler pour une taille énorme.
+    const uint64_t fin = size > UINT64_MAX - addr ? UINT64_MAX : addr + size;
+    if (fin <= AS_BASE || addr >= AS_END) return true;   // entièrement dehors
+    // chevauchement partiel : seule la portion invitée est à engager — la mémoire hôte d'à côté est
+    // déjà accessible ; la version antérieure sautait tout l'engagement dans ce cas
+    const uint64_t lo = std::max(addr, (uint64_t)AS_BASE), hi = std::min(fin, (uint64_t)AS_END);
+    const uint64_t a = lo & ~0xfffull, b = (hi + 0xfff) & ~0xfffull;
+    const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+    // Le verrou couvre le mprotect : les engagements concurrents ne doivent pas s'intercaler. La
+    // granularité hôte de 16 Ko peut engager des pages voisines trouées du même coup — bénin ici :
+    // ce sont des pages zéro, ce qu'on y lirait de toute façon, et ce port ne réduit jamais les
+    // permissions invitées (mem_set_perm est purement comptable sur POSIX) — aucune page en lecture
+    // seule n'existe dont la protection serait perdue.
+    // Chemin rapide : déjà engagé ? Un verrou partagé suffit — ni mprotect ni verrou exclusif XNU. Les tampons IPC
+    // (ipc.cpp) sont presque toujours dans des pools déjà engagés ; ceci évite la tempête de mprotect + TLB
+    // shootdowns qui bloquait le mem_valid du fil GPU (à-coups source de 26-84 ms, classe C, revue agy 2026-12-08).
+    {   // VB_VRAM (pages PROT_READ gardées dans g_engage) est Windows seulement (vbv_actif faux sous macOS/Linux) : sans objet ici
+        std::shared_lock<std::shared_mutex> lk(g_engage_lk);
+        if (engage_couvre(a, b)) return true;
+    }
+    std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+    if (engage_couvre(a, b)) return true;   // recontrôle sous le verrou exclusif : un autre fil a pu engager entre-temps
+    if (mprotect((void*)(uintptr_t)ha, hb - ha, PROT_READ | PROT_WRITE)) {
+        HLOG("mem", "ensure failed 0x%llx+0x%llx (error %d)", (unsigned long long)addr, (unsigned long long)size, errno);
+        return false;
+    }
+    engage_ajouter(a, b);
+    return true;
+}
 void mem_marge_init() {}
 int mem_pression() { return 0; }
 void mem_veille_init() {}
@@ -1582,10 +1701,14 @@ void mem_noyau_fin() {}
 bool mem_noyau_essayer() { return true; }   // garde du noyau sans objet sous Linux (comme mem_noyau_debut)
 void mem_noyau_liberer() {}
 void mem_epingler(uint64_t addr, uint64_t size) {
+    // Ordre de verrous g_engage_lk -> g_epingle_mx, comme mem_decommit : un épinglage ne peut pas s'intercaler
+    // pendant un décommit (qui tient g_engage_lk en exclusif), sinon la page serait rendue PROT_NONE sous le lecteur.
+    std::shared_lock<std::shared_mutex> glk(g_engage_lk);
     std::lock_guard<std::mutex> lk(g_epingle_mx);
     g_epingles[{addr, addr + size}]++;
 }
 void mem_desepingler(uint64_t addr, uint64_t size) {
+    std::shared_lock<std::shared_mutex> glk(g_engage_lk);
     std::lock_guard<std::mutex> lk(g_epingle_mx);
     auto it = g_epingles.find({addr, addr + size});
     if (it != g_epingles.end() && --it->second <= 0) g_epingles.erase(it);
@@ -1613,32 +1736,82 @@ static const bool g_unmap_pinned_old = [] {
 void mem_decommit(uint64_t addr, uint64_t size) {
     if (size) {
         const uint64_t a = addr & ~0xfffull, b = (addr + size + 0xfff) & ~0xfffull;
-        std::vector<std::pair<uint64_t, uint64_t>> pins;   // parties importées de [a, b), triées, alignées sur la page
+#ifdef __APPLE__
+        // Une page hôte de 16 Ko peut contenir quatre pages invitées de 4 Ko. La projection n'est
+        // rendue sans accès que si aucune page invitée engagée ou épinglée n'en utilise encore une
+        // partie ; sinon seule la plage demandée est mise à zéro, en laissant les voisines intactes.
+        const uint64_t page = hote_page_taille();
+        const uint64_t decal = (uint64_t)RECOMP_MEM_OFFSET;
+        const uint64_t ha = hote_page_bas(hote_adresse(a)), hb = hote_page_haut(hote_adresse(b));
+        const uint64_t ga = ha - decal, gb = hb - decal;
+#else
+        const uint64_t ga = a, gb = b;
+#endif
+        // g_engage_lk EN EXCLUSIF AVANT l'instantané des pins : les épinglages (mem_epingler, qui le prend en
+        // partagé) sont bloqués pendant tout le décommit, donc l'instantané reste valide jusqu'au mmap(PROT_NONE).
+        // L'ancien ordre (g_epingle_mx relâché avant g_engage_lk) laissait un épinglage concurrent passer entre les
+        // deux : la page nouvellement épinglée était rendue sans accès -> SIGSEGV sur le fil qui la lit (classe C).
+        std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+        std::vector<std::pair<uint64_t, uint64_t>> pins;   // parties importées de la projection concernée
         if (!g_unmap_pinned_old) {
             std::lock_guard<std::mutex> lk(g_epingle_mx);
             for (auto& [k, n] : g_epingles) {
-                const uint64_t s = std::max<uint64_t>(a, k.first & ~0xfffull);
-                const uint64_t e = std::min<uint64_t>(b, (k.second + 0xfff) & ~0xfffull);
+                const uint64_t s = std::max<uint64_t>(ga, k.first & ~0xfffull);
+                const uint64_t e = std::min<uint64_t>(gb, (k.second + 0xfff) & ~0xfffull);
                 if (s < e) pins.emplace_back(s, e);
             }
         }
         std::sort(pins.begin(), pins.end());
-        std::unique_lock<std::shared_mutex> lk(g_engage_lk);
+#ifdef __APPLE__
+        engage_retirer(a, b);
+        // Runs de pages !vivant contiguës : un seul mmap(PROT_NONE) par run au lieu d'un par page hôte de 16 Ko
+        // (un démap de 34 Mo = 2176 appels système, 3 ms sous le verrou exclusif ; revue agy classe C).
+        uint64_t run_s = 0; bool run_open = false;
+        auto flush_run = [&](uint64_t end) {
+            if (run_open && end > run_s) {
+                void* r = mmap((void*)(uintptr_t)run_s, (size_t)(end - run_s), PROT_NONE,
+                               MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                if (r != (void*)(uintptr_t)run_s)
+                    HLOG("mem", "decommit remap failed at host 0x%llx+%llu (error %d)",
+                         (unsigned long long)run_s, (unsigned long long)(end - run_s), errno);
+            }
+            run_open = false;
+        };
+        for (uint64_t hp = ha; hp < hb; hp += page) {
+            const uint64_t gs = hp - decal, ge = gs + page;
+            bool vivant = engage_chevauche(gs, ge);
+            for (auto& [s, e] : pins)
+                if (s < ge && gs < e) { vivant = true; break; }
+            const uint64_t z0 = std::max<uint64_t>(hp, hote_adresse(a));
+            const uint64_t z1 = std::min<uint64_t>(hp + page, hote_adresse(b));
+            if (z0 >= z1) { flush_run(hp); continue; }
+            if (vivant) {
+                flush_run(hp);   // ferme le run !vivant avant la page vivante (mise à zéro de la partie demandée)
+                memset((void*)(uintptr_t)z0, 0, (size_t)(z1 - z0));
+            } else if (!run_open) {
+                run_s = hp; run_open = true;
+            }
+        }
+        flush_run(hb);   // run trailing
+#else
         uint64_t c = a;
         auto rendre = [](uint64_t s, uint64_t e) {
             // nouvelle projection anonyme sans accès à la même place : la RAM des pages est rendue, elles se reliront
             // à zéro
-            if (s < e) mmap((void*)s, e - s, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
+            if (s < e)
+                mmap((void*)(uintptr_t)hote_adresse(s), e - s, PROT_NONE,
+                     MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
         };
         for (auto& [s, e] : pins) {
             if (e <= c) continue;
             rendre(c, s);
             const uint64_t d = std::max(s, c);
-            madvise((void*)d, e - d, MADV_DONTNEED);
+            madvise((void*)(uintptr_t)hote_adresse(d), e - d, MADV_DONTNEED);
             c = e;
         }
         rendre(c, b);
         engage_retirer(a, b);
+#endif
     }
     g_mem_gen++;
 }

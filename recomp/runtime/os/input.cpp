@@ -25,6 +25,11 @@
 #include "gfx.h"
 #include "menu.h"
 #include "settings.h"
+#include <csignal>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
+#include <atomic>
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -39,6 +44,7 @@
 #include "scancodes.h"
 #include <SDL3/SDL_keyboard.h>
 #include <dlfcn.h>
+#include <unistd.h>   // usleep : attente courte du gestionnaire de signal (sûr en contexte signal)
 #define XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE 7849
 #define XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE 8689
 #endif
@@ -123,6 +129,19 @@ struct Pad {
 };
 bool g_sdl = false;
 std::vector<Pad> g_pads;
+std::mutex g_pads_lk;   // mutations (suivre_pads) et copie de la liste par le fil d'écriture des vibrations
+struct VibBoite {
+    std::mutex lk;
+    std::condition_variable cv;
+    uint16_t b = 0, h = 0;
+    uint64_t seq = 0;
+    bool quit = false;
+};
+VibBoite g_vibboite;
+std::thread* g_fil_vib = nullptr;
+std::atomic<bool> g_vib_exiting{false};   // mis par le gestionnaire de signal (sans verrou : sûr en contexte signal)
+std::atomic<bool> g_vib_fin{false};       // le fil a écrit l'arrêt répété et se termine
+void fil_vibrations();
 
 #ifdef _WIN32
 std::string utf8(const std::wstring& w) {
@@ -255,6 +274,7 @@ uint32_t entrees_xinput(const XINPUT_GAMEPAD& x) {
 
 // Manettes branchées ou débranchées (toutes les 0,5 s) : chaque changement est noté dans le journal.
 void suivre_pads() {
+    std::lock_guard<std::mutex> pads_lk(g_pads_lk);   // le fil des vibrations copie la liste sous ce même verrou
     int n = 0;
     sdl::JoystickID* ids = sdl::GetGamepads(&n);
     std::vector<sdl::JoystickID> vus;
@@ -308,6 +328,36 @@ void init() {
 #else
     if (g_sdl) suivre_pads();
 #endif
+    // À la sortie : moteurs à zéro — sinon la dernière trame reste dans la manette et elle vibre encore après la
+    // fermeture du jeu (SDL ne remet pas les moteurs à zéro tout seul). TOUTES les écritures SDL passent par le fil
+    // dédié, qui écrit l'arrêt trois fois (une trame peut se perdre). Sortie normale : atexit pose quit et joint le
+    // fil. Signaux : le gestionnaire ne fait que poser un drapeau atomique et attendre que le fil ait écrit l'arrêt
+    // (aucun appel SDL en contexte signal — il pourrait interloquer avec le fil et bloquer le processus mourant).
+    if (g_sdl) {
+        g_fil_vib = new std::thread(fil_vibrations);
+        atexit(+[] {
+            g_vib_exiting = true;
+            {
+                std::lock_guard<std::mutex> lk(g_vibboite.lk);
+                g_vibboite.quit = true;
+            }
+            g_vibboite.cv.notify_one();
+            if (g_fil_vib) g_fil_vib->join();   // le fil écrit l'arrêt répété puis se termine
+        });
+        for (int sig : {SIGTERM, SIGINT})
+            signal(sig, +[](int s) {
+                g_vib_exiting = true;                              // atomique : sûr en contexte signal
+                for (int i = 0; i < 60 && !g_vib_fin.load(); i++) {   // ≤ ~600 ms : le fil écrit l'arrêt répété
+#ifdef _WIN32
+                    Sleep(10);
+#else
+                    usleep(10000);
+#endif
+                }
+                signal(s, SIG_DFL);
+                raise(s);
+            });
+    }
     HLOG("input", "inputs: keyboard%s, read when the window is active%s; rumble %d %%",
          g_sdl ? " + controllers (SDL3)" : g_xget ? " + XInput controller" : "",
          getenv("RECOMP_BACKGROUND_INPUT") ? " (controller also in the background: RECOMP_BACKGROUND_INPUT)" : "",
@@ -326,10 +376,100 @@ uint64_t g_vib_n = 0;
 uint16_t amplitude(float a, bool lineaire) {
     if (!(a > 0.0f)) return 0;
     a = std::min(a, 1.0f);
-    // moteurs classiques : courbe relevée, sans quoi les faibles amplitudes de la vibration HD seraient imperceptibles
-    const float v = lineaire ? a : 0.5f * (a + std::pow(a, 0.35f));
+    // RECOMP_RUMBLE_DEMO : paliers linéaires pleine échelle, sans la courbe ni le réglage — mesure franche de la
+    // chaîne SDL → manette (sinon les paliers 0,15-1,0 s'écrasent dans 16-50 % de la pleine échelle : indiscernables)
+    if (getenv("RECOMP_RUMBLE_DEMO")) return (uint16_t)(a * 65535.0f);
+    // moteurs classiques comme linéaires : l'amplitude du jeu passe telle quelle — la courbe relevée d'avant
+    // (0,5·(a + a^0,35)) écrasait tout vers le maximum : les variations étaient imperceptibles au toucher
+    // (mesure RECOMP_RUMBLE_DEMO du 2026-12-10 : paliers linéaires francs, SDL → DS4 BT fidèle)
+    const float v = a;
     return (uint16_t)std::min(65535.0f, v * 65535.0f * (float)settings().vibration / 100.0f);
 }
+// ------------------------------------------------- écritures des vibrations : fil dédié
+// Derrière SDL_RumbleGamepad en Bluetooth, IOHIDDeviceSetReport est synchrone : mesuré 5-20 ms par écriture, pics
+// à 78-142 ms (macos-sdl3-gamepad-rumble §7). Sur le fil du jeu, chaque vibration volait des frames entières — les
+// creux de fps « en combat » étaient en grande partie des creux « pendant que ça vibre ». Le jeu ne publie donc que
+// la dernière valeur voulue dans une boîte à une place (la dernière gagne, jamais de file) ; ce fil écrit :
+//   - les transitions rien↔actif aussitôt (départs et arrêts francs),
+//   - les changements de valeurs en actif au plus à 10 Hz (pulsations fondues, la dernière gagne),
+//   - un maintien toutes les 150 ms tant que c'est actif (durée 250 ms ; une trame Bluetooth perdue ne doit pas
+//     taire un effet soutenu),
+//   - l'arrêt répété trois fois (une trame Bluetooth peut se perdre ; une manette sans trame d'arrêt valide vibre
+//     indéfiniment).
+void fil_vibrations() {
+    const bool trace = getenv("RECOMP_RUMBLE_TRACE") != nullptr;
+    uint64_t vu = 0, t_ecrit = 0;
+    uint16_t cur_b = 0, cur_h = 0;
+    int arrets_a_refaire = 0;
+    uint64_t mesure_t = GetTickCount64(), mesure_n = 0, mesure_ms = 0, mesure_max = 0;
+    for (;;) {
+        uint16_t b, h;
+        bool quit;
+        {
+            std::unique_lock<std::mutex> lk(g_vibboite.lk);
+            g_vibboite.cv.wait_for(lk, std::chrono::milliseconds(100),
+                                   [&] { return g_vibboite.seq != vu || g_vibboite.quit; });
+            b = g_vibboite.b;
+            h = g_vibboite.h;
+            quit = g_vibboite.quit;
+            vu = g_vibboite.seq;
+        }
+        if (quit || g_vib_exiting.load()) {
+            // arrêt répété trois fois : une trame (surtout Bluetooth) peut se perdre ; sans arrêt valide la manette
+            // vibre indéfiniment. Le fil fait TOUTES les écritures SDL — le gestionnaire de signal ne fait que poser
+            // le drapeau et attendre (aucun appel SDL en contexte signal, qui pourrait interloquer avec ce fil).
+            std::vector<sdl::Gamepad*> gs;
+            {
+                std::lock_guard<std::mutex> lk(g_pads_lk);
+                for (Pad& p : g_pads) gs.push_back(p.g);
+            }
+            for (int i = 0; i < 3; i++) {
+                for (sdl::Gamepad* g : gs) sdl::RumbleGamepad(g, 0, 0, 0);
+                if (trace) HLOG("input", "rumble-hw: low=0 high=0 dur=0 (stop %d/3)", i + 1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+            }
+            g_vib_fin = true;
+            break;
+        }
+        const uint64_t t = GetTickCount64();
+        const bool actif = b || h, avant = cur_b || cur_h;
+        bool ecrire = false;
+        if (actif && !avant) ecrire = true;                                    // départ franc, aussitôt
+        if (!actif && avant) { ecrire = true; arrets_a_refaire = 2; }          // arrêt franc, aussitôt puis répété
+        if (actif && (b != cur_b || h != cur_h) && t - t_ecrit >= 100) ecrire = true;   // variations fondues à 10 Hz
+        if (actif && t - t_ecrit >= 150) ecrire = true;                        // maintien
+        if (actif) arrets_a_refaire = 0;
+        if (!actif && !avant && arrets_a_refaire > 0 && t - t_ecrit >= 100) { ecrire = true; arrets_a_refaire--; }
+        if (ecrire) {
+            std::vector<sdl::Gamepad*> gs;
+            {
+                std::lock_guard<std::mutex> lk(g_pads_lk);
+                for (Pad& p : g_pads) gs.push_back(p.g);
+            }
+            // la manette peut être fermée par suivre_pads pendant l'écriture ci-dessous (bref, rare) : accepté,
+            // le coût d'un verrou tenu pendant l'écriture serait pire (le fil du jeu attendrait 5-20 ms)
+            bool une = false;
+            for (sdl::Gamepad* g : gs) {
+                const uint64_t t0 = GetTickCount64();
+                sdl::RumbleGamepad(g, b, h, 250);
+                const uint64_t d = GetTickCount64() - t0;
+                mesure_n++, mesure_ms += d, mesure_max = std::max(mesure_max, d);
+                une = true;
+            }
+            if (une) {
+                cur_b = b, cur_h = h, t_ecrit = t;
+                if (trace) HLOG("input", "rumble-hw: low=%u high=%u dur=250", b, h);
+            }
+        }
+        if (trace && t - mesure_t >= 1000) {
+            if (mesure_n)
+                HLOG("input", "hid-rumble: %llu writes/s, avg %.1f ms, max %llu ms", (unsigned long long)mesure_n,
+                     (double)mesure_ms / mesure_n, (unsigned long long)mesure_max);
+            mesure_t = t, mesure_n = mesure_ms = mesure_max = 0;
+        }
+    }
+}
+
 
 void appliquer_vibrations(bool actif) {
     float v[2][4];
@@ -338,18 +478,34 @@ void appliquer_vibrations(bool actif) {
         memcpy(v, g_vib, sizeof v);
     }
     if (!actif || settings().vibration <= 0) memset(v, 0, sizeof v);   // fenêtre en arrière-plan : rien
+    // RECOMP_RUMBLE_DEMO=1 : rampe d'amplitude scénarisée injectée dans le redirecteur, sans le jeu — pour vérifier
+    // au toucher si la chaîne SDL → manette préserve les paliers d'intensité (triage par couches, indépendant du jeu)
+    static const char* demo = getenv("RECOMP_RUMBLE_DEMO");
+    if (demo) {
+        static const float paliers[] = {0.15f, 0.30f, 0.50f, 0.70f, 1.00f, 0.50f, 0.15f, 0.0f};
+        static int avant = -1;
+        const int phase = (int)((GetTickCount64() / 1200) % 8);
+        const float a = paliers[phase];
+        memset(v, 0, sizeof v);
+        v[0][0] = v[1][0] = a;   // bande basse → gros moteur
+        v[0][2] = v[1][2] = a;   // bande haute → petit moteur
+        if (phase != avant)
+            HLOG("input", "rumble-demo: step %d/8 amplitude %.2f", phase + 1, a), avant = phase;
+    }
     const float bas = std::max(v[0][0], v[1][0]), haut = std::max(v[0][2], v[1][2]);
-    const uint64_t t = GetTickCount64();
     if (g_sdl) {
-        for (Pad& p : g_pads) {
-            const bool pro = p.type == sdl::TYPE_SWITCH_PRO;
-            const uint16_t b = amplitude(bas, pro), h = amplitude(haut, pro);
-            // renvoyée à chaque changement, et toutes les 150 ms tant qu'elle dure (durée 250 ms : elle s'arrête
-            // seule si le jeu se fige)
-            if (b != p.vib[0] || h != p.vib[1] || ((b || h) && t - p.t_vib >= 150)) {
-                sdl::RumbleGamepad(p.g, b, h, 250);
-                p.vib[0] = b, p.vib[1] = h, p.t_vib = t;
+        // aucune écriture ici (synchrones, 5-20 ms : elles volaient des frames) — la dernière valeur voulue part dans
+        // la boîte à une place du fil dédié, seulement quand elle change ; cadence et maintien sont son affaire
+        const uint16_t b = amplitude(bas, false), h = amplitude(haut, false);
+        static uint16_t pb = 0xFFFF, ph = 0xFFFF;
+        if (b != pb || h != ph) {
+            pb = b, ph = h;
+            {
+                std::lock_guard<std::mutex> lk(g_vibboite.lk);
+                g_vibboite.b = b, g_vibboite.h = h;
+                ++g_vibboite.seq;
             }
+            g_vibboite.cv.notify_one();
         }
         return;
     }
@@ -586,9 +742,12 @@ void host_set_vibration(int side, float amp_low, float freq_low, float amp_high,
     g_vib[side][3] = freq_high;
     // la première valeur reçue est notée ; RECOMP_INPUT_LOG=1 : les 20 premières
     static const bool log = getenv("RECOMP_INPUT_LOG") != nullptr;
-    if (g_vib_n++ < 20 && (log || g_vib_n == 1))
-        HLOG("input", "rumble %s: low %.2f at %.0f Hz, high %.2f at %.0f Hz%s", side ? "right" : "left", amp_low,
-             freq_low, amp_high, freq_high, g_vib_n == 1 && !log ? " (first value from the game)" : "");
+    static const bool trace = getenv("RECOMP_RUMBLE_TRACE") != nullptr;
+    g_vib_n++;
+    const bool actif = amp_low > 0.0005f || amp_high > 0.0005f;
+    if ((trace && actif) || (g_vib_n <= 20 && (log || g_vib_n == 1)))
+        HLOG("input", "rumble %s: low %.4f at %.0f Hz, high %.4f at %.0f Hz%s", side ? "right" : "left", amp_low,
+             freq_low, amp_high, freq_high, g_vib_n == 1 && !log && !trace ? " (first value from the game)" : "");
 }
 
 HostPad host_poll_input() {

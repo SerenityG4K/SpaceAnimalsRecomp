@@ -109,7 +109,11 @@ class Emitter:
             n = len(self.st.cb1) // 4
             return f"CB1C[min(uint({off_expr}), {n - 1}u)]"
         self.banks.add(bank)
-        return f"cb{self.sidx}_{bank}.d[{off_expr}]"
+        # Borne de la banque liée, en mots, poussée par le runtime (constantes intégrées, vk_render.cpp) :
+        # au-delà, zéro comme LDC sur la console. OpSelect évalue ses deux opérandes : c'est le min() qui
+        # garde le chargement dans la plage du descripteur, pas la sélection. Taille nulle (banque absente) :
+        # chargement du mot 0 du descripteur toujours écrit, sélection de zéro.
+        return f"(({off_expr}) < cbsz{bank} ? cb{self.sidx}_{bank}.d[min(({off_expr}), cbszm{bank})] : 0u)"
 
     def cbw(self, c: CBuf, extra=0):
         if c.ubank is not None:
@@ -902,7 +906,9 @@ class Emitter:
         # combinaison texture + échantillonneur marquée non uniforme : sans NonUniform sur le résultat
         # d'OpSampledImage, le pilote NVIDIA lit la poignée dans un seul fil, éventuellement inactif
         # (branche divergente) au registre quelconque → en-tête de texture invalide, faute de page GPU
-        tid, samp = self.tex_ids(m, ty, h)
+        tid, samp = self.tex_ids(m, ty, h, shadow=bool(m.get('dc')))
+        if m.get('dc'):
+            self.uses.add("texsh_" + dim)
         sampler = f"nonuniformEXT(sampler{ty}{'Shadow' if m.get('dc') else ''}({tid}, {samp}))"
         gather_off = None
         if "off" in val:
@@ -1032,16 +1038,27 @@ class Emitter:
         e = f"floatBitsToUint(textureGrad(nonuniformEXT(sampler{ty}({tid}, {samp})), {vec(coords)}, {vec(dx)}, {vec(dy)}))"
         return self.tex_out(i, e)
 
-    def tex_ids(self, m, ty, h):
+    def tex_ids(self, m, ty, h, shadow=False):
         """Texture et échantillonneur d'une lecture : poignée combinée h (texture | échantillonneur << 20)
-        ou, forme 0xf60/0xf6c, paire de registres uniformes URn (texture) / URn+1 (échantillonneur)."""
+        ou, forme 0xf60/0xf6c, paire de registres uniformes URn (texture) / URn+1 (échantillonneur).
+        L'identifiant d'échantillonneur du jeu (12 bits) passe par la table de traduction smt (liaison 7) :
+        le tableau SMP est compact, les emplacements attribués une fois pour toutes par vk_render.cpp."""
+        arr = f"T{ty.upper()}"
+        if shadow:
+            # comparaisons de profondeur : tableau miroir T2DSH (liaison 9 du jeu 2), retypé depth=1
+            # dans le SPIR-V par shaderc.py pour que spirv-cross le déclare depth2d — le tableau T2D
+            # reste texture2d et les lectures couleur gardent leurs quatre canaux (MoltenVK 1.4.2
+            # n'a pas de spvDepthCast ; un type depth2d partagé réduisait tout à (R,R,R,R))
+            if ty != "2D":
+                raise Unsupported("comparaison de profondeur hors 2D")
+            arr += "SH"
         if "ur" in m:
             n = m["ur"]
             ut = "0u" if n >= 63 else f"UR{n}"
             us = "0u" if n + 1 >= 63 else f"UR{n + 1}"
-            return (f"T{ty.upper()}[nonuniformEXT(min({ut} & 0xfffffu, 16383u))]",
-                    f"SMP[nonuniformEXT({us} & 0xfffu)]")
-        return (f"T{ty.upper()}[nonuniformEXT(min({h} & 0xfffffu, 16383u))]", f"SMP[nonuniformEXT({h} >> 20)]")
+            return (f"{arr}[nonuniformEXT(min({ut} & 0xfffffu, 16383u))]",
+                    f"SMP[nonuniformEXT(smt[{us} & 0xfffu])]")
+        return (f"{arr}[nonuniformEXT(min({h} & 0xfffffu, 16383u))]", f"SMP[nonuniformEXT(smt[{h} >> 20])]")
 
     IMG_DIMS = {0: ("1D", 1, "int"), 2: ("1DArray", 2, "ivec2"), 3: ("2D", 2, "ivec2"),
                 4: ("2DArray", 3, "ivec3"), 5: ("3D", 3, "ivec3")}
@@ -1549,6 +1566,13 @@ class Emitter:
         # stockage, chaque lecture était un chargement mémoire.
         for b in sorted(self.banks):
             L.append(f"layout(set = {STAGE_SET[self.kind]}, binding = {b}, scalar) uniform CB{self.sidx}_{b} {{ uint d[16384]; }} cb{self.sidx}_{b};")
+        if self.banks:
+            # Tailles des banques liées (mots), par étage : le runtime les pousse à chaque dessin
+            # (vk_render.cpp). 31 banques au plus par étage ; uniform_buffers par étage est déjà plein
+            # (31 sur Metal) et les constantes intégrées n'ont pas de durée de vie mémoire — valeurs
+            # recopiées dans la commande. Disposition scalaire : mots serrés (std140 : pas de 16 octets).
+            L.append("layout(push_constant, scalar) uniform CBS { layout(offset = 0) uint vsz[31];"
+                     " layout(offset = 128) uint fsz[31]; } cbs;")
         if "cb1" in self.uses:
             w = struct.unpack_from(f"<{len(self.st.cb1) // 4}I", self.st.cb1)
             L.append(f"const uint CB1C[{len(w)}] = uint[]({', '.join(f'0x{x:08x}u' for x in w)});")
@@ -1567,8 +1591,16 @@ class Emitter:
                 L.append(f"layout(set = {TEX_SET}, binding = {bnd}) uniform image{ty} IMG{ty.upper()}[];")
             if "imgu_" + ty.lower() in self.uses:   # atomiques (SUATOM / SURED) : vue entière r32ui
                 L.append(f"layout(set = {TEX_SET}, binding = {bnd}, r32ui) uniform uimage{ty} IMGU{ty.upper()}[];")
+        if "texsh_2d" in self.uses:
+            # Miroir de T2D pour les lectures avec comparaison : même contenu lié (liaison 9),
+            # retypé depth=1 dans shaderc.py — voir tex_ids. Sans cela le tableau partagé était
+            # typé depth2d entier et les lectures couleur s'effondraient en (R,R,R,R).
+            L.append(f"layout(set = {TEX_SET}, binding = 9) uniform texture2D T2DSH[];")
         if used_tex:
             L.append(f"layout(set = {TEX_SET}, binding = 8) uniform sampler SMP[];")
+            # Table de traduction des identifiants d'échantillonneurs du jeu vers les emplacements
+            # compacts de SMP (vk_render.cpp : attribution unique, emplacement 0 = échantillonneur par défaut).
+            L.append(f"layout(set = {TEX_SET}, binding = 7, std430) readonly buffer SMTB {{ uint smt[]; }};")
         if self.kind == "vert":
             # Position invariante : la passe « standard » teste la profondeur en égalité (EQUAL) contre la
             # pré-passe, dessinée avec un AUTRE shader de sommets ; sur la console les deux calculent la
@@ -1585,7 +1617,28 @@ class Emitter:
                 if f"fout{rt}" in self.uses:
                     L.append(f"layout(location = {rt}) out vec4 fout{rt};")
         if "shared" in self.uses:
-            L.append("shared uint SMEM[12288];")
+            # Taille exacte déclarée par le shader dans sa section de contrôle (.ctl+0x64, octets) : c'est
+            # ce que le pilote de la console alloue, les accès ne la dépassent jamais sur le matériel
+            # d'origine. Maximum observé dans les 2440 shaders vidés : 16 Ko — la moitié du plafond de 32 Ko
+            # des GPU Apple (8192 mots). Sans déclaration (un seul shader du corpus), repli au plafond Apple.
+            # RECOMP_SHADER_SMEM_WORDS impose une taille fixe (diagnostic). Note : ni robustBufferAccess ni
+            # robustImageAccess2 ne couvrent la mémoire de groupe — un dépassement serait un comportement
+            # indéfini, d'où la taille exacte plutôt qu'un maximum « robuste » qui n'existe pas.
+            if os.environ.get("RECOMP_SHADER_SMEM_WORDS"):
+                smem = int(os.environ["RECOMP_SHADER_SMEM_WORDS"])
+            elif getattr(self.st, "smem_bytes", 0):
+                # tronquer en silence compilerait un tableau plus petit que ce que le shader attend :
+                # un comportement indéfini sans le moindre signal — mieux vaut marquer le shader non pris
+                # en charge que laisser passer un dépassement de mémoire de groupe
+                # 32768 est le plafond des GPU Apple et le minimum garanti par Vulkan ; les pilotes de
+                # bureau en offrent souvent 48 Ko — RECOMP_SHADER_SMEM_CAP relève le plafond pour ces cibles.
+                smem_cap = int(os.environ.get("RECOMP_SHADER_SMEM_CAP", "32768"))
+                if self.st.smem_bytes > smem_cap:
+                    raise Unsupported(f"shared memory {self.st.smem_bytes} bytes over the target ceiling of {smem_cap}")
+                smem = (self.st.smem_bytes + 3) // 4
+            else:
+                smem = 8192
+            L.append(f"shared uint SMEM[{max(1, smem)}];")
         if "prmt" in self.uses:
             L.append("uint prmt(uint a, uint s, uint b) { uint r = 0u; for (uint k = 0u; k < 4u; k++) {"
                      " uint n = (s >> (4u * k)) & 15u; uint idx = n & 7u; uint w = idx < 4u ? a : b;"
@@ -1602,6 +1655,10 @@ class Emitter:
         L.append(f"  {prec}uint " + ", ".join(f"UR{k} = 0u" for k in range(63)) + ";")
         L.append("  bool " + ", ".join(f"P{k} = false" for k in range(7)) + ", " +
                  ", ".join(f"UP{k} = false" for k in range(7)) + ";")
+        if self.banks:
+            moitie = "fsz" if STAGE_SET[self.kind] == 1 else "vsz"
+            for b in sorted(self.banks):
+                L.append(f"  uint cbsz{b} = cbs.{moitie}[{b}], cbszm{b} = max(cbsz{b}, 1u) - 1u;")
         if "local" in self.uses:
             L.append("  uint LMEM[1024];")
         if calls:

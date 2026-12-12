@@ -27,14 +27,14 @@ struct Storage : Service {
                     int64_t off = q.arg<int64_t>(0);
                     auto b = q.in_buf();
                     if (off >= 0 && (uint64_t)off + b.size <= d->size())
-                        memcpy(d->data() + off, (void*)b.addr, b.size);
+                        memcpy(d->data() + off, guest_ptr<const void>(b.addr), b.size);
                     return true;
                 }
                 case 11: {   // Read(offset) → buffer B
                     int64_t off = q.arg<int64_t>(0);
                     auto b = q.out_buf();
                     if (off >= 0 && (uint64_t)off < d->size())
-                        memcpy((void*)b.addr, d->data() + off,
+                        memcpy(guest_ptr<void>(b.addr), d->data() + off,
                                std::min<uint64_t>(b.size, d->size() - off));
                     return true;
                 }
@@ -259,7 +259,7 @@ std::shared_ptr<Service> make_lm() {
             r.out_objects.push_back(svc("lm:ILogger", [](Request& q) {
                 if (q.cmd == 0) {   // Log(buffer)
                     auto b = q.in_buf();
-                    if (b.addr && b.size) lm_log((const uint8_t*)b.addr, (size_t)b.size);
+                    if (b.addr && b.size) lm_log(guest_ptr<const uint8_t>(b.addr), (size_t)b.size);
                     return true;
                 }
                 if (q.cmd == 1) return true;   // SetDestination

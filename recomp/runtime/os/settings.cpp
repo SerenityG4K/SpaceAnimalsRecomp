@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -35,7 +37,9 @@ const char* const kTemplate = R"(; Réglages de recomp_main.exe, lus à chaque l
 ; Le jeu se cale sur un écran virtuel à cette fréquence ; la simulation n'est pas accélérée.
 refresh_rate = 60
 
-; Résolution de sortie : auto (d'après l'écran principal), 720, 1080, 1440 ou 2160.
+; Résolution de sortie : auto (d'après l'écran principal), 720, 1080, 1440, 2160 ou une taille exacte
+; « largeur x hauteur » (3440x1440 ; de 360 à 7680, format de 16:9 à 4:1). Un choix plus grand que
+; l'écran est réduit pour y tenir (sans déformation).
 resolution = auto
 
 ; Rendu interne à la résolution de sortie (true),
@@ -223,6 +227,15 @@ staging_pool_mb = 512
 deswizzle_threads = auto
 vertex_buffers_vram = false
 vertex_buffers_vram_mb = 2048
+; overlap_upload : essai (macOS), soumet les copies GPU des textures par morceaux pendant le désentrelacement CPU.
+; overlap_upload: test (macOS), submits texture GPU copies in chunks while the CPU deswizzles the rest.
+overlap_upload = false
+; fp16 / optimal_layouts : essais macOS (menu Graphismes). fp16 = précision réduite (half) sur les shaders ;
+; optimal_layouts = dispositions optimales pendant la passe (compression AGX). false par défaut ; relance nécessaire.
+; fp16 / optimal_layouts: macOS experiments (Graphics menu). Reduced precision (half) / optimal pass layouts (AGX
+; compression). Off by default; a restart is required.
+fp16 = false
+optimal_layouts = false
 )";
 
 // (kNomsActions, PAD_ENTREES, kLanguages : dans settings.h depuis le menu en jeu, partagés avec settings_ecrire.cpp)
@@ -239,6 +252,30 @@ const char* const kCleMenu = R"(
 show_fps = false
 menu_size = medium
 )";
+
+// Apparu après la 1.2.0 (format d'image Hor+ et champ de vision, 2026-12-10). Sous macOS, le format créé est auto
+// (celui de l'écran) : le port y élargit la vue par défaut ; ailleurs 16:9, le comportement de toujours. Les lignes
+// des clés sont à part (kLigneAspect, kLigneFov) : elles servent aussi à compléter un recomp.ini qui n'a qu'une des
+// deux clés, sans réécrire celle du joueur (load_file).
+#ifdef __APPLE__
+const char* const kLigneAspect = "aspect_ratio = auto\n";
+#else
+const char* const kLigneAspect = "aspect_ratio = 16:9\n";
+#endif
+const char* const kLigneFov = "fov = 100\n";
+const std::string kCleFormat = std::string(R"(
+; aspect_ratio : format de l'image, auto (celui de l'écran) ou un ratio largeur:hauteur — 16:9, 21:9, 32:9, ou un
+; autre de 4:3 à 4:1 (43:18 pour un 3440×1440). Plus large que 16:9, la vue s'étend vers les côtés sans se
+; déformer ; l'interface reste en 16:9 au centre. Réglage lu au lancement. fov : champ de vision vertical en % de
+; celui du jeu (50 à 200 ; 100 = le cadrage du jeu ; au-delà on voit plus large, en deçà on zoome), réglable
+; pendant la partie (menu F1). Si fov n'est pas 100, désactivez Brouillard (F1, Graphismes) ou mettez
+; volumetric_fog = false : son calcul n'est pas encore aligné sur ce réglage.
+; aspect_ratio: image shape, auto (the screen's own) or a width:height ratio — 16:9, 21:9, 32:9, or another from
+; 4:3 to 4:1 (43:18 for a 3440×1440). Wider than 16:9, the view extends to the sides without stretching; the
+; interface stays 16:9 centered. Read at launch. fov: vertical field of view in % of the game's own (50 to 200;
+; 100 = the game's framing; above you see wider, below you zoom in), adjustable while playing (F1 menu). If fov
+; is not 100, turn Fog off (F1, Graphics) or set volumetric_fog = false: its compute is not yet FOV-aligned.
+)") + kLigneAspect + kLigneFov;
 
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n"), b = s.find_last_not_of(" \t\r\n");
@@ -263,19 +300,81 @@ bool parse_refresh(const std::string& v, int* out) {
     *out = (int)n;
     return true;
 }
-bool parse_resolution(const std::string& v0, int* out) {
+// Résolution : classe (auto, 720, 1080, 1440, 2160, « 1080p » toléré par parse_int) ou taille exacte
+// « largeur x hauteur » (3440x1440). Taille exacte : chiffres seulement (isdigit écarte signes et
+// espaces avant strtol), base 10 (les zéros de tête restent décimaux), errno surveillé (ERANGE :
+// chaînes géantes, débordements 32 bits), chaque dimension de 360 à 7680, ratio accepté de
+// 16:9 - 0,01 à 4:1 (l'hystérésis du plafond : 900*w >= 1591*h, w <= h*4 ; sans elle le moteur
+// rejette sa propre taille alignée 1364x768 ; plus étroit que 16:9, la caméra ne sait qu'élargir,
+// l'image serait écrasée). Une valeur avec un séparateur (x, ×, :) qui n'est pas un « WxH » valide
+// est refusée : parse_int prendrait le préfixe (« 1440×900 » -> 1440) et perdrait la moitié.
+bool parse_resolution(const std::string& v0, int* out, int* out_w) {
     std::string v = lower(trim(v0));
     if (v == "auto" || v == "0") {
         *out = 0;
+        if (out_w) *out_w = 0;
         return true;
     }
     if (v == "4k" || v == "uhd") {
         *out = 2160;
+        if (out_w) *out_w = 0;
+        return true;
+    }
+    if (v.find_first_of("x×:") != std::string::npos) {   // forme « WxH » (la classe seule n'a pas de séparateur)
+        if (!out_w) return false;   // appelé pour une classe seule : une forme « WxH » n'est pas la sienne
+        const char* p = v.c_str();
+        int64_t n[2] = {0, 0};
+        int i = 0;
+        for (; i < 2; i++) {
+            if (!isdigit((unsigned char)*p)) return false;
+            errno = 0;
+            char* end = nullptr;
+            const long t = strtol(p, &end, 10);
+            if (end == p || errno == ERANGE || t < 360 || t > 7680) return false;
+            n[i] = t;
+            p = end;
+            if (i == 0) {
+                if (*p != 'x') return false;   // seul le « x » ASCII sépare ; « × » et « : » sont refusés
+                p++;
+            }
+        }
+        if (*p != '\0') return false;
+        if (n[0] * 900 < n[1] * 1591 || n[0] > n[1] * 4) return false;   // 16:9 - 0,01 .. 4:1 (int64)
+        *out = (int)n[1];
+        *out_w = (int)n[0];
         return true;
     }
     long n;
     if (!parse_int(v, &n) || (n != 720 && n != 1080 && n != 1440 && n != 2160)) return false;
     *out = (int)n;
+    if (out_w) *out_w = 0;
+    return true;
+}
+// Ratio « largeur:hauteur » de aspect_ratio (21:9, 43:18…), strict : des chiffres seulement (ni signe ni espace,
+// le test isdigit les écarte avant strtol), un « : » littéral, rien après le second nombre ; chaque nombre de 1 à
+// INT_MAX (strtol surveillé : errno à zéro avant l'appel, ERANGE refusé, les longs de la cible dépassent l'int).
+// Comparaisons en 64 bits : le produit par 3 ou 4 d'un int maximal ne déborde pas. Ratio accepté : de 4:3 à 4:1
+// inclus — x/y >= 4/3 ⇔ x*3 >= y*4, x/y <= 4 ⇔ x <= y*4.
+bool parse_ratio(const std::string& v0, int* out_x, int* out_y) {
+    const std::string v = trim(v0);
+    const char* p = v.c_str();
+    int64_t n[2];
+    for (int i = 0; i < 2; i++) {
+        if (!isdigit((unsigned char)*p)) return false;
+        errno = 0;
+        char* end = nullptr;
+        const long t = strtol(p, &end, 10);
+        if (end == p || errno == ERANGE || t < 1 || t > INT_MAX) return false;
+        n[i] = t;
+        p = end;
+        if (i == 0) {
+            if (*p != ':') return false;
+            p++;
+        }
+    }
+    if (*p) return false;   // rien ne suit le second nombre (« 16:9.5 », « 16:9:4 », « 16:9foo »)
+    if (n[0] * 3 < n[1] * 4 || n[0] > n[1] * 4) return false;   // en dessous de 4:3, au-delà de 4:1
+    *out_x = (int)n[0], *out_y = (int)n[1];
     return true;
 }
 // Touche du clavier : « ctrl+shift+0x11 » (modificateurs ctrl, shift, alt, puis le scancode ; 0 : aucune touche)
@@ -315,13 +414,22 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         if (parse_refresh(v, &r)) g_settings.refresh_rate = r, g_src[0] = src;
         else HLOG("cfg", "%s: refresh_rate = '%s' invalid (30 to 240 Hz): ignored", src, v.c_str());
     } else if (k == "resolution") {
-        int r;
-        if (parse_resolution(v, &r)) g_settings.resolution = r, g_src[1] = src;
-        else HLOG("cfg", "%s: resolution = '%s' invalid (auto, 720, 1080, 1440, 2160): ignored", src, v.c_str());
+        // analyse d'abord, commit ensuite : une valeur refusée garde la taille exacte en cours
+        int r = g_settings.resolution, w = 0;
+        if (parse_resolution(v, &r, &w)) {
+            g_settings.resolution = r, g_settings.resolution_w = w, g_src[1] = src;
+        } else {
+            HLOG("cfg", "%s: resolution = '%s' invalid (auto, 720, 1080, 1440, 2160 or WxH, 360 to 7680, "
+                 "near 16:9 to 4:1): ignored", src, v.c_str());
+        }
     } else if (k == "native_resolution") {
         bool b;
         if (parse_bool(v, &b)) g_settings.native_resolution = b, g_src[2] = src;
         else HLOG("cfg", "%s: native_resolution = '%s' invalid (true / false): ignored", src, v.c_str());
+    } else if (k == "resolution_oversample") {   // trappe de secours : env ou clé écrite à la main
+        bool b;
+        if (parse_bool(v, &b)) g_settings.resolution_oversample = b;
+        else HLOG("cfg", "%s: resolution_oversample = '%s' invalid (true / false): ignored", src, v.c_str());
     } else if (k == "render_scale") {
         const int e = atoi(v.c_str());
         if (e >= 50 && e <= 100) {
@@ -329,6 +437,24 @@ void apply(const std::string& key, const std::string& val, const char* src) {
             if (e < 67) HLOG("cfg", "%s: render_scale = %d: 67 at least (below, the game takes the console's DLSS path)", src, e);
         } else {
             HLOG("cfg", "%s: render_scale = '%s' invalid (67 to 100): ignored", src, v.c_str());
+        }
+    } else if (k == "aspect_ratio") {
+        const std::string m = lower(v);
+        if (m == "auto" || m == "screen") {   // le ratio de l'écran de l'hôte, mesuré au lancement (hle_gfx.cpp)
+            g_settings.aspect_x = 0, g_settings.aspect_y = 0;
+        } else {
+            int x = 0, y = 0;
+            if (parse_ratio(m, &x, &y))
+                g_settings.aspect_x = x, g_settings.aspect_y = y;   // ratio de 4:3 à 4:1 (16:9, 21:9, 32:9, 43:18…)
+            else HLOG("cfg", "%s: aspect_ratio = '%s' invalid (16:9, 21:9, 32:9, auto): ignored", src, v.c_str());
+        }
+    } else if (k == "fov") {   // hors limites : ramené dedans, comme le launcher (multiplicateur du champ vertical)
+        long n;
+        if (parse_int(v, &n)) {
+            g_settings.fov = (int)std::clamp<long>(n, 50, 200);
+            if (n < 50 || n > 200) HLOG("cfg", "%s: fov = %ld out of 50 to 200: %d", src, n, g_settings.fov);
+        } else {
+            HLOG("cfg", "%s: fov = '%s' invalid (50 to 200): ignored", src, v.c_str());
         }
     } else if (k == "dlss") {
         const char* const* modes = kModesDlss;
@@ -409,6 +535,18 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.fast_rendering = b;
         else HLOG("cfg", "%s: fast_rendering = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "overlap_upload") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.overlap_upload = b;
+        else HLOG("cfg", "%s: overlap_upload = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "fp16") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.fp16 = b;
+        else HLOG("cfg", "%s: fp16 = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "optimal_layouts") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.optimal_layouts = b;
+        else HLOG("cfg", "%s: optimal_layouts = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "mouse_keyboard") {
         bool b;
         if (parse_bool(v, &b)) g_settings.mouse_keyboard = b;
@@ -530,6 +668,7 @@ void load_file(const std::string& path, bool create) {
             fputs(kCleSouris, w);
             fputs(kClePerf, w);   // (sections [performance] puis [menu] : après les réglages sans section)
             fputs(kCleMenu, w);
+            fputs(kCleFormat.c_str(), w);
             fclose(w);
             HLOG("cfg", "%s created with default values", path.c_str());
         }
@@ -572,6 +711,11 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("mouse_keyboard")) ajout += kCleSouris;
         if (!vues.count("staging_arena_mb")) ajout += kClePerf;
         if (!vues.count("show_fps")) ajout += kCleMenu;
+        // aspect_ratio et fov sont arrivés ensemble (kCleFormat) : complet quand les deux manquent ; sinon seule
+        // la ligne de la clé absente, pour ne pas réécrire celle du joueur (fov = 120 repris par fov = 100…)
+        if (!vues.count("aspect_ratio") && !vues.count("fov")) ajout += kCleFormat;
+        else if (!vues.count("aspect_ratio")) ajout += std::string("\n") + kLigneAspect;
+        else if (!vues.count("fov")) ajout += std::string("\n") + kLigneFov;
         if (!ajout.empty()) {
             if (FILE* w = fopen(path.c_str(), "ab")) {
                 fputs(ajout.c_str(), w);
@@ -691,10 +835,16 @@ std::string language_code() {
 }
 
 void settings_init(int argc, char** argv) {
-    char exe[MAX_PATH] = {};
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    std::string dir = exe;
-    dir = dir.substr(0, dir.find_last_of("\\/") + 1);
+    std::string dir;
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) {
+        dir = e;
+        if (dir.back() != '/' && dir.back() != '\\') dir += PSEP;
+    } else {
+        char exe[MAX_PATH] = {};
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        dir = exe;
+        dir = dir.substr(0, dir.find_last_of("\\/") + 1);
+    }
     std::string cfg;
     for (int i = 1; i + 1 < argc; i++)
         if (!strcmp(argv[i], "--config")) cfg = argv[i + 1];
@@ -705,8 +855,10 @@ void settings_init(int argc, char** argv) {
     load_file(cfg, !explicit_cfg);
     if (const char* e = getenv("RECOMP_REFRESH")) apply("refresh_rate", e, "RECOMP_REFRESH");
     if (const char* e = getenv("RECOMP_RESOLUTION")) apply("resolution", e, "RECOMP_RESOLUTION");
+    if (const char* e = getenv("RECOMP_RESOLUTION_OVERSAMPLE")) apply("resolution_oversample", e, "RECOMP_RESOLUTION_OVERSAMPLE");
     if (const char* e = getenv("RECOMP_NATIVE_RES")) apply("native_resolution", e, "RECOMP_NATIVE_RES");
     if (const char* e = getenv("RECOMP_RENDER_SCALE")) apply("render_scale", e, "RECOMP_RENDER_SCALE");
+    if (const char* e = getenv("RECOMP_ASPECT")) apply("aspect_ratio", e, "RECOMP_ASPECT");
     if (const char* e = getenv("RECOMP_DLSS")) apply("dlss", e, "RECOMP_DLSS");
     if (const char* e = getenv("RECOMP_DLSS_MODEL")) apply("dlss_model", e, "RECOMP_DLSS_MODEL");
     if (const char* e = getenv("RECOMP_FSR")) apply("fsr", e, "RECOMP_FSR");
@@ -731,6 +883,9 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_ZERO_PAGE_RELEASE")) apply("zero_page_release", e, "RECOMP_ZERO_PAGE_RELEASE");
     if (const char* e = getenv("RECOMP_COLD_PAGE_RELEASE")) apply("cold_page_release", e, "RECOMP_COLD_PAGE_RELEASE");
     if (const char* e = getenv("RECOMP_FAST_RENDERING")) apply("fast_rendering", e, "RECOMP_FAST_RENDERING");
+    if (const char* e = getenv("RECOMP_OVERLAP_UPLOAD")) apply("overlap_upload", e, "RECOMP_OVERLAP_UPLOAD");
+    if (const char* e = getenv("RECOMP_FP16")) apply("fp16", e, "RECOMP_FP16");
+    if (const char* e = getenv("RECOMP_OPTIMAL_LAYOUTS")) apply("optimal_layouts", e, "RECOMP_OPTIMAL_LAYOUTS");
     if (const char* e = getenv("RECOMP_FRAME_PACING")) apply("frame_pacing", e, "RECOMP_FRAME_PACING");
     if (const char* e = getenv("RECOMP_VOLUMETRIC_FOG")) apply("volumetric_fog", e, "RECOMP_VOLUMETRIC_FOG");
     if (const char* e = getenv("RECOMP_SHOW_FPS")) apply("show_fps", e, "RECOMP_SHOW_FPS");
@@ -745,11 +900,12 @@ void settings_init(int argc, char** argv) {
     // ancien « Comme la console » (50 %, scène 3D noire) : 67 %, l'échelle la plus basse qui s'affiche
     if (!g_settings.native_resolution && !g_echelle_donnee) g_settings.render_scale = 67;
     const Settings& s = g_settings;
-    char res[16];
+    char res[24];
     char echelle[24];
     if (s.render_scale >= 100) snprintf(echelle, sizeof echelle, "native");
     else snprintf(echelle, sizeof echelle, "%d %%", s.render_scale);
-    if (s.resolution) snprintf(res, sizeof res, "%d", s.resolution);
+    if (s.resolution_w) snprintf(res, sizeof res, "%dx%d", s.resolution_w, s.resolution);   // taille exacte
+    else if (s.resolution) snprintf(res, sizeof res, "%d", s.resolution);
     else snprintf(res, sizeof res, "auto");
     HLOG("cfg", "settings: %d Hz [%s], resolution %s [%s], internal rendering %s [%s], %s, language %s (%s), rumble %d %% (file %s)",
          s.refresh_rate, g_src[0], res, g_src[1], echelle, g_src[2],
@@ -824,6 +980,15 @@ void settings_init(int argc, char** argv) {
             HLOG("cfg", "performance: staging arena %s, staging pool %d MB, deswizzle threads %s, vertex buffers in video "
                         "memory %s (%d MB)", arene, s.staging_pool_mb, fils, s.vertex_buffers_vram ? "on" : "off",
                  s.vertex_buffers_vram_mb);
+        }
+    }
+    {   // format d'image et champ de vision : une ligne quand ils sortent de leur valeur par défaut
+        const Settings d;
+        if (s.aspect_x != d.aspect_x || s.aspect_y != d.aspect_y || s.fov != d.fov) {
+            char fmt[24];
+            if (s.aspect_x > 0 && s.aspect_y > 0) snprintf(fmt, sizeof fmt, "%d:%d", s.aspect_x, s.aspect_y);
+            else snprintf(fmt, sizeof fmt, "auto");
+            HLOG("cfg", "aspect ratio %s, vertical fov %d %%", fmt, s.fov);
         }
     }
     if (s.refresh_rate != 60 && s.refresh_rate != 90 && s.refresh_rate != 120)
