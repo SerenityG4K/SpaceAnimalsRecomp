@@ -7,7 +7,9 @@ Run from the repository root:
 The probe compiles the production settings.cpp directly (pattern: test_darwin_hle_os.py)
 and drives its internal apply() parser plus settings_init() end-to-end, so a parsing or
 platform-default regression fails here before a player hits it at launch.  Pure-Python
-source scans pin the ini block, the RECOMP_ASPECT env wiring and the platform default.
+source scans pin the ini template, the RECOMP_ASPECT env wiring, the platform default,
+the WxH strictness battery (signs, whitespace, ERANGE, 32-bit wraps, octal traps), the
+undocumented-oversample hatch policy and the menu write-path guards.
 """
 import os
 import re
@@ -31,6 +33,7 @@ SETTINGS_H = os.path.join(build.RUNTIME, "os", "settings.h")
 # implementation; the test merely chooses narrow entry points instead of booting the runtime.
 SETTINGS_PROBE = r'''
 #include "settings.cpp"
+#include "settings_ecrire.cpp"
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -155,6 +158,112 @@ static int test_ini_init(const char* dir) {
     std::printf("aspect %d:%d fov %d\n", settings().aspect_x, settings().aspect_y, settings().fov);
     return 0;
 }
+
+// Résolution exacte « WxH » : la largeur demandée est conservée dans resolution_w,
+// une hauteur seule (classe) la remet à zéro.
+static int test_resolution_exacte() {
+    int erreurs = 0;
+    struct { const char* val; long h, w; } cas[] = {
+        {"3440x1440", 1440, 3440},
+        {"3840x2160", 2160, 3840},
+        {"1920X1080", 1080, 1920},   // X majuscule accepté
+        {"2560x1080", 1080, 2560},
+        {"640x360", 360, 640},       // plancher des dimensions, 16:9 exact
+        {"3072x768", 768, 3072},     // borne haute 4:1 exacte
+        {"7680x1920", 1920, 7680},   // borne haute 4:1 au plafond des dimensions
+        {"1728x972", 972, 1728},     // 16:9 exact, pas multiple de 4 (l'alignement se fait au rendu)
+        {"1364x768", 768, 1364},     // forme floor-4 du moteur lui-même : l'hystérésis l'accepte
+        {"1360x768", 768, 1360},     // idem, alignée sur 4 des deux côtés
+        {"1921x1081", 1081, 1921},   // paire impaire : acceptée, alignée au rendu (1920x1080)
+        {"03440x01440", 1440, 3440}, // zéros de tête : décimal, pas octal
+        {"720", 720, 0},             // classe seule : pas de largeur exacte
+        {"1080p", 1080, 0},          // suffixe toléré pour les classes (parse_int, compat d'avant)
+        {"uhd", 2160, 0},
+        {"4k", 2160, 0},
+        {"auto", 0, 0},
+    };
+    for (auto& c : cas) {
+        apply("resolution", "720", "probe");   // classe connue, largeur effacée
+        char nom[96];
+        std::snprintf(nom, sizeof nom, "resolution %s -> %ldx%ld", c.val, c.w, c.h);
+        apply("resolution", c.val, "probe");
+        erreurs += check(settings().resolution == c.h && settings().resolution_w == c.w, nom);
+    }
+    // une largeur exacte posée puis une classe choisie : la largeur est abandonnée
+    apply("resolution", "3440x1440", "probe");
+    apply("resolution", "1080", "probe");
+    erreurs += check(settings().resolution == 1080 && settings().resolution_w == 0,
+                     "height-class pick clears the exact width");
+    return erreurs ? 1 : 0;
+}
+
+// Valeurs rejetées : la résolution exacte précédente survit (parse d'abord, commit ensuite).
+static int test_resolution_invalide() {
+    int erreurs = 0;
+    for (const char* mauvais : {"0x1440", "3440x0", "100x100", "9000x9000", "239x1080", "3440x239",
+                                "7681x1080", "3440x", "x1440", "3440xx1440", "3440x1440x", "9999",
+                                "3440 x 1440", "-3440x1440", "",
+                                "8192x240", "1000x240", "961x240",   // trop large pour 4:1
+                                "7680x1919",                           // 4:1 dépassé (7680 > 1919*4)
+                                "240x8192", "240x320", "320x240",      // sous 16:9 (caméra Hor+ seulement)
+                                "500x1000",                            // sous 16:9 malgré des dimensions valides
+                                "1350x768",                            // sous 16:9 - 0,01 : l'hystérésis s'arrête AVANT
+                                "1440×900", "1440:900",                // séparateurs non-WxH : refusés, pas 1440 en classe
+                                "359x640",                              // plancher-1
+                                "+3440x1440", "3440x+1440", "3440x-1440",   // signes
+                                "3440x 1440", "3440 x1440",                // espaces
+                                "3440x1440p", "3440x1440foo", "1920x1080.5",   // restes
+                                "999999999999999999999999x1080",        // ERANGE
+                                "4294968736x1440",                      // débordement 32 bits
+                                "3440x8193",                            // hauteur > plafond
+                                }) {
+        apply("resolution", "3440x1440", "probe");
+        char nom[96];
+        std::snprintf(nom, sizeof nom, "invalid resolution '%s' ignored", mauvais);
+        apply("resolution", mauvais, "probe");
+        erreurs += check(settings().resolution == 1440 && settings().resolution_w == 3440, nom);
+    }
+    return erreurs ? 1 : 0;
+}
+
+// Ouverture de secours : l'ancien comportement (sans plafond) reste accessible.
+static int test_oversample() {
+    int erreurs = 0;
+    erreurs += check(!settings().resolution_oversample, "resolution_oversample defaults to false");
+    apply("resolution_oversample", "true", "probe");
+    erreurs += check(settings().resolution_oversample, "resolution_oversample true parsed");
+    apply("resolution_oversample", "on", "probe");
+    erreurs += check(settings().resolution_oversample, "resolution_oversample on parsed");
+    apply("resolution_oversample", "off", "probe");
+    erreurs += check(!settings().resolution_oversample, "resolution_oversample off parsed");
+    apply("resolution_oversample", "true", "probe");
+    apply("resolution_oversample", "bogus", "probe");
+    erreurs += check(settings().resolution_oversample, "invalid resolution_oversample keeps the prior value");
+    return erreurs ? 1 : 0;
+}
+
+// Réécriture du ini par le menu : la résolution exacte ressort en « WxH ». La clé
+// resolution_oversample n'y est PAS émise (révision 2026-12-11) : la trappe est un réglage
+// env/ini-manuel non documenté, settings_lignes ne sert qu'au menu qui filtre par g_cles,
+// et une sauvegarde menu ne doit pas la propager.
+static int test_lignes() {
+    int erreurs = 0;
+    apply("resolution", "3440x1440", "probe");
+    apply("resolution_oversample", "true", "probe");
+    bool res_ok = false, over_absent = true;
+    for (auto& kv : settings_lignes(settings())) {
+        if (kv.first == "resolution" && kv.second == "3440x1440") res_ok = true;
+        if (kv.first == "resolution_oversample") over_absent = false;
+    }
+    erreurs += check(res_ok, "settings_lignes emits resolution as WxH when the width is set");
+    erreurs += check(over_absent, "settings_lignes never emits resolution_oversample");
+    apply("resolution", "1440", "probe");
+    bool plain = false;
+    for (auto& kv : settings_lignes(settings()))
+        if (kv.first == "resolution" && kv.second == "1440") plain = true;
+    erreurs += check(plain, "height-class resolution emits a plain number");
+    return erreurs ? 1 : 0;
+}
 }  // namespace hos
 
 int main(int argc, char** argv) {
@@ -172,6 +281,10 @@ int main(int argc, char** argv) {
         if (argc != 3) return 64;
         return hos::test_ini_init(argv[2]);
     }
+    if (mode == "resolution-exacte") return hos::test_resolution_exacte();
+    if (mode == "resolution-invalide") return hos::test_resolution_invalide();
+    if (mode == "oversample") return hos::test_oversample();
+    if (mode == "lignes") return hos::test_lignes();
     return 64;
 }
 '''
@@ -331,6 +444,57 @@ class DarwinAspectFovSettingsProbeTest(unittest.TestCase):
             self.assertIsNone(re.search(r"^aspect_ratio = auto$", text, re.M),
                               "the user's 21:9 is not duplicated by an auto line")
 
+    def test_probe_resolution_exacte_wxh(self):
+        self.run_probe("resolution-exacte")
+
+    def test_probe_resolution_invalide_garde_precedente(self):
+        self.run_probe("resolution-invalide")
+
+    def test_probe_oversample_parse(self):
+        self.run_probe("oversample")
+
+    def test_probe_lignes_emission(self):
+        self.run_probe("lignes")
+
+    def test_ini_created_does_not_carry_resolution_oversample(self):
+        """The escape hatch is deliberately undocumented (2026-12-11): env or hand-written ini
+        only, never part of the template a fresh install creates."""
+        with tempfile.TemporaryDirectory() as d:
+            self.run_probe("env-init", d)
+            text = self.read(os.path.join(d, "recomp.ini"))
+            self.assertIsNone(re.search(r"^resolution_oversample", text, re.M),
+                              "created ini must not mention resolution_oversample")
+
+    def test_ini_migration_never_appends_resolution_oversample(self):
+        """Per-key migration must not backfill the hatch into existing inis either."""
+        with tempfile.TemporaryDirectory() as d:
+            ini = os.path.join(d, "recomp.ini")
+            with open(ini, "w", encoding="utf-8") as f:
+                f.write("[display]\nrefresh_rate = 60\nresolution = 1080\n")
+            self.run_probe("env-init", d)
+            text = self.read(ini)
+            self.assertIsNone(re.search(r"^resolution_oversample", text, re.M),
+                              "migration must not append resolution_oversample")
+            self.assertIn("resolution = 1080", text, "existing resolution untouched by migration")
+
+
+def function_body(source, name):
+    start = source.find(name)
+    if start < 0:
+        return ""
+    brace = source.find("{", start)
+    if brace < 0:
+        return ""
+    depth = 0
+    for i in range(brace, len(source)):
+        if source[i] == "{":
+            depth += 1
+        elif source[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[brace:i + 1]
+    return ""
+
 
 class DarwinAspectFovSourceScanTest(unittest.TestCase):
     """Static guards: the ini block, the env wiring and the platform default must not drift."""
@@ -388,6 +552,102 @@ class DarwinAspectFovSourceScanTest(unittest.TestCase):
             r"int aspect_x = 16;\s+int aspect_y = 9;\s+#endif", self.h)
         self.assertIsNotNone(apple, "settings.h: aspect default is auto on __APPLE__, 16:9 elsewhere")
         self.assertRegex(self.h, r"int fov = 100;", "settings.h: fov defaults to 100")
+
+    def test_header_declares_exact_width_and_oversample(self):
+        self.assertRegex(self.h, r"int\s+resolution_w\s*=\s*0\s*;",
+                         "settings.h: resolution_w exact width (int, not long), 0 means height-class")
+        self.assertNotIn("long resolution_w", self.h,
+                         "resolution_w must not stay long: WxH dims are bounded to 360..7680")
+        self.assertRegex(self.h, r"bool\s+resolution_oversample\s*=\s*false\s*;",
+                         "settings.h: resolution_oversample defaults to false")
+
+    def test_template_documents_exact_resolution(self):
+        # targets kTemplate (the created-file template), NOT kCleFormat, and matches inside
+        # the literal only (review round 2: the old scan concatenated the whole cpp file and
+        # passed on any stray "WxH" anywhere). The template uses the real form, not a placeholder.
+        m = re.search(r"kTemplate\s*=\s*R\"\((.*?)\)\"", self.cpp, re.S)
+        self.assertIsNotNone(m, "kTemplate literal found")
+        self.assertIn("3440x1440", m.group(1),
+                      "the created-file template documents the exact WxH resolution form")
+
+    def test_hatch_parsed_but_never_templated_nor_migrated(self):
+        self.assertIn("resolution_oversample", self.cpp, "settings.cpp still parses resolution_oversample")
+        self.assertIn('getenv("RECOMP_RESOLUTION_OVERSAMPLE")', self.cpp,
+                      "RECOMP_RESOLUTION_OVERSAMPLE env read in settings_init")
+        self.assertIn('k == "resolution_oversample"', self.cpp, "apply() parses resolution_oversample")
+        self.assertNotIn('vues.count("resolution_oversample")', self.cpp,
+                         "no migration append path for the undocumented hatch (2026-12-11)")
+        m = re.search(r"kCleFormat\s*=\s*std::string\(R\"\((.*?)\)\"", self.cpp, re.S)
+        self.assertIsNotNone(m, "kCleFormat literal found")
+        self.assertNotIn("resolution_oversample", m.group(1),
+                         "the ini block must not document the hatch")
+        # round 3: the created-file template is kTemplate, not only the kCleFormat block —
+        # the old scan never looked there (review: hatch scan checks kCleFormat not kTemplate)
+        t = re.search(r"kTemplate\s*=\s*R\"\((.*?)\)\"", self.cpp, re.S)
+        self.assertIsNotNone(t, "kTemplate literal found")
+        self.assertNotIn("resolution_oversample", t.group(1),
+                         "the created-file template must not mention the hatch either")
+
+    def test_ecrire_emits_exact_width_form_but_never_the_hatch(self):
+        ecrire = os.path.join(build.RUNTIME, "os", "settings_ecrire.cpp")
+        with open(ecrire, encoding="utf-8") as f:
+            text = f.read()
+        self.assertIn("resolution_w", text, "settings_lignes emits the WxH form when the width is set")
+        self.assertNotIn("resolution_oversample", text,
+                         "settings_lignes must not emit the undocumented hatch (2026-12-11)")
+
+    def test_ini_remplacer_preserves_keys_the_menu_does_not_own(self):
+        ecrire = os.path.join(build.RUNTIME, "os", "settings_ecrire.cpp")
+        with open(ecrire, encoding="utf-8") as f:
+            src = f.read()
+        body = function_body(src, "ini_remplacer") or function_body(src, "std::string ini_remplacer")
+        self.assertTrue(body, "ini_remplacer body not found")
+        # only keys present in `cles` are rewritten; every other line survives byte-for-byte,
+        # which is what makes the undocumented hatch safe (review round 2, verified fact)
+        self.assertIn("ligne_de(l, k)", body, "rewrite matches only the key's own line")
+
+    def test_menu_enregistrer_skips_rows_back_at_their_written_state(self):
+        """The revert-tap fix (review round 2), hardened round 3: a resolution line is written
+        only when the row differs from the WRITTEN state. Round 3 caught that comparing against
+        g_depart (session start) froze the second menu visit (boot 3440x1440 -> F1 2160 -> F1
+        1440 never wrote), and that an all-reverted close called settings_enregistrer with an
+        empty list (false failure log, g_cles leak)."""
+        menu = os.path.join(build.RUNTIME, "os", "menu.cpp")
+        with open(menu, encoding="utf-8") as f:
+            src = f.read()
+        body = function_body(src, "void enregistrer")
+        self.assertTrue(body, "enregistrer body not found")
+        self.assertIn("valeur_changee(groupe)", body,
+                      "enregistrer consults valeur_changee (code, not a comment)")
+        self.assertIn("if (lignes.empty())", body,
+                      "an empty line list returns before settings_enregistrer (no fake failure, no g_cles leak)")
+        self.assertIn("g_ecrit = g_c", body,
+                      "a successful write moves the written state (second-visit rewrites become visible)")
+        changee = function_body(src, "bool valeur_changee")
+        self.assertTrue(changee, "valeur_changee body not found")
+        self.assertIn("g_ecrit.", changee,
+                      "valeur_changee compares against the WRITTEN state (g_ecrit)")
+        code_lines = [l for l in changee.splitlines() if l.strip().startswith("if (")]
+        self.assertTrue(code_lines, "valeur_changee has comparison lines")
+        self.assertFalse(any("g_depart" in l for l in code_lines),
+                         "no comparison may read g_depart (the boot snapshot): a row returned to "
+                         "its boot value on a second visit must still be written")
+
+    def test_menu_vers_always_writes_the_plain_class(self):
+        """Round 3: the preserve rule compared against the immutable settings() snapshot, so from
+        a 3440x1440 boot the plain 1440 class was unreachable (vers resurrected the boot width).
+        The exact width's survival across a browse is valeur_changee's job now."""
+        menu = os.path.join(build.RUNTIME, "os", "menu.cpp")
+        with open(menu, encoding="utf-8") as f:
+            src = f.read()
+        body = function_body(src, "void vers")
+        self.assertTrue(body, "vers body not found")
+        self.assertIn("s.resolution = kResolutions[c.resolution];", body,
+                      "vers writes the plain height class unconditionally")
+        self.assertIn("s.resolution_w = 0;", body,
+                      "vers clears the exact width unconditionally")
+        self.assertNotIn("!= s.resolution)", body,
+                         "the settings()-comparison preserve rule is gone (immutable snapshot bug)")
 
 
 if __name__ == "__main__":

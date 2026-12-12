@@ -1,0 +1,25 @@
+contrarian review round 1 of 8: the design and assumptions for the exact-resolution feature.
+attack everything. your job is to find where this is wrong, not to agree.
+
+context: SpaceAnimalsRecomp macOS port, worktree you are sitting in. owner asked: "make the UHD resolutions an option, so i can still run the default ones in my monitor" then "make it more intelligent such that the exact resolution is used so we avoid oversampling". the F1 menu already has a resolution row (auto/720/1080/1440/2160p-4K).
+
+read these first:
+docs/plans/2026-12-11-exact-resolution-design.md (the design)
+recomp/runtime/os/hle_gfx.cpp lines 76-130 (current display_mode/wide_display/vi_max_resolution)
+recomp/runtime/os/menu.cpp lines 287-316 and 482-495 (menu rows)
+
+my assumptions to attack, one verdict each:
+1. the user means: never render more pixels than the panel shows. alternative readings exist (they want supersampling but exact, or they want in-game resolution list entries). i committed to the cap reading because "avoid oversampling" is explicit.
+2. fit-inside uniform scale (shape preserved) beats per-component clamp. a 16:9 2160p pick on a 43:18 panel becomes 2560x1440 letterboxed, not stretched to 3440x1440.
+3. auto+auto should use the exact native grid on aspects >= 16:9. on the owner's 3440x1440 this equals today's table result, so zero regression there, but on a 3840x1600 panel it changes behavior (1440-table today vs 1600 exact after).
+4. taller-than-16:9 screens (16:10, 3:2) keep the old table path because the camera only does Hor+. acceptable deferral?
+5. the wide predicate must become shape-based (w/h > 16/9 + 0.01) instead of width-vs-table-width, because a fit-capped 2560x1440 no longer equals the mode table width. claim: both predicates agree on every input possible before this feature, so no behavior change for existing cases. verify that claim against the actual pre-feature input space.
+6. even-rounding after scaling causes at most 1px shape error. acceptable?
+7. escape hatch resolution_oversample ini/env only, default false, no menu row. is a hidden hatch the right call vs no hatch at all?
+8. WxH exact syntax ini-only, dims bounded 240..8192, menu stays height-class. menu save round-trips WxH through settings_lignes emitting "WxH". vers() clears the width only when the menu height pick actually changes the height.
+9. the whole premise that oversampling happens: borderless fullscreen on macOS with a 5160x2160 swapchain image on a 3440x1440 panel really does downscale, and this is really wasteful in a way the user can perceive (perf cost ~2.2x pixels). anything wrong with that premise?
+10. vi_max_resolution narrow path stays as-is: engine min-clamps per component, harmless for fit sizes. any case where returning the mode index after capping misleads the engine?
+
+also hunt: what did i not think of? interactions with render_scale, native_resolution=false, DLSS/FSR upscale paths, the 2293x960 windowed case, HiDPI points vs pixels, multi-monitor, display hotplug at runtime (static cache), the game reading back vi_max_resolution failure differently, engine assumptions about even heights.
+
+read-only. do not touch the repo. write the full review to phase1-review.md in the cwd, reply with just the numbered verdicts and anything i missed.

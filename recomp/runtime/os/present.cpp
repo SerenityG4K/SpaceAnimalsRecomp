@@ -256,6 +256,18 @@ void gfx_screen_size(int* w, int* h) {
     *w = (int)lround(GetSystemMetrics(SM_CXSCREEN) / k);
     *h = (int)lround(GetSystemMetrics(SM_CYSCREEN) / k);
 }
+void gfx_screen_pixels(int* w, int* h) {
+    // pixels réels (compatible DPI, host_main.cpp) : grille de présentation du plafond de résolution
+    *w = GetSystemMetrics(SM_CXSCREEN);
+    *h = GetSystemMetrics(SM_CYSCREEN);
+}
+float gfx_screen_density() {
+    // densité de la grille : l'échelle de Windows (RECOMP_DPI l'outrepasse pour les essais). À 100 %
+    // elle vaut 1 (l'auto+auto exact s'applique) ; à 150/200 % l'auto+auto reste conservateur, comme
+    // le veut DEV-NOTES 2026-11-12 (les tailles du jeu sont déjà en pixels réels : la grille, elle,
+    // ne change pas).
+    return (float)echelle_ecran();
+}
 
 void gfx_count_frame(uint64_t frame) {
     using namespace std::chrono;
@@ -530,6 +542,50 @@ std::atomic<float> g_souris_x{0}, g_souris_y{0};   // curseur dans la fenêtre, 
 std::mutex g_noms_lk;
 std::vector<std::pair<unsigned, std::string>> g_noms_touches;   // scancode PC → nom sur le clavier du joueur
 
+// Écran principal, mesuré UNE FOIS par le fil principal juste après l'initialisation vidéo (SDL : les appels
+// d'affichage ne sont pas sûrs hors de ce fil ; hle_gfx.cpp les lit depuis le fil invité). Points (réglage auto
+// conservateur, cf. DEV-NOTES 2026-11-12), pixels réels (grille de présentation : plafond de résolution) et
+// densité (> 1 : Retina ou mode mis à l'échelle, l'auto+auto exact n'y s'applique pas).
+int g_ecran_px_w = 0, g_ecran_px_h = 0, g_ecran_pt_w = 0, g_ecran_pt_h = 0;
+float g_ecran_densite = 1.0f;
+void mesurer_ecran() {
+    // tout est calculé en variables locales, publié UNE FOIS à la fin : un lecteur réveillé par g_cv
+    // (l'ordre d'appel garantit que personne n'est réveillé avant la fin de cette fonction) ne peut pas
+    // voir un état à moitié écrit.
+    int px_w = 1920, px_h = 1080, pt_w = 1920, pt_h = 1080;
+    float densite = 1.0f;
+    bool mesure_fiable = true;
+    const SDL_DisplayID d = SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
+    if (!m || m->w <= 0 || m->h <= 0) {
+        mesure_fiable = false;   // repli 1920x1080, densité inconnue : le réglage auto+auto reste conservateur
+    } else {
+        // densité de la grille : pixel_density du mode (X11 la laisse à 1 et met la mise à l'échelle dans
+        // le content scale ; Windows la met dans echelle_ecran : la branche _WIN32 ci-dessus) ; le maximum
+        // des deux ferme les deux trous. Une lecture cassée (<= 0.5) n'autorise pas l'auto+auto exact :
+        // la grille vaut le mode brut, la densité est traitée comme inconnue.
+        const bool dens_ok = m->pixel_density > 0.5f;
+        const float dens = dens_ok ? m->pixel_density : 1.0f;
+        px_w = (int)lround((double)m->w * dens);
+        px_h = (int)lround((double)m->h * dens);
+        float k = SDL_GetDisplayContentScale(d);
+        if (!(k >= 0.5f)) k = 1.0f;
+        if (const char* e = getenv("RECOMP_DPI")) {
+            const float dpi = (float)atoi(e) / 96.0f;
+            if (dpi >= 0.5f) k = dpi;   // RECOMP_DPI = 0 ou absurde : garde l'échelle réelle (pas de division par zéro)
+        }
+        pt_w = (int)lround((double)px_w / k);
+        pt_h = (int)lround((double)px_h / k);
+        // la densité fait la porte de l'auto+auto exact (hle_gfx.cpp) : RECOMP_DPI simulé ou écran X11 mis
+        // à l'échelle comptent comme un écran Retina, l'essai de DEV-NOTES (RECOMP_DPI=144 -> 720p) tient.
+        densite = dens_ok ? std::max(dens, k) : 4.0f;
+        if (!dens_ok) mesure_fiable = false;
+    }
+    g_ecran_px_w = px_w, g_ecran_px_h = px_h, g_ecran_pt_w = pt_w, g_ecran_pt_h = pt_h, g_ecran_densite = densite;
+    HLOG("gfx", "primary display: %dx%d px (%.1fx density), %dx%d points%s", px_w, px_h, (double)densite, pt_w, pt_h,
+         mesure_fiable ? "" : " (measure failed: fallback 1920x1080, conservative auto)");
+}
+
 void reveiller() {
     if (!g_ev_reveil) return;
     SDL_Event e{};
@@ -641,6 +697,10 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
     SDL_SetHint(SDL_HINT_APP_ID, g_icone_jeu ? "spaceanimalsrecomp-game" : "spaceanimalsrecomp");
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
     const bool ok = SDL_InitSubSystem(SDL_INIT_VIDEO) && SDL_Vulkan_LoadLibrary(nullptr);
+    // l'écran est mesuré AVANT de réveiller les lecteurs (g_video/g_cv) : le verrou pris juste après
+    // publie l'écriture des globales, et personne ne peut lire un état à moitié mesuré. Mesurer après
+    // le réveil laissait un lecteur franchir g_cv.wait et cacher pour toujours le repli 1920x1080.
+    if (ok) mesurer_ecran();   // fil principal, dès la vidéo prête : les getters ne touchent plus SDL
     {
         std::lock_guard<std::mutex> lk(g_lk);
         g_video = ok;
@@ -793,21 +853,34 @@ void gfx_status(const char* text) {
 }
 
 void gfx_screen_size(int* w, int* h) {
+    // points, mesuré une fois par le fil principal (mesurer_ecran) ; RECOMP_DPI y est déjà appliqué
     *w = 1920, *h = 1080;
     {
         std::unique_lock<std::mutex> lk(g_lk);
         g_cv.wait(lk, [] { return g_video || g_video_echec; });
         if (!g_video) return;
     }
-    // en points (pixels ÷ mise à l'échelle de l'écran), comme sous Windows
-    const SDL_DisplayID d = SDL_GetPrimaryDisplay();
-    const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
-    if (!m) return;
-    float k = SDL_GetDisplayContentScale(d);
-    if (!(k >= 0.5f)) k = 1.0f;
-    if (const char* e = getenv("RECOMP_DPI")) k = (float)atoi(e) / 96.0f;
-    *w = (int)lround(m->w * m->pixel_density / k);
-    *h = (int)lround(m->h * m->pixel_density / k);
+    if (g_ecran_pt_w > 0 && g_ecran_pt_h > 0) *w = g_ecran_pt_w, *h = g_ecran_pt_h;
+}
+void gfx_screen_pixels(int* w, int* h) {
+    // pixels réels du bureau (grille de présentation), mesuré une fois par le fil principal
+    *w = 1920, *h = 1080;
+    {
+        std::unique_lock<std::mutex> lk(g_lk);
+        g_cv.wait(lk, [] { return g_video || g_video_echec; });
+        if (!g_video) return;
+    }
+    if (g_ecran_px_w > 0 && g_ecran_px_h > 0) *w = g_ecran_px_w, *h = g_ecran_px_h;
+}
+float gfx_screen_density() {
+    // densité de la grille de présentation : 1 = écran simple, > 1 = Retina ou mode mis à l'échelle
+    // (l'auto+auto exact ne s'applique qu'à densité 1, où la grille EST l'écran physique)
+    {
+        std::unique_lock<std::mutex> lk(g_lk);
+        g_cv.wait(lk, [] { return g_video || g_video_echec; });
+        if (!g_video) return 1.0f;
+    }
+    return g_ecran_densite > 0.5f ? g_ecran_densite : 1.0f;
 }
 
 void gfx_count_frame(uint64_t frame) {

@@ -26,9 +26,15 @@ void gfx_status(const char* text);                     // état affiché dans le
 void gfx_count_frame(uint64_t frame);
 // écran virtuel (hle_gfx.cpp) : période de vblank en ticks du compteur invité (31,25 MHz), image affichée à un vblank
 uint64_t vi_vblank_period();
-void gfx_screen_size(int* w, int* h);   // résolution de l'écran principal de l'hôte
-// Écran virtuel annoncé au jeu (hle_gfx.cpp) : hauteur du mode (réglage resolution), largeur selon le format
-// (réglage aspect_ratio). Rend vrai s'il est plus large que 16:9.
+// Écran principal de l'hôte, mesuré une fois (fil principal, dès la vidéo prête ; present.cpp) :
+// points (pixels ÷ mise à l'échelle, RECOMP_DPI l'outrepasse : essais, réglage auto conservateur),
+// pixels réels du bureau (grille de présentation du plafond de résolution) et densité (1 : grille
+// native ; > 1 : Retina/mode mis à l'échelle, « exact » ambigu, l'auto+auto reste conservateur).
+void gfx_screen_size(int* w, int* h);
+void gfx_screen_pixels(int* w, int* h);
+float gfx_screen_density();
+// Écran virtuel annoncé au jeu (hle_gfx.cpp) : taille finale du réglage resolution et du format,
+// après le plafond et l'alignement. Rend vrai s'il est plus large que 16:9.
 bool gfx_virtual_display(int* w, int* h);
 void vi_frame_displayed(uint64_t frame, uint64_t queued_tick, uint64_t shown_tick);                  // compteur img/s quand Vulkan présente
 

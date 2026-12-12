@@ -61,8 +61,18 @@ const Texte TEXTES[] = {
      "Borderless full screen, pixel for pixel, or a window. Alt+Enter and F11 toggle it too."},
     {"res", "Résolution", "Resolution"},
     {"res_auto", "Auto (écran)", "Auto (screen)"},
-    {"res_aide", "Taille de l'image que le jeu dessine. Auto : celle de votre écran.",
-     "Size of the picture the game draws. Auto: your screen's."},
+    {"res_aide",
+     "Taille de l'image que le jeu dessine. Auto : celle de votre écran. Un choix plus grand que l'écran est réduit "
+     "pour y tenir, sans déformation. Une taille exacte « largeur x hauteur » peut être écrite dans recomp.ini "
+     "(resolution = 3440x1440) ; elle vaut au prochain lancement et n'apparaît ici que par sa classe la plus proche. "
+     "Parcourir la ligne sans changer de classe la garde ; choisir une autre classe l'écrit en classe seule et la "
+     "largeur exacte disparaît. Pendant qu'une taille exacte est posée, la ligne Format n'élargit pas l'image : la "
+     "taille porte son propre format.",
+     "Size of the picture the game draws. Auto: your screen's. A pick larger than the screen is reduced to fit it, "
+     "undistorted. An exact \"width x height\" size can be written in recomp.ini (resolution = 3440x1440); it "
+     "applies on the next launch and shows here only as its nearest class. Browsing the row without changing "
+     "class keeps it; picking another class writes the class alone and the exact width goes. While an exact size "
+     "is set, the Aspect row does not widen the image: the size carries its own shape."},
     {"aspect", "Format de l'image", "Aspect ratio"},
     {"aspect_aide",
      "Largeur de la vue pour sa hauteur. Plus large que 16:9 : on voit plus sur les côtés, sans déformation ; "
@@ -314,7 +324,9 @@ struct Choix {
 constexpr int kResolutions[] = {0, 720, 1080, 1440, 2160};
 constexpr int kCadences[] = {60, 90, 120, 144, 165};
 constexpr int kEchelles[] = {100, 85, 75, 67};
-Choix g_c, g_depart;
+Choix g_c, g_depart;   // g_depart : valeur au démarrage (badge « au prochain lancement ») ; jamais modifié
+Choix g_ecrit;         // valeur écrite sur disque : c'est à elle qu'une ligne se compare avant d'écrire
+                       // (une ligne ramenée à sa valeur de DÉMARRAGE au 2e passage doit être réécrite)
 std::vector<std::string> g_cartes;
 
 template <size_t N>
@@ -372,7 +384,15 @@ Choix choix_de(const Settings& s) {
 }
 void vers(const Choix& c, Settings& s) {
     s.borderless = c.plein_ecran != 0;
+    // 2026-12-11 : taille exacte. La classe de résolution est TOUJOURS écrite en clair (largeur exacte
+    // vidée) : settings() est le cliché du démarrage, « je ne touche pas la clé si la classe choisie
+    // égale celle du cliché » ressusciterait la largeur exacte du démarrage sur la hauteur nouvelle
+    // (3440x1440 -> 2160 -> 1440 réécrivait « 1440x3440 »). La protection du va-et-vient vit dans
+    // valeur_changee (comparaison à g_ecrit) : une ligne revenue à l'état écrit n'écrit rien, et une
+    // taille exacte « WxH » de même classe survit à un simple parcours (choix_de la cache en classe ;
+    // l'aide de la ligne Résolution le dit).
     s.resolution = kResolutions[c.resolution];
+    s.resolution_w = 0;
     s.refresh_rate = kCadences[c.hz];
     s.render_scale = kEchelles[c.echelle];
     s.aspect_x = c.aspect == 3 ? 0 : kAspectsX[std::clamp(c.aspect, 0, 2)];
@@ -424,6 +444,7 @@ std::string tx_fsr(int v) {
 }
 std::string tx_fsr_version(int v) { return v == 1 ? "FSR 3.1" : v == 2 ? "FSR 4" : T("auto"); }
 std::string tx_nettete(int v) { return v ? pourcent(v) : T("aucune"); }
+
 std::string tx_carte(int v) { return v >= 1 && v <= (int)g_cartes.size() ? g_cartes[v - 1] : T("carte_auto"); }
 std::string tx_vib(int v) { return v ? pourcent(v) : T("aucune"); }
 std::string tx_volume(int v) { return v ? pourcent(v) : T("muet"); }
@@ -595,6 +616,38 @@ bool defaut_clavier() {
     return !memcmp(d.keys, settings().keys, sizeof d.keys);
 }
 
+// La valeur de la ligne diffère-t-elle de ce qui est ÉCRIT sur disque ? (g_ecrit, mis à jour après chaque
+// écriture réussie ; pas g_depart, la valeur du démarrage : une ligne changée puis ramenée à sa valeur de
+// démarrage au 2e passage du menu doit être réécrite, sinon le fichier garde la 1re valeur pour toujours.
+// Une ligne revenue à son point de départ dans le MÊME passage n'écrit rien : un va-et-vient ne peut pas
+// écraser une taille exacte « WxH » ni un format écrit à la main dans recomp.ini.) Les lignes de
+// touches/boutons (groupes key_/pad_) sont écrites clés par clés : toujours « changées ».
+bool valeur_changee(const std::string& groupe) {
+    if (groupe == "key_" || groupe == "pad_") return true;
+    if (groupe == "resolution") return g_c.resolution != g_ecrit.resolution;
+    if (groupe == "refresh_rate") return g_c.hz != g_ecrit.hz;
+    if (groupe == "render_scale") return g_c.echelle != g_ecrit.echelle;
+    if (groupe == "aspect_ratio") return g_c.aspect != g_ecrit.aspect;
+    if (groupe == "fov") return g_c.fov != g_ecrit.fov;
+    if (groupe == "dlss") return g_c.dlss != g_ecrit.dlss;
+    if (groupe == "dlss_model") return g_c.dlss_modele != g_ecrit.dlss_modele;
+    if (groupe == "fsr") return g_c.fsr != g_ecrit.fsr;
+    if (groupe == "fsr_version") return g_c.fsr_version != g_ecrit.fsr_version;
+    if (groupe == "fsr_sharpness") return g_c.nettete != g_ecrit.nettete;
+    if (groupe == "gpu") return g_c.carte != g_ecrit.carte;
+    if (groupe == "window_mode") return g_c.plein_ecran != g_ecrit.plein_ecran;
+    if (groupe == "language") return g_c.langue != g_ecrit.langue;
+    if (groupe == "vibration") return g_c.vibration != g_ecrit.vibration;
+    if (groupe == "overlap_upload") return g_c.overlap != g_ecrit.overlap;
+    if (groupe == "fp16") return g_c.fp16 != g_ecrit.fp16;
+    if (groupe == "optimal_layouts") return g_c.optimal_layouts != g_ecrit.optimal_layouts;
+    if (groupe == "volumetric_fog") return g_c.brouillard != g_ecrit.brouillard;
+    if (groupe == "mouse_speed") return g_c.souris_vitesse != g_ecrit.souris_vitesse;
+    if (groupe == "show_fps") return g_c.fps != g_ecrit.fps;
+    if (groupe == "menu_size") return g_c.taille != g_ecrit.taille;
+    if (groupe == "frame_pacing") return g_c.cadence != g_ecrit.cadence;
+    return true;   // clé inconnue de la table : on l'écrit, comme avant
+}
 void enregistrer() {
     if (g_volume_change) {
         g_volume_change = false;
@@ -603,14 +656,22 @@ void enregistrer() {
     if (g_cles.empty()) return;
     Settings s = settings();
     vers(g_c, s);
+    // une ligne n'est écrite que si sa valeur diffère de ce qui est sur disque (valeur_changee/g_ecrit) ;
+    // un va-et-vient qui ramène une ligne à son point de départ n'écrit rien pour elle (une taille exacte
+    // « WxH » ou un format écrit à la main survit), une ligne revenue à sa valeur de DÉMARRAGE au 2e passage
+    // est réécrite (g_ecrit suit les écritures, g_depart ne bouge pas).
     std::vector<std::pair<std::string, std::string>> lignes;
     for (const auto& l : settings_lignes(s)) {
         const std::string groupe = l.first.compare(0, 4, "key_") == 0 ? "key_" : l.first.compare(0, 4, "pad_") == 0 ? "pad_" : l.first;
-        if (g_cles.count(groupe)) lignes.push_back(l);
+        if (g_cles.count(groupe) && valeur_changee(groupe)) lignes.push_back(l);
+    }
+    if (lignes.empty()) {   // rien de changé : pas d'écriture (ni le faux échec d'un appel vide)
+        g_cles.clear();
+        return;
     }
     const bool ok = settings_enregistrer(lignes);
     logf("menu", "%zu setting(s) %s %s", lignes.size(), ok ? "written to" : "could NOT be written to", settings().file.c_str());
-    if (ok) g_cles.clear();
+    if (ok) g_cles.clear(), g_ecrit = g_c;   // l'état écrit suit ce qui vient d'aller sur disque
 }
 
 void ouvrir() {
@@ -896,6 +957,7 @@ void init() {
     g_c = choix_de(settings());
     g_c.volume = audio_out::volume();
     g_depart = g_c;
+    g_ecrit = g_c;   // au démarrage, le disque dit ce que dit le démarrage
     lignes_init();
     g_t0 = std::chrono::steady_clock::now();
     logf("menu", "in-game menu ready (F1, Insert, or the controller's centre button / Back + Start), %zu graphics card(s) listed",

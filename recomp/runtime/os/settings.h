@@ -4,9 +4,10 @@
 //   1. valeurs par défaut ;
 //   2. recomp.ini à côté de l'exécutable (ou --config <fichier>) ; créé avec les valeurs par défaut
 //      s'il n'existe pas ;
-//   3. variables d'environnement RECOMP_REFRESH, RECOMP_RESOLUTION, RECOMP_NATIVE_RES, RECOMP_WINDOW,
-//      RECOMP_LANGUAGE, RECOMP_ASPECT (développement) ;
-//   4. options --refresh <Hz>, --resolution <auto|720|1080|1440|2160>, --native-res <0|1>, --window, --language.
+//   3. variables d'environnement RECOMP_REFRESH, RECOMP_RESOLUTION (classe ou « largeur x hauteur »),
+//      RECOMP_NATIVE_RES, RECOMP_WINDOW, RECOMP_LANGUAGE, RECOMP_ASPECT, RECOMP_RESOLUTION_OVERSAMPLE
+//      (développement) ;
+//   4. options --refresh <Hz>, --resolution <auto|720|1080|1440|2160|WxH>, --native-res <0|1>, --window, --language.
 // Les réglages sont lus une fois au lancement : un changement s'applique au lancement suivant. Sauf ceux que le menu en
 // jeu (menu.cpp, F1) change pendant la partie : fenêtre, vibrations, touches du clavier, boutons de la manette, netteté
 // du FSR, compteur d'images, taille du menu (settings_vivants) ; il écrit aussi les autres dans recomp.ini, pour le
@@ -21,7 +22,15 @@ namespace hos {
 
 struct Settings {
     int refresh_rate = 60;           // Hz de l'écran virtuel : 60, 90 ou 120 (30 à 240 acceptés)
-    int resolution = 0;              // 0 = auto (d'après l'écran de l'hôte), sinon 720 / 1080 / 1440 / 2160
+    int resolution = 0;              // 0 = auto (d'après l'écran de l'hôte), sinon 720 / 1080 / 1440 / 2160, ou la
+                                     // hauteur d'une taille exacte « largeur x hauteur » (3440x1440) avec resolution_w
+    int resolution_w = 0;             // largeur d'une résolution exacte (0 = classe de hauteur, la largeur suit le
+                                     // format) ; bornée 360..7680, ratio de 16:9 à 4:1 (analyse dans settings.cpp)
+    // true : l'image peut dépasser la grille de pixels de l'écran (surexéchantillonnage, comportement d'avant le
+    // plafond) ; false par défaut : la taille demandée est réduite pour tenir dans l'écran. Trappe de secours sans
+    // ligne de menu ni modèle ini : variable d'environnement RECOMP_RESOLUTION_OVERSAMPLE ou clé écrite à la main
+    // dans recomp.ini (le menu ne réécrit que ses clés : elle survit à chaque sauvegarde F1).
+    bool resolution_oversample = false;
     bool native_resolution = true;   // rendu interne à la résolution de sortie (sinon 50 % + agrandissement)
     // Échelle du rendu 3D en % de la résolution de sortie (67 à 100) : le moteur rend plus petit, fait son
     // anticrénelage temporel à cette taille, puis agrandit l'image (upsample.frag, bilinéaire). native_resolution =

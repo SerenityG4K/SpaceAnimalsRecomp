@@ -73,50 +73,130 @@ void vi_get_native_window(CPUState* ctx) {
     *P<uint64_t>(A(0)) = (uint64_t)g_native_window;
     R(ctx, 0);
 }
-// Résolution d'affichage émulée : RECOMP_RESOLUTION = 720 | 1080 (défaut) | 1440 | 2160.
+// Résolution d'affichage émulée : RECOMP_RESOLUTION = 720 | 1080 (défaut) | 1440 | 2160 | auto.
 // Index = valeur de nn::vi::BufferMaxResolution (table du moteur : 720p, 1080p, 1440p, 2160p).
+// auto : classe de hauteur d'après les POINTS de l'écran principal (choix conservateur voulu,
+// DEV-NOTES 2026-11-12 : un écran Retina ou mis à l'échelle ne rend pas 4 fois plus de pixels
+// par défaut) ; le plafond, lui, mesure toujours la grille de présentation en pixels réels.
 const uint32_t kDisplayW[4] = {1280, 1920, 2560, 3840}, kDisplayH[4] = {720, 1080, 1440, 2160};
 int display_mode() {
     static int m = [] {
-        int v = settings().resolution;   // recomp.ini : resolution (0 = auto)
-        if (v <= 0) {   // auto : plus grand mode qui tient dans l'écran principal de l'hôte
+        int v = settings().resolution;   // recomp.ini : resolution (0 = auto, ou hauteur d'une taille exacte)
+        if (v <= 0) {   // auto : plus grand mode qui tient dans l'écran principal de l'hôte (en points)
             int sw = 0, sh = 0;
             gfx_screen_size(&sw, &sh);
             v = sw >= 3840 && sh >= 2160 ? 2160 : sw >= 2560 && sh >= 1440 ? 1440 : sw >= 1920 && sh >= 1080 ? 1080 : 720;
         }
         int mode = v >= 2160 ? 3 : v >= 1440 ? 2 : v >= 1080 ? 1 : 0;
-        HLOG("gfx", "virtual display: %ux%u at %d Hz", kDisplayW[mode], kDisplayH[mode], settings().refresh_rate);
+        HLOG("gfx", "display table mode: %ux%u at %d Hz", kDisplayW[mode], kDisplayH[mode], settings().refresh_rate);
         return mode;
     }();
     return m;
 }
 
-// Format de l'image (réglage aspect_ratio, 2026-11-19). Le moteur prend la taille de l'écran (ListDisplays) comme
-// taille de sa swapchain, ramenée à la résolution maximale du mode (QueryDisplayBufferMaxResolution, table 16:9 :
-// 1280 × 720 … 3840 × 2160, composante par composante ; « requested_swapchain_dim_changed », vgame.out.c). Plus large
-// que 16:9 : l'écran virtuel a la hauteur du mode et la largeur du format (5120 × 1440 en 32:9), vi_max_resolution
-// ne répond plus (pas de réduction) et recomp_cvars (svc_fs.cpp) donne le format à la caméra (render.aspect_ratio_x
-// / _y). Le moteur recrée alors lui-même ses textures de fenêtre (3840 × 2160 au départ) à la taille de l'écran
-// virtuel, et son interface reste en 16:9 au centre.
+// Format de l'image (réglage aspect_ratio, 2026-11-19) et plafond de résolution (2026-12-11,
+// docs/plans/2026-12-11-exact-resolution-design.md). Le moteur prend la taille de l'écran (ListDisplays)
+// comme taille de sa swapchain, ramenée à la résolution maximale du mode (QueryDisplayBufferMaxResolution,
+// table 16:9 : 1280 × 720 … 3840 × 2160). Plus large que 16:9, recomp_cvars (svc_fs.cpp) donne le format à la
+// caméra (render.aspect_ratio_x/_y) et l'interface reste en 16:9 au centre.
+//
+// Taille demandée S0 : exacte « WxH » (réglage resolution, bornée à l'analyse), ou la hauteur du mode
+// élargie par le format. Le plafond réduit ensuite S0 pour tenir dans la grille de présentation de
+// l'écran principal (gfx_screen_pixels : la swapchain est créée à la taille de la fenêtre, une image
+// plus grande serait rétrécie par la présentation : du gaspillage, pas de la netteté). Échelle
+// uniforme, en entiers (produits croisés int64 : un double peut perdre 4 pixels d'un coup, le test
+// 2240 × 960 du verify le prouve). Chaque dimension finit alignée sur 4 (les demi-résolutions du
+// moteur restent paires) ; jamais au-dessus de la grille.
+//
+// auto + auto (résolution et format) : à densité 1, la grille de présentation EST l'écran physique,
+// l'écran virtuel la prend exactement (ou, sur un écran plus haut que 16:9, un cadre 16:9 pleine
+// largeur, net au pixel près). À densité > 1 (Retina ou mode mis à l'échelle), le réglage auto reste
+// le choix conservateur d'avant (classe de hauteur d'après les points : DEV-NOTES 2026-11-12 : rendre
+// le jeu plus lourd après une mise à jour, sur les portables surtout, non).
+struct TailleEcran {
+    int w = 0, h = 0;
+    bool valide = false;   // grille exploitable (>= 16 chaque côté : tout plafond ou cadre garde >= 4)
+};
+static TailleEcran grille_presentation() {
+    TailleEcran n;
+    gfx_screen_pixels(&n.w, &n.h);
+    n.valide = n.w >= 16 && n.h >= 16;
+    return n;
+}
+static int aligne4(int64_t v) { return v > 0 ? (int)(v & ~3LL) : 0; }   // multiple de 4, jamais au-dessus
+// élargir seulement au-delà de 16:9 + 0,01 (l'hystérésis du préexistent) : 900*ax > 1609*ay en int64.
+// Un ratio à peine sous le seuil (1366:768, 1787:1000) ne touche pas la largeur du mode : sans lui, la
+// largeur glissait d'un pixel et le plafond la rattrapait en rognant la HAUTEUR (4 lignes noires).
+static bool depasse_16_9(int64_t ax, int64_t ay) { return ax * 900 > ay * 1609; }
 bool wide_display(int* w, int* h) {
     static const std::pair<int, int> wh = [] {
-        const int mode = display_mode();
-        const int dh = (int)kDisplayH[mode];
-        double r = settings().aspect_y ? (double)settings().aspect_x / settings().aspect_y : 0;
-        if (r <= 0) {   // auto : format de l'écran du PC
-            int sw = 0, sh = 0;
-            gfx_screen_size(&sw, &sh);
-            r = sw > 0 && sh > 0 ? (double)sw / sh : 16.0 / 9;
-            if (r > 4.0) r = 4.0;   // comme parse_ratio : format automatique borné à 4:1 (pas de débordement)
+        const Settings& s = settings();
+        const TailleEcran n = grille_presentation();
+        int64_t sw = 0, sh = 0;   // taille demandée, en entiers dès le départ
+        const bool auto_res = s.resolution <= 0, auto_fmt = !s.aspect_x && !s.aspect_y;
+        const char* provenance = "table mode";
+        if (s.resolution_w > 0) {   // taille exacte « WxH » : le format n'élargit pas, la taille porte le sien
+            sw = s.resolution_w;
+            sh = s.resolution;
+            provenance = "exact WxH";
+        } else if (auto_res && auto_fmt && gfx_screen_density() <= 1.0f && n.valide &&
+                   (int64_t)n.w <= (int64_t)4 * n.h) {
+            // auto + auto à densité 1, dans 16:9..4:1 (native) : la grille exacte, ou un cadre 16:9
+            // pleine largeur si l'écran est plus haut (la présentation letterboxe sans déformer :
+            // vk_render.cpp, bandes noires centrées). Un écran étendu au-delà de 4:1 passe dessous,
+            // dans le chemin de table clampé à 4:1. À densité > 1 (Retina, mode mis à l'échelle,
+            // RECOMP_DPI simulé) : non, le choix conservateur d'avant (DEV-NOTES 2026-11-12).
+            if ((int64_t)n.w * 9 >= (int64_t)n.h * 16) {
+                sw = n.w, sh = n.h;
+            } else {
+                sw = n.w;
+                sh = (int64_t)n.w * 9 / 16;
+            }
+            provenance = "exact";
+        } else {
+            const int mode = display_mode();
+            sh = (int64_t)kDisplayH[mode];
+            // format demandé : explicite, sinon celui de l'écran en PIXELS (les points sont arrondis :
+            // à 133 % le ratio glisse ; n est déjà chargée). Plus étroit que 16:9 : la largeur du mode
+            // est gardée (la vue ne se rétrécit pas : le moteur n'a que Hor+).
+            int64_t ax = 16, ay = 9;
+            if (!auto_fmt) {
+                ax = s.aspect_x;
+                ay = s.aspect_y;
+            } else if (n.w > 0 && n.h > 0) {
+                ax = n.w;
+                ay = n.h;
+            }
+            if (ax > 4 * ay) ax = 4 * ay;   // comme parse_ratio : 4:1 au plus (débordement, écrans étendus)
+            int64_t dw = (int64_t)kDisplayW[mode];
+            const int64_t aw = (int64_t)ax * sh / ay;   // largeur du format pour cette hauteur
+            if (depasse_16_9(ax, ay) && aw > dw) dw = aw;   // seulement élargir, hystérésis comprise
+            sw = dw;
         }
-        int dw = (int)kDisplayW[mode];
-        if (r > 16.0 / 9 + 0.01) dw = (int)lround(dh * r / 2) * 2;   // largeur paire
-        if (dw != (int)kDisplayW[mode]) HLOG("gfx", "virtual display widened: %dx%d (aspect ratio %.3f)", dw, dh, (double)dw / dh);
-        return std::make_pair(dw, dh);
+        char capde[48] = "";   // trace « (capped from AxB) » de la ligne finale
+        if (!s.resolution_oversample && n.valide && (sw > n.w || sh > n.h)) {
+            // réduction pour tenir : échelle uniforme en produits croisés, la forme est gardée.
+            // La provenance d'ORIGINE est gardée (« table mode », « exact WxH ») : la trace dit
+            // « capped » une seule fois, la ligne finale ne se répète pas.
+            char depuis[32];
+            snprintf(depuis, sizeof depuis, "%lldx%lld", (long long)sw, (long long)sh);
+            const int64_t s0w = sw, s0h = sh;
+            if ((int64_t)n.w * s0h <= (int64_t)n.h * s0w) sw = n.w, sh = (int64_t)n.w * s0h / s0w;
+            else sw = (int64_t)n.h * s0w / s0h, sh = n.h;
+            // une seule ligne à la fin, après l'alignement : taille vraie et d'où elle vient
+            snprintf(capde, sizeof capde, " (capped from %s)", depuis);
+        }
+        // alignement sur 4, toujours (même exact : 1366 -> 1364 ; <= 3 pixels de bord noir, net au pixel près)
+        sw = aligne4(sw);
+        sh = aligne4(sh);
+        const bool elargi = (double)sw / (double)sh > 16.0 / 9 + 0.01;   // format à la caméra (Hor+)
+        HLOG("gfx", "virtual display: %dx%d (%s%s%s)", (int)sw, (int)sh, provenance, capde,
+             elargi ? ", wider than 16:9" : "");
+        return std::make_pair((int)sw, (int)sh);
     }();
     if (w) *w = wh.first;
     if (h) *h = wh.second;
-    return wh.first != (int)kDisplayW[display_mode()];
+    return (double)wh.first / (double)wh.second > 16.0 / 9 + 0.01;   // la forme finale, pas la largeur du mode
 }
 
 void vi_list_displays(CPUState* ctx) {   // DisplayInfo (0x60 o) : nom[0x40], bool limite, i64 nb calques, i64 l, i64 h
@@ -218,12 +298,19 @@ void vi_refresh_rate(CPUState* ctx) {   // nn::vi::RefreshRate : u32 en Hz (le m
     R(ctx, 0);
 }
 void vi_max_resolution(CPUState* ctx) {   // nn::vi::BufferMaxResolution : énumération u32 (0..3)
-    if (wide_display(nullptr, nullptr)) {   // écran plus large que 16:9 : pas de résolution maximale 16:9 (échec,
-        R(ctx, 0xC72);                      // le moteur garde la taille de l'écran ; 0xC72 : vi, non pris en charge)
-        return;
-    }
-    if (A(0)) *P<uint32_t>(A(0)) = (uint32_t)display_mode();
-    R(ctx, 0);
+    // 2026-12-11 : ne répond le mode m que si la taille virtuelle EST l'entrée m de la table (le plafond est
+    // alors l'identité). Toute autre taille (réduite, exacte hors table, élargie) : 0xC72 (vi, non pris en
+    // charge) ; le moteur garde la taille de l'écran (ListDisplays), documenté et éprouvé en production
+    // depuis le 2026-12-10 pour les tailles élargies, même mécanisme pour les autres.
+    int w = 0, h = 0;
+    wide_display(&w, &h);
+    for (int m = 0; m < 4; m++)
+        if (w == (int)kDisplayW[m] && h == (int)kDisplayH[m]) {
+            if (A(0)) *P<uint32_t>(A(0)) = (uint32_t)m;
+            R(ctx, 0);
+            return;
+        }
+    R(ctx, 0xC72);
 }
 
 // ================================================================ NVN : registre des fonctions
@@ -573,9 +660,13 @@ NVN(nvnWindowInitialize) {   // (window, builder)
     w.active = (int32_t)b.tex.size();
     if (!b.tex.empty()) {
         Tex& t = g_tex[b.tex[0]];
+        // 2026-12-11 : la fenêtre hôte prend TOUJOURS la taille virtuelle finale (l'ancien chemin
+        // étroit ouvait la taille de la texture initiale du moteur, 3840 × 2160, plus grande que
+        // l'écran virtuel plafonné). La garde couvre une taille dégénérée (jamais produite : la
+        // grille de présentation a un repli, défense quand même).
         int vw = 0, vh = 0;
-        if (wide_display(&vw, &vh)) gfx_open_window(vw, vh);   // fenêtre hôte au format de l'écran virtuel
-        else gfx_open_window(t.b.w > 1 ? t.b.w : 1280, t.b.h > 1 ? t.b.h : 720);
+        wide_display(&vw, &vh);
+        gfx_open_window(vw > 1 ? vw : 1280, vh > 1 ? vh : 720);
         HLOG("nvn", "nvnWindowInitialize: %zu textures %dx%d (format %u)", b.tex.size(), t.b.w, t.b.h, t.b.format);
     }
     R(ctx, 1);

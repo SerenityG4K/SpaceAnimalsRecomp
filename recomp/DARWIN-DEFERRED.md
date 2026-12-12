@@ -329,6 +329,30 @@ long-tail limitations (§9) are ratified, not regressions.
   separate bank-3 projection constants at non-native FOV. The 3440×1440 source filled the frame,
   but a 2293×960 window rounded the destination height to 959, leaving one black bottom row.
   Fullscreen fit and the remaining HUD centering checks are still open.
+- **Exact-resolution cap (2026-12-11, `docs/plans/2026-12-11-exact-resolution-design.md`):** the virtual
+  display is fit-capped to the host panel's backing-pixel grid (`gfx_screen_pixels`, snapshotted on the
+  main thread at video init, BEFORE the lock/notify that wakes guest-thread readers), so a pick larger
+  than the panel renders at most the panel size; deliberate supersampling stays available through
+  `resolution_oversample` (`RECOMP_RESOLUTION_OVERSAMPLE` or a hand-written ini key, which survives every
+  F1 menu save: the menu write path only rewrites its own keys). The density gate (auto+auto exact-fit
+  only at density 1.0) reads `max(pixel_density, content_scale)` and FAILS CLOSED: an unreadable or
+  garbage density reads as 4.0 (conservative table pick, logged) instead of enabling exact-fit on an
+  unknown grid; the Windows getter returns `echelle_ecran()` (DPI-aware, `RECOMP_DPI`-overridable) so a
+  150 % Windows display never takes the exact-fit path, and `RECOMP_DPI` drives both the points pick
+  and the density gate, keeping the DEV-NOTES 2026-11-12 contract (`RECOMP_DPI=144` -> conservative
+  720p). Deferred edges: the cap measures the PRIMARY display at launch, so a laptop-primary +
+  larger-external setup undersamples on the external (renders only the primary's grid; the hatch
+  is the only escape — an exact `WxH` is capped to the same primary grid); on Retina/scaled
+  displays (density > 1) the auto default stays the conservative points-based table pick, so
+  exact-fit auto applies only where the backing grid equals the physical panel (owner decision
+  2026-12-11); windowed mode presents with scaling because the window is smaller than the panel
+  (and the 2293×960 window rounds the destination height to 959, one black bottom row — separate
+  pre-existing bug; a capped 1440p windowed launch has the same class of 1px bar, deferred with
+  it); the Windows/Linux launcher parses `WxH` with `atoi` and corrupts the key on save (unused
+  on macOS); Ver+ camera support for genuinely taller-than-16:9 rendering is separate work
+  (taller panels do get an exact full-width 16:9 frame instead of a table snap, which needs no
+  camera change; a PORTRAIT panel floors that frame to 1080x604, which reads just over the wide
+  threshold — accepted, the letterboxed frame stays pixel-perfect).
 - **Opt-ins still default-OFF (ratified):** FP16 (`RECOMP_FP16`, precision tradeoff) and optimal
   attachment layouts (`RECOMP_OPTIMAL_LAYOUTS`, target-re-read feedback hazard) — see §9.
 - **Deliberate long-tail (§9):** Opus/GameChat voice silent, ~100-140 ms audio latency, mouse mode

@@ -37,7 +37,9 @@ const char* const kTemplate = R"(; Réglages de recomp_main.exe, lus à chaque l
 ; Le jeu se cale sur un écran virtuel à cette fréquence ; la simulation n'est pas accélérée.
 refresh_rate = 60
 
-; Résolution de sortie : auto (d'après l'écran principal), 720, 1080, 1440 ou 2160.
+; Résolution de sortie : auto (d'après l'écran principal), 720, 1080, 1440, 2160 ou une taille exacte
+; « largeur x hauteur » (3440x1440 ; de 360 à 7680, format de 16:9 à 4:1). Un choix plus grand que
+; l'écran est réduit pour y tenir (sans déformation).
 resolution = auto
 
 ; Rendu interne à la résolution de sortie (true),
@@ -298,19 +300,53 @@ bool parse_refresh(const std::string& v, int* out) {
     *out = (int)n;
     return true;
 }
-bool parse_resolution(const std::string& v0, int* out) {
+// Résolution : classe (auto, 720, 1080, 1440, 2160, « 1080p » toléré par parse_int) ou taille exacte
+// « largeur x hauteur » (3440x1440). Taille exacte : chiffres seulement (isdigit écarte signes et
+// espaces avant strtol), base 10 (les zéros de tête restent décimaux), errno surveillé (ERANGE :
+// chaînes géantes, débordements 32 bits), chaque dimension de 360 à 7680, ratio accepté de
+// 16:9 - 0,01 à 4:1 (l'hystérésis du plafond : 900*w >= 1591*h, w <= h*4 ; sans elle le moteur
+// rejette sa propre taille alignée 1364x768 ; plus étroit que 16:9, la caméra ne sait qu'élargir,
+// l'image serait écrasée). Une valeur avec un séparateur (x, ×, :) qui n'est pas un « WxH » valide
+// est refusée : parse_int prendrait le préfixe (« 1440×900 » -> 1440) et perdrait la moitié.
+bool parse_resolution(const std::string& v0, int* out, int* out_w) {
     std::string v = lower(trim(v0));
     if (v == "auto" || v == "0") {
         *out = 0;
+        if (out_w) *out_w = 0;
         return true;
     }
     if (v == "4k" || v == "uhd") {
         *out = 2160;
+        if (out_w) *out_w = 0;
+        return true;
+    }
+    if (v.find_first_of("x×:") != std::string::npos) {   // forme « WxH » (la classe seule n'a pas de séparateur)
+        const char* p = v.c_str();
+        int64_t n[2] = {0, 0};
+        int i = 0;
+        for (; i < 2; i++) {
+            if (!isdigit((unsigned char)*p)) return false;
+            errno = 0;
+            char* end = nullptr;
+            const long t = strtol(p, &end, 10);
+            if (end == p || errno == ERANGE || t < 360 || t > 7680) return false;
+            n[i] = t;
+            p = end;
+            if (i == 0) {
+                if (*p != 'x') return false;   // seul le « x » ASCII sépare ; « × » et « : » sont refusés
+                p++;
+            }
+        }
+        if (*p != '\0') return false;
+        if (n[0] * 900 < n[1] * 1591 || n[0] > n[1] * 4) return false;   // 16:9 - 0,01 .. 4:1 (int64)
+        *out = (int)n[1];
+        *out_w = (int)n[0];
         return true;
     }
     long n;
     if (!parse_int(v, &n) || (n != 720 && n != 1080 && n != 1440 && n != 2160)) return false;
     *out = (int)n;
+    if (out_w) *out_w = 0;
     return true;
 }
 // Ratio « largeur:hauteur » de aspect_ratio (21:9, 43:18…), strict : des chiffres seulement (ni signe ni espace,
@@ -377,13 +413,22 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         if (parse_refresh(v, &r)) g_settings.refresh_rate = r, g_src[0] = src;
         else HLOG("cfg", "%s: refresh_rate = '%s' invalid (30 to 240 Hz): ignored", src, v.c_str());
     } else if (k == "resolution") {
-        int r;
-        if (parse_resolution(v, &r)) g_settings.resolution = r, g_src[1] = src;
-        else HLOG("cfg", "%s: resolution = '%s' invalid (auto, 720, 1080, 1440, 2160): ignored", src, v.c_str());
+        // analyse d'abord, commit ensuite : une valeur refusée garde la taille exacte en cours
+        int r = g_settings.resolution, w = 0;
+        if (parse_resolution(v, &r, &w)) {
+            g_settings.resolution = r, g_settings.resolution_w = w, g_src[1] = src;
+        } else {
+            HLOG("cfg", "%s: resolution = '%s' invalid (auto, 720, 1080, 1440, 2160 or WxH, 360 to 7680, "
+                 "near 16:9 to 4:1): ignored", src, v.c_str());
+        }
     } else if (k == "native_resolution") {
         bool b;
         if (parse_bool(v, &b)) g_settings.native_resolution = b, g_src[2] = src;
         else HLOG("cfg", "%s: native_resolution = '%s' invalid (true / false): ignored", src, v.c_str());
+    } else if (k == "resolution_oversample") {   // trappe de secours : env ou clé écrite à la main
+        bool b;
+        if (parse_bool(v, &b)) g_settings.resolution_oversample = b;
+        else HLOG("cfg", "%s: resolution_oversample = '%s' invalid (true / false): ignored", src, v.c_str());
     } else if (k == "render_scale") {
         const int e = atoi(v.c_str());
         if (e >= 50 && e <= 100) {
@@ -809,6 +854,7 @@ void settings_init(int argc, char** argv) {
     load_file(cfg, !explicit_cfg);
     if (const char* e = getenv("RECOMP_REFRESH")) apply("refresh_rate", e, "RECOMP_REFRESH");
     if (const char* e = getenv("RECOMP_RESOLUTION")) apply("resolution", e, "RECOMP_RESOLUTION");
+    if (const char* e = getenv("RECOMP_RESOLUTION_OVERSAMPLE")) apply("resolution_oversample", e, "RECOMP_RESOLUTION_OVERSAMPLE");
     if (const char* e = getenv("RECOMP_NATIVE_RES")) apply("native_resolution", e, "RECOMP_NATIVE_RES");
     if (const char* e = getenv("RECOMP_RENDER_SCALE")) apply("render_scale", e, "RECOMP_RENDER_SCALE");
     if (const char* e = getenv("RECOMP_ASPECT")) apply("aspect_ratio", e, "RECOMP_ASPECT");
@@ -853,11 +899,12 @@ void settings_init(int argc, char** argv) {
     // ancien « Comme la console » (50 %, scène 3D noire) : 67 %, l'échelle la plus basse qui s'affiche
     if (!g_settings.native_resolution && !g_echelle_donnee) g_settings.render_scale = 67;
     const Settings& s = g_settings;
-    char res[16];
+    char res[24];
     char echelle[24];
     if (s.render_scale >= 100) snprintf(echelle, sizeof echelle, "native");
     else snprintf(echelle, sizeof echelle, "%d %%", s.render_scale);
-    if (s.resolution) snprintf(res, sizeof res, "%d", s.resolution);
+    if (s.resolution_w) snprintf(res, sizeof res, "%dx%d", s.resolution_w, s.resolution);   // taille exacte
+    else if (s.resolution) snprintf(res, sizeof res, "%d", s.resolution);
     else snprintf(res, sizeof res, "auto");
     HLOG("cfg", "settings: %d Hz [%s], resolution %s [%s], internal rendering %s [%s], %s, language %s (%s), rumble %d %% (file %s)",
          s.refresh_rate, g_src[0], res, g_src[1], echelle, g_src[2],

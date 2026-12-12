@@ -132,3 +132,8 @@ horizontal view automatically.
 - Wider resolution = more pixels = GPU cost; verify 60 fps holds at 3440×1440 on M2 Pro.
 - The live FOV projection patch must not corrupt TAA/motion vectors (the VP matrix is also used for
   camera cuts / DLSS-FSR); verify no ghosting at cuts.
+
+## Follow-up (2026-12-11)
+
+- Exact-resolution cap: the virtual display no longer exceeds the host panel's native grid; a 2160p
+  pick on a smaller panel renders at most the panel size. See `2026-12-11-exact-resolution-design.md`.
