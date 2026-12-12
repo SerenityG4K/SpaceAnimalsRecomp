@@ -321,6 +321,7 @@ bool parse_resolution(const std::string& v0, int* out, int* out_w) {
         return true;
     }
     if (v.find_first_of("x×:") != std::string::npos) {   // forme « WxH » (la classe seule n'a pas de séparateur)
+        if (!out_w) return false;   // appelé pour une classe seule : une forme « WxH » n'est pas la sienne
         const char* p = v.c_str();
         int64_t n[2] = {0, 0};
         int i = 0;

@@ -607,11 +607,12 @@ class DarwinAspectFovSourceScanTest(unittest.TestCase):
         self.assertIn("ligne_de(l, k)", body, "rewrite matches only the key's own line")
 
     def test_menu_enregistrer_skips_rows_back_at_their_written_state(self):
-        """The revert-tap fix (review round 2), hardened round 3: a resolution line is written
-        only when the row differs from the WRITTEN state. Round 3 caught that comparing against
-        g_depart (session start) froze the second menu visit (boot 3440x1440 -> F1 2160 -> F1
-        1440 never wrote), and that an all-reverted close called settings_enregistrer with an
-        empty list (false failure log, g_cles leak)."""
+        """The revert-tap fix (review round 2), hardened rounds 3-4: a resolution line is written
+        only when the row differs from the WRITTEN state. Round 3 caught the g_depart comparison
+        (second-visit freeze) and the empty-list fake failure; round 4 caught that the blanket
+        `g_ecrit = g_c` also copied fields changed OUTSIDE the menu (Alt+Enter/F11 flip
+        plein_ecran live without touching g_cles), desyncing the written state from the ini so a
+        later genuine window_mode change looked 'already written' and was lost."""
         menu = os.path.join(build.RUNTIME, "os", "menu.cpp")
         with open(menu, encoding="utf-8") as f:
             src = f.read()
@@ -621,8 +622,16 @@ class DarwinAspectFovSourceScanTest(unittest.TestCase):
                       "enregistrer consults valeur_changee (code, not a comment)")
         self.assertIn("if (lignes.empty())", body,
                       "an empty line list returns before settings_enregistrer (no fake failure, no g_cles leak)")
-        self.assertIn("g_ecrit = g_c", body,
-                      "a successful write moves the written state (second-visit rewrites become visible)")
+        self.assertIn("sync_ecrit(groupe)", body,
+                      "a successful write moves the written state per WRITTEN line (second-visit rewrites "
+                      "become visible)")
+        self.assertNotIn("g_ecrit = g_c", body,
+                         "the blanket copy is gone: fields changed outside the menu (Alt+Enter/F11) must not "
+                         "be marked written")
+        sync = function_body(src, "void sync_ecrit")
+        self.assertTrue(sync, "sync_ecrit body not found")
+        self.assertIn('groupe == "window_mode") g_ecrit.plein_ecran = g_c.plein_ecran;', sync,
+                      "sync_ecrit knows the window_mode row (the live-toggled field)")
         changee = function_body(src, "bool valeur_changee")
         self.assertTrue(changee, "valeur_changee body not found")
         self.assertIn("g_ecrit.", changee,

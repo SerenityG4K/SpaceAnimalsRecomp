@@ -45,7 +45,10 @@ double g_fps = 0;
 double echelle_ecran() {
     static const double k = [] {
         UINT ppp = GetDpiForSystem();
-        if (const char* e = getenv("RECOMP_DPI")) ppp = (UINT)atoi(e);
+        if (const char* e = getenv("RECOMP_DPI")) {
+            const long v = atol(e);   // borné : atoi("-1") en UINT devenait 4294967295 (échelle absurde)
+            if (v >= 48 && v <= 9600) ppp = (UINT)v;
+        }
         return ppp >= 48 ? ppp / 96.0 : 1.0;
     }();
     return k;
@@ -553,12 +556,14 @@ void mesurer_ecran() {
     // (l'ordre d'appel garantit que personne n'est réveillé avant la fin de cette fonction) ne peut pas
     // voir un état à moitié écrit.
     int px_w = 1920, px_h = 1080, pt_w = 1920, pt_h = 1080;
-    float densite = 1.0f;
+    float densite = 4.0f;   // inconnue par défaut : l'auto+auto exact ne s'applique pas tant qu'on n'a pas mesuré
     bool mesure_fiable = true;
+    const char* cause = "";   // pourquoi le conservateur : la ligne finale dit la vérité, pas un repli fantôme
     const SDL_DisplayID d = SDL_GetPrimaryDisplay();
     const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
     if (!m || m->w <= 0 || m->h <= 0) {
-        mesure_fiable = false;   // repli 1920x1080, densité inconnue : le réglage auto+auto reste conservateur
+        mesure_fiable = false;   // repli 1920x1080, densité inconnue : l'auto+auto reste au choix de table
+        cause = " (measure failed: fallback 1920x1080, conservative auto)";
     } else {
         // densité de la grille : pixel_density du mode (X11 la laisse à 1 et met la mise à l'échelle dans
         // le content scale ; Windows la met dans echelle_ecran : la branche _WIN32 ci-dessus) ; le maximum
@@ -579,11 +584,14 @@ void mesurer_ecran() {
         // la densité fait la porte de l'auto+auto exact (hle_gfx.cpp) : RECOMP_DPI simulé ou écran X11 mis
         // à l'échelle comptent comme un écran Retina, l'essai de DEV-NOTES (RECOMP_DPI=144 -> 720p) tient.
         densite = dens_ok ? std::max(dens, k) : 4.0f;
-        if (!dens_ok) mesure_fiable = false;
+        if (!dens_ok) {
+            mesure_fiable = false;
+            cause = " (density unreadable: conservative auto, raw-mode grid)";
+        }
     }
     g_ecran_px_w = px_w, g_ecran_px_h = px_h, g_ecran_pt_w = pt_w, g_ecran_pt_h = pt_h, g_ecran_densite = densite;
     HLOG("gfx", "primary display: %dx%d px (%.1fx density), %dx%d points%s", px_w, px_h, (double)densite, pt_w, pt_h,
-         mesure_fiable ? "" : " (measure failed: fallback 1920x1080, conservative auto)");
+         cause);
 }
 
 void reveiller() {

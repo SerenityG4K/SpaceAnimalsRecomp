@@ -648,6 +648,36 @@ bool valeur_changee(const std::string& groupe) {
     if (groupe == "frame_pacing") return g_c.cadence != g_ecrit.cadence;
     return true;   // clé inconnue de la table : on l'écrit, comme avant
 }
+
+// Après une écriture réussie, l'état écrit ne suit QUE les lignes parties sur disque (révision 4 :
+// copier g_c entier copiait aussi les champs changés en direct sans passer par une ligne —
+// Alt+Entrée/F11 basculent plein_ecran hors du menu ; l'état écrit déraillait alors de l'ini et
+// un vrai changement de la ligne Fenêtre, plus tard, paraissait « déjà écrit » et se perdait).
+void sync_ecrit(const std::string& groupe) {
+    if (groupe == "resolution") g_ecrit.resolution = g_c.resolution;
+    else if (groupe == "refresh_rate") g_ecrit.hz = g_c.hz;
+    else if (groupe == "render_scale") g_ecrit.echelle = g_c.echelle;
+    else if (groupe == "aspect_ratio") g_ecrit.aspect = g_c.aspect;
+    else if (groupe == "fov") g_ecrit.fov = g_c.fov;
+    else if (groupe == "dlss") g_ecrit.dlss = g_c.dlss;
+    else if (groupe == "dlss_model") g_ecrit.dlss_modele = g_c.dlss_modele;
+    else if (groupe == "fsr") g_ecrit.fsr = g_c.fsr;
+    else if (groupe == "fsr_version") g_ecrit.fsr_version = g_c.fsr_version;
+    else if (groupe == "fsr_sharpness") g_ecrit.nettete = g_c.nettete;
+    else if (groupe == "gpu") g_ecrit.carte = g_c.carte;
+    else if (groupe == "window_mode") g_ecrit.plein_ecran = g_c.plein_ecran;
+    else if (groupe == "language") g_ecrit.langue = g_c.langue;
+    else if (groupe == "vibration") g_ecrit.vibration = g_c.vibration;
+    else if (groupe == "overlap_upload") g_ecrit.overlap = g_c.overlap;
+    else if (groupe == "fp16") g_ecrit.fp16 = g_c.fp16;
+    else if (groupe == "optimal_layouts") g_ecrit.optimal_layouts = g_c.optimal_layouts;
+    else if (groupe == "volumetric_fog") g_ecrit.brouillard = g_c.brouillard;
+    else if (groupe == "mouse_speed") g_ecrit.souris_vitesse = g_c.souris_vitesse;
+    else if (groupe == "show_fps") g_ecrit.fps = g_c.fps;
+    else if (groupe == "menu_size") g_ecrit.taille = g_c.taille;
+    else if (groupe == "frame_pacing") g_ecrit.cadence = g_c.cadence;
+    // touches/boutons (key_/pad_) : écrits clés par clés, pas d'état par ligne à suivre
+}
 void enregistrer() {
     if (g_volume_change) {
         g_volume_change = false;
@@ -671,7 +701,13 @@ void enregistrer() {
     }
     const bool ok = settings_enregistrer(lignes);
     logf("menu", "%zu setting(s) %s %s", lignes.size(), ok ? "written to" : "could NOT be written to", settings().file.c_str());
-    if (ok) g_cles.clear(), g_ecrit = g_c;   // l'état écrit suit ce qui vient d'aller sur disque
+    if (ok) {   // l'état écrit ne suit que les lignes parties sur disque (cf. sync_ecrit)
+        g_cles.clear();
+        for (const auto& l : lignes) {
+            const std::string groupe = l.first.compare(0, 4, "key_") == 0 ? "key_" : l.first.compare(0, 4, "pad_") == 0 ? "pad_" : l.first;
+            sync_ecrit(groupe);
+        }
+    }
 }
 
 void ouvrir() {

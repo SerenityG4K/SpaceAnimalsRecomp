@@ -460,6 +460,41 @@ class DarwinWideDisplayProbeTest(unittest.TestCase):
         got = self.run_probe(0, 0, 0, 3024, 1964, density=1.0)
         self.assert_case(got, 0, 3024, 1700, 0xC72)
 
+    # ---- round 4: behavioral probes for the round-3 hle_gfx fixes (scans alone were brittle) ----
+
+    def test_portrait_panel_fits_the_exact_16_9_frame_and_reads_just_wide(self):
+        # The documented accepted edge: 1080x1920 portrait, floor-4 frame 1080x604 reads
+        # 1.78808, just over the 1.78778 wide threshold, so the camera cvars engage. Still
+        # pixel-perfect and letterboxed; design doc Size selection step 2.
+        got = self.run_probe(0, 0, 0, 1080, 1920)
+        self.assert_case(got, 1, 1080, 604, 0xC72)
+
+    def test_ratio_merely_touching_16_9_at_1440p_does_not_widen(self):
+        # 1366:768 explicit at 1440p: aw (2561) beats dw (2560) by ONE pixel, but the ratio is
+        # inside the 16:9 + 0.01 hysteresis band, so no widening: the mode size stays and the
+        # table match survives. The pre-fix code widened to 2561 and floor-4 shaved the HEIGHT.
+        got = self.run_probe(1440, 1366, 768, 3440, 1440)
+        self.assert_case(got, 0, 2560, 1440, 0, mode=2)
+
+    def test_ratio_just_under_the_threshold_at_1080p_does_not_widen(self):
+        # 1787:1000 = 1.787, just under 1.7878: the old `aw > dw` widened to 1929 -> floor-4
+        # 1928x1080 (non-table, camera off). The hysteresis gate keeps the exact 1920x1080 mode.
+        got = self.run_probe(1080, 1787, 1000, 2560, 1440)
+        self.assert_case(got, 0, 1920, 1080, 0, mode=1)
+
+    def test_tiny_degenerate_grid_is_not_a_cap_reference(self):
+        # A 7x4 grid must not be a cap/exact-fit reference: the pre-fix floor (valide >= 4) let
+        # it through, the cap scaled 5120x1440 down to 7x1 and floor-4 produced a 4x0 window.
+        got = self.run_probe(1440, 32, 9, 7, 4)
+        self.assert_case(got, 1, 5120, 1440, 0xC72)
+
+    def test_density_150_percent_windows_shape_keeps_the_conservative_pick(self):
+        # The Windows 150% shape (density 1.5 via the Win32 getter): auto+auto takes the table
+        # path from points (2293x960 -> 720p), widened by the pixel ratio to 1720x720 — exactly
+        # what the RECOMP_DPI=144 boot log showed live.
+        got = self.run_probe(0, 0, 0, 3440, 1440, density=1.5)
+        self.assert_case(got, 1, 1720, 720, 0xC72)
+
     def test_oversample_hatch_drops_the_cap_on_an_oversized_exact_pick(self):
         # 5160x2160 on a 3440x1440 screen: capped without the hatch, S0 unchanged with it.
         # (The previous "1921x1081 on 2560x1440" case never engaged the cap: hollow.)
@@ -524,19 +559,19 @@ class DarwinWideDisplaySourceScanTest(unittest.TestCase):
         self.assertIn("gfx_screen_pixels", src, "present.cpp defines gfx_screen_pixels")
         self.assertIn("gfx_screen_density", src, "present.cpp defines gfx_screen_density")
         self.assertIn("#ifdef _WIN32", src, "both platform branches exist in present.cpp")
-        # the pixels getter exists and never divides by the content scale
-        self.assertNotIn("SDL_GetDisplayContentScale", function_body(src, "gfx_screen_pixels") or "",
-                         "the pixels getter must not divide by content scale")
-        # round 3: the old scan never looked INSIDE the Win32 region (the SDL3 getters were the
-        # only ones actually scanned). Split at the #else: the Win32 half must not touch SDL and
-        # must return the real scale from the density getter (not a hardcoded 1.0).
+        # round 4: split FIRST, then scan each half's own definitions (round 3's content-scale
+        # check ran function_body against the file, which resolves to the Win32 definition only).
         ifd = src.find("#ifdef _WIN32")
         els = src.find("#else", ifd)
         self.assertGreater(ifd, -1, "Win32 branch present")
         self.assertGreater(els, ifd, "#else split found")
         win32, sdl3 = src[ifd:els], src[els:]
+        for half, nom in ((win32, "Win32"), (sdl3, "SDL3")):
+            self.assertIn("void gfx_screen_pixels", half, f"the {nom} half defines gfx_screen_pixels")
+            self.assertIn("gfx_screen_density", half, f"the {nom} half defines the density getter")
+        self.assertNotIn("SDL_GetDisplayContentScale", function_body(sdl3, "void gfx_screen_pixels") or "",
+                         "the SDL3 pixels getter must not divide by content scale (the grid is measured in mesurer_ecran)")
         self.assertNotIn("SDL_", win32, "the Win32 getters never call SDL")
-        self.assertIn("gfx_screen_density", sdl3, "the SDL3 branch defines the density getter too")
         self.assertIn("return (float)echelle_ecran();", win32,
                       "Win32 density is the DPI-aware scale (RECOMP_DPI-overridable), not 1.0")
 
@@ -559,14 +594,18 @@ class DarwinWideDisplaySourceScanTest(unittest.TestCase):
                         "the snapshot is taken BEFORE the g_video publish wakes the readers")
 
     def test_present_dpi_guard(self):
-        # RECOMP_DPI must never produce a zero divisor in the points calculation
-        # (the Win32 branch already guards with ppp >= 48; the SDL3 branch guards in mesurer_ecran)
+        # RECOMP_DPI must never produce a zero or absurd divisor. Round 4: BOTH RECOMP_DPI
+        # blocks are pinned — the Win32 env parse is clamped (a negative atoi cast to UINT
+        # used to become 4294967295) and the SDL3 block keeps its 0.5 floor.
         with open(PRESENT_CPP, encoding="utf-8") as f:
             src = f.read()
-        m = re.search(r"if\s*\(const char\* e = getenv\(\"RECOMP_DPI\"\)\)\s*\{([^}]+)\}", src)
-        self.assertIsNotNone(m, "RECOMP_DPI handling found in present.cpp")
-        self.assertRegex(m.group(1), r"dpi\s*>=\s*0\.5f",
-                         "RECOMP_DPI=0 or absurd values must keep the real scale (no zero divisor)")
+        blocs = re.findall(r"if\s*\(const char\* e = getenv\(\"RECOMP_DPI\"\)\)\s*\{([^}]+)\}", src)
+        self.assertTrue(blocs, "RECOMP_DPI handling found in present.cpp")
+        joined = "\n".join(blocs)
+        self.assertRegex(joined, r"v\s*>=\s*48\s*&&\s*v\s*<=\s*9600",
+                         "the Win32 env parse is clamped (negative or absurd DPI keeps the real system scale)")
+        self.assertRegex(joined, r"dpi\s*>=\s*0\.5f",
+                         "the SDL3 points calculation keeps its floor (no zero divisor)")
 
     def test_vi_list_displays_reports_the_wide_virtual_size(self):
         body = function_body(self.cpp, "vi_list_displays")

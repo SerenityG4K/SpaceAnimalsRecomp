@@ -1,11 +1,11 @@
 # Exact-resolution virtual display (no oversampling)
 
-Status: design v4, 2026-12-11. v1 was contrarian-reviewed by agy (phase1-review.md),
-v2 by a second round (phase2-review.md), v3 by a third round (phase3-review.md);
-every load-bearing finding from all three was verified against the code and
-integrated. Corrections of earlier claims are marked [v1/v2/v3 wrong or caught].
-Owner decision 2026-12-11: auto+auto exact-fit gated to density-1x displays
-(recorded under Size selection).
+Status: design v5, 2026-12-11. Reviewed in four agy rounds (phase1-3-
+review.md on the design, phase4-review.md verifying the landed fixes
+against the code); every load-bearing finding from all four was verified
+against the code and integrated. Corrections of earlier claims are marked
+[vN wrong or caught]. Owner decision 2026-12-11: auto+auto exact-fit gated
+to density-1x displays (recorded under Size selection).
 
 ## Intent
 
@@ -88,8 +88,13 @@ Capping the virtual display removes exactly that cost.
     enabled exact-fit on a display whose grid was unknown]. Fail-closed on
     garbage: an unreadable density is treated as 4.0 (conservative, no
     exact-fit) with a log line; a failed mode measurement falls back to
-    1920x1080 at density 1.0, logged. Density > 1 means the OS presents
-    through a scaling stage, where "exact" rendering is ambiguous.
+    1920x1080 with the density kept UNKNOWN (4.0, no exact-fit), and the
+    log suffix names its own cause [v4 caught: v4 left the !m fallback at
+    density 1.0, letting auto+auto exact-fit engage on the fallback grid
+    while the comment claimed conservative, and one shared suffix claimed
+    "fallback 1920x1080" even when only the density was garbage]. Density
+    > 1 means the OS presents through a scaling stage, where "exact"
+    rendering is ambiguous.
   - Windows branch: `gfx_screen_density()` returns `echelle_ecran()`
     (GetDpiForSystem/96, RECOMP_DPI-aware) [v3 caught: it hardcoded 1.0, so a
     150% Windows display took the exact-fit path]. RECOMP_DPI (test-only)
@@ -251,9 +256,15 @@ inputs (e.g. aspect 59:33 at 1080p). v2 separates them:
   to 0 — including the plain-class parse path [v3 caught: the class path
   left a stale out_w behind, resurrecting an exact width the caller never
   asked for]. One overload only (the 3-arg with nullable out_w); the
-  dead 2-arg wrapper is deleted [v3 caught].
-- settings_lignes emits `resolution` as `WxH` when resolution_w is set so a
-  menu save round-trips; nothing else is emitted for this feature.
+  dead 2-arg wrapper is deleted [v3 caught. v4 caught: the nullable call
+  is class-only — a value carrying a separator (WxH form) is REJECTED for
+  a null out_w instead of crashing on the unguarded width write].
+- settings_lignes emits `resolution` as `WxH` when resolution_w is set.
+  This is the serialization contract for exact sizes, pinned by the
+  lignes probe; the MENU path never exercises it [v4 caught: v4 claimed
+  a "menu save round-trips" the exact size, but vers() always clears the
+  width before settings_lignes runs — an exact size survives a menu save
+  by NOT being written, which is the whole point of valeur_changee's skip].
 - startup settings log includes the exact width when set.
 - The hatch stays parseable from env and hand-written ini keys ONLY, never
   in the template, never migrated. Verified fact (round 2): a hand-written
@@ -276,8 +287,13 @@ inputs (e.g. aspect 59:33 at 1080p). v2 separates them:
   fake failure and leaked the g_cles dirty set]: the row is written when its
   value differs from the WRITTEN state (`g_ecrit`, a third Choix: g_depart =
   boot value, never touched, for the "next launch" badge; g_ecrit = what the
-  ini says NOW, initialized at menu init and updated to g_c after every
-  successful write; g_c = the live rows). A tap sequence that returns a row
+  ini says NOW, initialized at menu init and updated PER WRITTEN LINE after
+  every successful write — sync_ecrit(groupe) copies only the fields whose
+  rows actually went to disk [v4 caught: v4's blanket `g_ecrit = g_c` also
+  copied fields changed outside the menu (Alt+Enter/F11 flip window_mode
+  live without touching g_cles), desyncing the written state from the ini
+  so a later genuine window_mode change looked already-written and was
+  lost; g_c = the live rows). A tap sequence that returns a row
   to its written value writes nothing for it (an exact WxH or a hand-written
   aspect ratio survives a browse); a row returned to its BOOT value on a
   second visit IS rewritten (g_ecrit moved when the first visit wrote). An
