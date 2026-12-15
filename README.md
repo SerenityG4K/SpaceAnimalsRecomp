@@ -6,13 +6,41 @@
 > [SerenityG4K](https://github.com/SerenityG4K). If you don't trust code written by AI, you can simply ignore this project.
 > As with anything on the internet, you run the code at your own discretion.
 
+## macOS fork (experimental, Apple Silicon)
+
+This fork of [SerenityG4K's SpaceAnimalsRecomp](https://github.com/SerenityG4K/SpaceAnimalsRecomp) adds an experimental
+native **Apple Silicon macOS** port. It keeps the ARM64 → C++ recompilation and runs the Switch 2 NVN graphics API on
+Vulkan through **MoltenVK → Metal** — no Rosetta and no x86 build.
+
+![The macOS Setup app, ready to check prerequisites and select a game dump](docs/screenshots/starfox-macos.png)
+
+**What you get:** the [v1.2.0-macos.1 release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.1)
+is an experimental, source-only Apple Silicon setup from the
+[`port/macos-arm64`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/port/macos-arm64) branch: a native Setup app and
+source tooling only. It contains no game, game assets, game-derived code, or compiled game shaders. You must supply
+your own supported **Star Fox for Nintendo Switch 2, update 2.0.0 (v131072)** `.nup`; the game is built locally from
+your copy and must not be redistributed.
+
+**Prerequisites and build:** macOS 13 or later on Apple Silicon, Xcode or Command Line Tools, arm64 Python 3.13+ with
+`capstone`, `lz4` and `zstandard`, plus SDL3, MoltenVK and glslang. The Setup app shows manual prerequisite instructions
+and can select an existing Python and shader compiler; it does not install dependencies. Building needs about 6 GB or
+more of free disk space and may be slow. Each attempt and its saves are stored in a separate private `Application
+Support` directory.
+
+**Signing and status:** the Setup app is ad-hoc signed and not notarized, so macOS may show a security warning. One
+local Apple Silicon build has been tested through shader preparation, launch to the title screen, and reopening after
+restarting Setup. A full play-through and direct Quiver Launcher installation have not been verified. See
+[macOS (experimental, Apple Silicon)](#macos-experimental-apple-silicon) below for port details and limitations.
+
+The rest of this README documents the upstream Windows and Linux project unless a section says otherwise.
+
 **SpaceAnimalsRecomp is a static recompilation of Star Fox (Nintendo Switch 2, update 2.0.0) into a native Windows
-application (and, since 1.2.0, an experimental Linux one; an experimental Apple Silicon macOS port lives on the
-fork): StarFox Remake [recompiled].** The game's ARM64 code is
-translated to C++ and compiled to x86-64 on your PC, the Switch 2 graphics API (NVN) runs on Vulkan, and the game's
-shaders are translated to SPIR-V. There is no emulation: the whole game runs as a native program. The goal is a full PC
-version of your own copy of the game: a launcher, PC display options, keyboard, mouse and controller, and the game's
-text and voices in any of its languages.
+application (and, since 1.2.0, an experimental Linux one; this fork adds an experimental Apple Silicon macOS port):
+StarFox Remake [recompiled].** The game's ARM64 code is translated to C++ and compiled natively on your PC (x86-64 for
+Windows/Linux; arm64 on macOS in this fork), the Switch 2 graphics API (NVN) runs on Vulkan, and the game's shaders are
+translated to SPIR-V. There is no emulation: the whole game runs as a native program. The goal is a full PC version of
+your own copy of the game: a launcher, PC display options, keyboard, mouse and controller, and the game's text and
+voices in any of its languages.
 
 > [!WARNING]
 > **Experimental project: it runs, but it is not optimized yet.** SpaceAnimalsRecomp is at the "it runs" stage. The whole
@@ -37,6 +65,10 @@ text and voices in any of its languages.
 
 ## Before you report a bug
 
+The steps below are for the upstream Windows and Linux releases. For the experimental Apple Silicon macOS fork, report
+macOS-specific problems in this fork's [Issues](https://github.com/fabzter/SpaceAnimalsRecomp/issues) and include your
+Mac model and macOS version.
+
 - Use the latest release: the launcher tells you when there is a new one.
 - Search the [existing issues](https://github.com/SerenityG4K/SpaceAnimalsRecomp/issues) first.
 - Say which CPU and GPU you use (and your GPU driver version), and Windows or Linux: we can only test a few setups.
@@ -52,6 +84,10 @@ text and voices in any of its languages.
   zip `%APPDATA%\SpaceAnimalsRecomp\save`, or `~/.local/share/SpaceAnimalsRecomp/save` on Linux).
 
 ## Getting started
+
+The upstream instructions in this section cover the Windows release; Linux has its own notes in
+[Linux (experimental)](#linux-experimental). For the experimental Apple Silicon macOS fork, see
+[macOS (experimental, Apple Silicon)](#macos-experimental-apple-silicon) below.
 
 You need:
 
@@ -152,18 +188,36 @@ What's different on Linux:
 ### macOS (experimental, Apple Silicon)
 
 A native Apple Silicon port lives on the [`port/macos-arm64`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/port/macos-arm64)
-branch of the fork. It keeps the ARM64 → C++ recompilation and runs NVN on Vulkan through **MoltenVK → Metal** — no
-Rosetta and no x86 build. Tested on an Apple M2 Pro. It is built from source (there is no release package yet); the
-port plan and findings are in `docs/plans/`. The in-game menu (F1) › **GRAPHICS** has an experimental **Texture upload
-(test)** option that overlaps texture copies with deswizzling on heavy loads. Mission completion, alternate routes and
-credits still need an interactive play session to verify on this platform.
+branch of this fork. It keeps the ARM64 → C++ recompilation and runs NVN on Vulkan through **MoltenVK → Metal** — no
+Rosetta and no x86 build.
+
+The fork's experimental [v1.2.0-macos.1 release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.1)
+contains the native Setup app and source tooling only: it is a source-only macOS setup, not a bundled game package. It
+includes no game, assets, game-derived code, or compiled game shaders. You must supply your own supported Star Fox for
+Nintendo Switch 2 **2.0.0 (v131072)** `.nup`; the game is built locally from your copy, and the locally generated game
+must not be redistributed.
+
+Requirements: macOS 13 or later on Apple Silicon, Xcode or Command Line Tools, arm64 Python 3.13+ with `capstone`,
+`lz4` and `zstandard`, plus SDL3, MoltenVK and glslang. The Setup app shows manual prerequisite instructions and can
+select an existing Python and shader compiler; it does not install dependencies. Building needs several gigabytes of
+free disk space (about 6 GB or more) and may take a long time. Each attempt and its saves are stored in a separate
+private `Application Support` directory. The Setup app is ad-hoc signed and not notarized, so macOS may show a security
+warning.
+
+Status: tested on an Apple M2 Pro. One local Apple Silicon build was tested through shader preparation, launch to the
+title screen, and reopening after restarting Setup. Gameplay beyond that, a full play-through, and direct Quiver Launcher
+installation were not fully tested. Mission completion, alternate routes and credits still need an interactive play
+session to verify on this platform. The port plan and findings are in `docs/plans/`. The in-game menu (F1) ›
+**GRAPHICS** has an experimental **Texture upload (test)** option that overlaps texture copies with deswizzling on heavy
+loads.
 
 ## Where are my saves?
 
-In `%APPDATA%\SpaceAnimalsRecomp\save` (since 1.0.3; saves from an older version are copied there the first time),
-or `~/.local/share/SpaceAnimalsRecomp/save` on Linux.
+On Windows and Linux: in `%APPDATA%\SpaceAnimalsRecomp\save` (since 1.0.3; saves from an older version are copied
+there the first time), or `~/.local/share/SpaceAnimalsRecomp/save` on Linux.
 They stay if you reinstall or move SpaceAnimalsRecomp. A backup is made before every build and update; to make your
-own, close the game and copy the whole `save` folder.
+own, close the game and copy the whole `save` folder. On the experimental Apple Silicon macOS fork, each attempt and
+its saves are stored in a separate private `Application Support` directory.
 
 ## Uninstalling
 
@@ -174,15 +228,20 @@ logs). It never touches your copy of the game, and keeps your saves unless you a
 ## What you need
 
 - Your own Star Fox for Nintendo Switch 2 (cartridge or digital) with its **2.0.0 update** (v131072), dumped from your own
-  console as a single `.nup` file (title ID `0400E88025B1A000`). The launcher tells you if the file isn't the right
-  game or version.
-- Windows 10 or 11 (or Linux, experimental) on x86-64 with AVX2, a GPU with Vulkan 1.3, and 32 GB of RAM
-  (recommended). An experimental Apple Silicon macOS port (MoltenVK) lives on the fork's `port/macos-arm64` branch.
+  console as a single `.nup` file (title ID `0400E88025B1A000`). The upstream launcher tells you if the file isn't the
+  right game or version.
+- **Windows/Linux (upstream):** Windows 10 or 11 (or Linux, experimental) on x86-64 with AVX2, a GPU with Vulkan 1.3,
+  and 32 GB of RAM (recommended).
+- **macOS (experimental fork):** macOS 13 or later on Apple Silicon, Xcode or Command Line Tools, arm64 Python 3.13+
+  with `capstone`, `lz4` and `zstandard`, plus SDL3, MoltenVK and glslang. See
+  [macOS (experimental, Apple Silicon)](#macos-experimental-apple-silicon).
 
 ## Status
 
 Estimates of where each part stands. "Tested in game" is how much of the game has been played through on
-SpaceAnimalsRecomp so far.
+SpaceAnimalsRecomp so far. This table tracks the upstream Windows and Linux project; the experimental Apple Silicon
+macOS fork has a narrower, separately documented verification status in
+[macOS (experimental, Apple Silicon)](#macos-experimental-apple-silicon).
 
 |   | Part | Progress | What it means |
 |---|---|---|---|
@@ -255,7 +314,8 @@ play, LB and RB to switch tabs.
 
 ## Building from source
 
-On Windows (for Linux, see [docs/LINUX.md](docs/LINUX.md)):
+The upstream build instructions below are for Windows (for Linux, see [docs/LINUX.md](docs/LINUX.md)). For the
+experimental Apple Silicon macOS fork, see [macOS (experimental, Apple Silicon)](#macos-experimental-apple-silicon).
 
 1. Clone the repository, then get the toolchain (Python 3.13 with zstandard, lz4 and capstone; GCC 16.2 from WinLibs;
    glslang 16.6), downloaded from their official sources with their SHA-256 hashes checked, into `recomp\outils`:
@@ -291,6 +351,7 @@ debugging switches (`RECOMP_*` environment variables), are in [docs/DEV-NOTES-fr
 - Contributors: **Elenedeath** (Linux version, faster shaders, smoother loading, launcher with a controller),
   **sKuhLight** (mouse mode) and **razzamatazm** (in-game menu, after the one in MagicBeanDev's Switch 2
   recompilations).
+- **[fabzter](https://github.com/fabzter)**: Apple Silicon macOS fork and experimental macOS setup tooling.
 - The static recompilation approach of [N64Recomp](https://github.com/N64Recomp/N64Recomp) and
   [XenonRecomp](https://github.com/hedge-dev/XenonRecomp), which showed the way (no code from them is used).
 - The Switch homebrew community's documentation ([Switchbrew](https://switchbrew.org)).
