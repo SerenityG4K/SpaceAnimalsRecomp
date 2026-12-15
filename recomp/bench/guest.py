@@ -15,7 +15,7 @@ ROOT = os.path.abspath(os.path.join(HERE, ".."))
 sys.path.insert(0, ROOT)
 
 from a64.module import IMPORT_THUNK_BASE  # noqa: E402
-
+import plateforme  # noqa: E402
 # Régions fixes du banc (identiques côté Unicorn et côté DLL)
 STACK_BASE, STACK_SIZE = 0x0000007E00000000, 0x100000
 SCRATCH_BASE, SCRATCH_SIZE = 0x0000007E10000000, 0x100000
@@ -34,11 +34,44 @@ VREGS = [getattr(C, f"UC_ARM64_REG_Q{i}") for i in range(32)]
 TRACE_REGS = XREGS + [C.UC_ARM64_REG_SP, C.UC_ARM64_REG_NZCV]
 REG_NAMES = [f"x{i}" for i in range(31)] + ["sp", "nzcv"] + [f"v{i}" for i in range(32)]
 
-MEM_COMMIT_RESERVE = 0x3000
-PAGE_READWRITE = 0x04
-k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-k32.VirtualAlloc.restype = ctypes.c_void_p
-k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]
+if sys.platform == "win32":
+    MEM_COMMIT_RESERVE = 0x3000
+    PAGE_READWRITE = 0x04
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.VirtualAlloc.restype = ctypes.c_void_p
+    k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_uint32]
+
+    def host_alloc(addr, size):
+        return k32.VirtualAlloc(ctypes.c_void_p(addr), size, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+
+    def host_free(addr, size):
+        pass   # le banc vit jusqu'à la fin du processus, comme sous Windows
+else:
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_long]
+    libc.munmap.restype = ctypes.c_int
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    PROT_READ_WRITE = 0x1 | 0x2
+    MAP_PRIVATE = 0x2
+    MAP_ANON = 0x1000 if sys.platform == "darwin" else 0x20
+    MAP_FAILED = (1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1
+
+    def host_alloc(addr, size):
+        # Sous POSIX, MAP_FIXED peut écraser une projection existante. Laisser d'abord le noyau
+        # honorer l'adresse comme indication : Darwin utilise l'adresse exacte si la plage est libre.
+        p = libc.mmap(ctypes.c_void_p(addr), size, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0)
+        if p in (None, MAP_FAILED):
+            e = ctypes.get_errno()
+            raise OSError(e, f"mmap 0x{addr:x} impossible: {os.strerror(e)}")
+        if addr and p != addr:
+            libc.munmap(ctypes.c_void_p(p), size)
+            raise OSError(f"mmap 0x{addr:x} impossible: projection reçue à 0x{p:x}")
+        return p
+
+    def host_free(addr, size):
+        libc.munmap(ctypes.c_void_p(addr), size)
 
 
 def round_up(x, a):
@@ -46,23 +79,35 @@ def round_up(x, a):
 
 
 class HostMem:
-    """Régions allouées à leur adresse invitée dans ce processus (adresse invité == hôte)."""
+    """Régions canoniques invitées vues par la DLL recompilée.
+
+    L'API reste en adresses invitées ; sous Darwin, la projection hôte est translatée de
+    RECOMP_MEM_OFFSET, comme dans le runtime complet. Unicorn continue quant à lui d'utiliser
+    les adresses canoniques.
+    """
+
+    OFFSET = plateforme.RECOMP_MEM_OFFSET_DARWIN if sys.platform == "darwin" else 0
 
     def __init__(self):
         self.regions = []
 
+    @classmethod
+    def host_addr(cls, addr):
+        return addr + cls.OFFSET
+
     def map(self, addr, size):
         size = round_up(size, 0x10000)
-        p = k32.VirtualAlloc(ctypes.c_void_p(addr), size, MEM_COMMIT_RESERVE, PAGE_READWRITE)
-        if p != addr:
-            raise OSError(f"VirtualAlloc 0x{addr:x} impossible (erreur {ctypes.get_last_error()})")
+        hote = self.host_addr(addr)
+        p = host_alloc(hote, size)
+        if p != hote:
+            raise OSError(f"projection invitée 0x{addr:x} impossible à l'adresse hôte 0x{hote:x}")
         self.regions.append((addr, size))
 
     def write(self, addr, data):
-        ctypes.memmove(addr, bytes(data), len(data))
+        ctypes.memmove(self.host_addr(addr), bytes(data), len(data))
 
     def read(self, addr, n):
-        return ctypes.string_at(addr, n)
+        return ctypes.string_at(self.host_addr(addr), n)
 
 
 class State:
@@ -125,7 +170,7 @@ class RecompDll:
         assert d.recomp_trace_entry_size() == TRACE_SIZE
         assert d.recomp_write_entry_size() == WRITE_SIZE
         # état dans une page dédiée (alignement 16 requis par V128)
-        self.state_addr = k32.VirtualAlloc(None, 0x1000, MEM_COMMIT_RESERVE, PAGE_READWRITE)
+        self.state_addr = host_alloc(0, 0x1000)
 
     def call(self, addr, state, trace=True, with_v=True, max_steps=100000):
         """Exécute la fonction ; renvoie (statut, message, état final, trace, écritures)."""

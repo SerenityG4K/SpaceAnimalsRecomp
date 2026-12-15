@@ -6,6 +6,7 @@
 #include <cmath>
 #include <chrono>
 #include "svc_util.h"
+#include "gfx.h"
 #include "settings.h"
 
 #ifdef _WIN32
@@ -18,6 +19,7 @@
 #endif
 
 #include <filesystem>
+#include <numeric>
 #include <fstream>
 
 namespace fs = std::filesystem;
@@ -65,6 +67,14 @@ std::vector<std::pair<std::string, std::string>> recomp_cvars() {
         v.push_back({"render.volumetric_fog_enabled", "false"});
         v.push_back({"render.volumetric_fog_handheld_enabled", "false"});
     }
+    // Format de l'image plus large que 16:9 (réglage aspect_ratio, gfx_virtual_display) : celui de la caméra et du
+    // rendu (16:9 par défaut, quelle que soit la taille de l'écran). À 16:9, aucun cvar n'est injecté.
+    int vw = 0, vh = 0;
+    if (gfx_virtual_display(&vw, &vh)) {   // réduit (5120 × 1440 : 32:9)
+        const int d = std::gcd(vw, vh);
+        v.push_back({"render.aspect_ratio_x", std::to_string(vw / d)});
+        v.push_back({"render.aspect_ratio_y", std::to_string(vh / d)});
+    }
     return v;
 }
 
@@ -105,7 +115,13 @@ struct Romfs {
                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_RANDOM_ACCESS, nullptr);
 #else
         nup = open(g_nup_path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (nup >= 0) posix_fadvise(nup, 0, 0, POSIX_FADV_RANDOM);
+        if (nup >= 0) {
+#ifdef __APPLE__
+            fcntl(nup, F_RDAHEAD, 0);   // lectures dispersées : pas de read-ahead (POSIX_FADV_RANDOM n'existe pas)
+#else
+            posix_fadvise(nup, 0, 0, POSIX_FADV_RANDOM);
+#endif
+        }
 #endif
         if (!nup_ouvert()) HLOG("fs", "container not found: %s", g_nup_path.c_str());
         const uint32_t NONE = 0xFFFFFFFFu, NB = 3;
@@ -337,7 +353,7 @@ std::shared_ptr<Service> make_romfs_storage() {
         case 0: {   // Read(offset, size) → B
             uint64_t off = r.arg<uint64_t>(0), size = r.arg<uint64_t>(8);
             auto b = r.out_buf();
-            romfs().read(off, (uint8_t*)b.addr, std::min(size, b.size));
+            romfs().read(off, guest_ptr<uint8_t>(b.addr), std::min(size, b.size));
             return true;
         }
         case 4: r.push<uint64_t>(romfs().total); return true;   // GetSize
@@ -349,9 +365,14 @@ std::shared_ptr<Service> make_romfs_storage() {
 
 // ---------------------------------------------------------------- systèmes de fichiers hôtes
 fs::path host_root(const char* sub) {
-    char exe[MAX_PATH];
-    GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    fs::path p = fs::path(exe).parent_path() / sub;
+    fs::path base;
+    if (const char* e = getenv("RECOMP_DATA_DIR"); e && *e) base = fs::path(e);
+    else {
+        char exe[MAX_PATH];
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        base = fs::path(exe).parent_path();
+    }
+    fs::path p = base / sub;
     std::error_code ec;
     fs::create_directories(p, ec);
     return p;
@@ -442,8 +463,8 @@ const fs::path& save_root() {
 
 std::string guest_path(const Request& r) {
     char buf[0x302] = {};
-    if (!r.x.empty() && r.x[0].addr) memcpy(buf, (void*)r.x[0].addr, std::min<uint64_t>(r.x[0].size, 0x301));
-    else if (!r.a.empty() && r.a[0].addr) memcpy(buf, (void*)r.a[0].addr, std::min<uint64_t>(r.a[0].size, 0x301));
+    if (!r.x.empty() && r.x[0].addr) memcpy(buf, guest_ptr<const void>(r.x[0].addr), std::min<uint64_t>(r.x[0].size, 0x301));
+    else if (!r.a.empty() && r.a[0].addr) memcpy(buf, guest_ptr<const void>(r.a[0].addr), std::min<uint64_t>(r.a[0].size, 0x301));
     return buf;
 }
 
@@ -467,7 +488,7 @@ std::shared_ptr<Service> make_file(fs::path p, uint32_t mode) {
             auto b = r.out_buf();
             f->clear();
             f->seekg((std::streamoff)off);
-            f->read((char*)b.addr, (std::streamsize)std::min(size, b.size));
+            f->read(guest_ptr<char>(b.addr), (std::streamsize)std::min(size, b.size));
             r.push<uint64_t>((uint64_t)f->gcount());
             return true;
         }
@@ -476,7 +497,7 @@ std::shared_ptr<Service> make_file(fs::path p, uint32_t mode) {
             auto b = r.in_buf();
             f->clear();
             f->seekp((std::streamoff)off);
-            f->write((const char*)b.addr, (std::streamsize)std::min(size, b.size));
+            f->write(guest_ptr<const char>(b.addr), (std::streamsize)std::min(size, b.size));
             return true;
         }
         case 2: f->flush(); return true;
@@ -525,7 +546,7 @@ std::shared_ptr<Service> make_dir(fs::path p, uint32_t filter) {
         if (r.cmd == 0) {   // Read → nombre + B
             auto b = r.out_buf();
             size_t n = std::min<size_t>(entries->size() - *pos, b.size / sizeof(DirEntry));
-            memcpy((void*)b.addr, entries->data() + *pos, n * sizeof(DirEntry));
+            memcpy(guest_ptr<void>(b.addr), entries->data() + *pos, n * sizeof(DirEntry));
             *pos += n;
             r.push<int64_t>((int64_t)n);
             return true;

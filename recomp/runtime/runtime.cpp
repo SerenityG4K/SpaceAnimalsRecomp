@@ -12,11 +12,19 @@
 #include <string>
 #include <utility>
 #include <vector>
+#if defined(RECOMP_BENCH) && !defined(_WIN32)
+#include <signal.h>
+#include <setjmp.h>
+#include <unistd.h>
+#endif
 #if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
 #ifdef __SSE4_2__
 #include <nmmintrin.h>   // crc32 (crc32_update)
 #endif
+#endif
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>   // crc32c matériel AArch64 (crc32_update)
 #endif
 
 namespace {
@@ -38,8 +46,47 @@ struct RecompStop {
     std::string msg;
 };
 enum { ST_OK = 0, ST_TRAP = 1, ST_UNIMPL = 2, ST_LIMIT = 3, ST_BADTARGET = 4, ST_BADRET = 5,
-       ST_UNDEF = 6 };
+       ST_UNDEF = 6, ST_FAULT = 7 };
 std::string g_last_error;
+
+#ifndef _WIN32
+// ctypes ne convertit les violations d'accès en OSError que par SEH sous Windows. Sous Darwin/Linux,
+// un SIGSEGV/SIGBUS dans le code invité tuerait le processus Python : le banc arme donc une reprise
+// POSIX limitée à l'appel recompilé, avec pile de signal séparée (la pile hôte peut être valide mais
+// le déroutement doit rester indépendant de l'état du code interrompu).
+sigjmp_buf g_fault_env;
+volatile sig_atomic_t g_fault_armed = 0;
+volatile sig_atomic_t g_fault_signo = 0;
+volatile uintptr_t g_fault_addr = 0;
+alignas(16) unsigned char g_fault_stack[SIGSTKSZ];
+
+void fault_handler(int sig, siginfo_t* info, void*) {
+    if (g_fault_armed) {
+        g_fault_signo = sig;
+        g_fault_addr = (uintptr_t)(info ? info->si_addr : nullptr);
+        g_fault_armed = 0;
+        siglongjmp(g_fault_env, 1);
+    }
+    _exit(128 + sig);   // faute hors du banc : conserver un arrêt immédiat, sans récursion
+}
+
+bool fault_gate_available() {
+    static bool init = false;
+    static bool ok = false;
+    if (init) return ok;
+    init = true;
+    stack_t ss{};
+    ss.ss_sp = g_fault_stack;
+    ss.ss_size = sizeof g_fault_stack;
+    if (sigaltstack(&ss, nullptr) != 0) return false;
+    struct sigaction sa{};
+    sigemptyset(&sa.sa_mask);
+    sa.sa_sigaction = fault_handler;
+    sa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    ok = sigaction(SIGSEGV, &sa, nullptr) == 0 && sigaction(SIGBUS, &sa, nullptr) == 0;
+    return ok;
+}
+#endif
 #endif
 
 }  // namespace
@@ -77,8 +124,8 @@ namespace {
 // la recherche complète, un écrivain qui ne prend pas l'entrée du premier coup renonce. Vidé à chaque inscription de
 // fonction (une fonction native peut remplacer une cible déjà mise en cache). RECOMP_NO_CALL_CACHE=1 : sans cache.
 namespace {
-struct CibleCache {
-    std::atomic<uint32_t> version{0};
+struct alignas(128) CibleCache {   // 128 o : granule de cohérence du M2 Pro (évite le faux partage)
+    std::atomic<uint64_t> version{0};
     std::atomic<uint64_t> addr{0};
     std::atomic<RecompFn> fn{nullptr};
 };
@@ -86,8 +133,12 @@ constexpr size_t CIBLES_N = 1 << 14;
 CibleCache g_cibles[CIBLES_N];
 inline size_t cible_case(uint64_t addr) { return (size_t)((addr >> 2) ^ (addr >> 16)) & (CIBLES_N - 1); }
 void cibles_ecrire(CibleCache& c, uint64_t addr, RecompFn fn) {
-    uint32_t v = c.version.load(std::memory_order_relaxed);
-    if ((v & 1) || !c.version.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) return;
+    uint64_t v = c.version.load(std::memory_order_relaxed);
+    if ((v & 1) || !c.version.compare_exchange_strong(v, v + 1,
+            std::memory_order_acquire, std::memory_order_relaxed)) return;
+    // Barrière release : la version impaire (v+1) doit être visible avant les écritures de payload,
+    // sinon un lecteur ARM64 peut voir fn neuf mais version encore paire (lecture déchirée).
+    std::atomic_thread_fence(std::memory_order_release);
     c.addr.store(addr, std::memory_order_relaxed);
     c.fn.store(fn, std::memory_order_relaxed);
     c.version.store(v + 2, std::memory_order_release);
@@ -95,8 +146,10 @@ void cibles_ecrire(CibleCache& c, uint64_t addr, RecompFn fn) {
 void cibles_vider() {
     for (CibleCache& c : g_cibles) {
         for (int essai = 0; essai < 1000; essai++) {   // une écriture en cours finit en quelques nanosecondes
-            uint32_t v = c.version.load(std::memory_order_relaxed);
-            if (!(v & 1) && c.version.compare_exchange_strong(v, v + 1, std::memory_order_acquire)) {
+            uint64_t v = c.version.load(std::memory_order_relaxed);
+            if (!(v & 1) && c.version.compare_exchange_strong(v, v + 1,
+                    std::memory_order_acquire, std::memory_order_relaxed)) {
+                std::atomic_thread_fence(std::memory_order_release);
                 c.addr.store(0, std::memory_order_relaxed);
                 c.fn.store(nullptr, std::memory_order_relaxed);
                 c.version.store(v + 2, std::memory_order_release);
@@ -134,16 +187,23 @@ void rt_dispatch_finalize() {
 }
 
 const std::vector<std::pair<uint64_t, RecompFn>>& rt_dispatch_table() { return dispatch().tab; }
+RECOMP_EXPORT uint64_t recomp_cible_case(uint64_t addr) { return cible_case(addr); }
 
 RecompFn rt_lookup(uint64_t addr) {
-    static const bool sans_cache = getenv("RECOMP_NO_CALL_CACHE") != nullptr;
+    static const bool sans_cache = [] { const char* e = getenv("RECOMP_NO_CALL_CACHE"); return e && *e && !(e[0] == '0' && e[1] == '\0'); }();
     CibleCache& c = g_cibles[cible_case(addr)];
     if (!sans_cache) {
-        const uint32_t v1 = c.version.load(std::memory_order_acquire);
+        const uint64_t v1 = c.version.load(std::memory_order_acquire);
         if (!(v1 & 1)) {
             const uint64_t a = c.addr.load(std::memory_order_relaxed);
             const RecompFn f = c.fn.load(std::memory_order_relaxed);
-            if (a == addr && f && c.version.load(std::memory_order_acquire) == v1) return f;
+            if (a == addr && f) {
+                // Barrière acquire : les lectures de payload doivent précéder la relecture de version.
+                // Sans elle, sur ARM64 faiblement ordonné, addr/fn peuvent glisser après le contrôle et
+                // rendre addr d'une époque + fn d'une autre (la mauvaise fonction hôte = crash Gate-4).
+                std::atomic_thread_fence(std::memory_order_acquire);
+                if (c.version.load(std::memory_order_relaxed) == v1) return f;
+            }
         }
     }
     auto& d = dispatch();
@@ -250,6 +310,14 @@ void rt_set_fpcr(CPUState* ctx, uint32_t v) {
     m |= rc[(v >> 22) & 3];
     if (v & (1u << 24)) m |= (1u << 15) | (1u << 6);
     _mm_setcsr(m);
+#elif defined(__aarch64__)
+    // Invité et hôte sont AArch64 : recopier les bits de contrôle sans passer par une traduction x86. Les bits 0-21
+    // (exceptions, compteurs, champs obsolètes) restent à l'état du fil hôte ; AHP (26) n'est pas recopié, comme simd.h.
+    constexpr uint64_t controles = (3ull << 22) | (1ull << 24) | (1ull << 25);   // RMode, FZ, DN
+    uint64_t m;
+    __asm__ volatile("mrs %0, fpcr" : "=r"(m));
+    m = (m & ~controles) | ((uint64_t)v & controles);
+    __asm__ volatile("msr fpcr, %0" :: "r"(m) : "memory");
 #endif
 }
 
@@ -288,7 +356,7 @@ constexpr int64_t STALL_GRACE = 5000000000ll;
 constexpr int64_t STALL_RECHARGE = 12;    // 1 ns de crédit rendue par 12 ns hors blocage
 std::mutex g_stall_mx;
 int g_stall_niveau = 0;
-std::atomic<uint32_t> g_stall_seq{0};
+std::atomic<uint64_t> g_stall_seq{0};
 std::atomic<int64_t> g_stall_debut{0};    // ns du début du blocage en cours ; 0 : aucun
 std::atomic<int64_t> g_stall_grace{STALL_GRACE};   // crédit du blocage en cours (lu par rt_cntvct)
 std::atomic<int64_t> g_stall_retire{0};   // ns retirées au compteur par les blocages finis
@@ -315,10 +383,13 @@ void rt_stall_begin() {
     const int64_t t = std::max<int64_t>(1, host_ns());
     if (stall_par_appel()) g_stall_credit = STALL_GRACE;
     else g_stall_credit = std::min<int64_t>(STALL_GRACE, g_stall_credit + (t - g_stall_fin) / STALL_RECHARGE);
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    // Seqlock de Boehm (comme g_cibles) : version impaire visible avant le payload (barrière release),
+    // sinon un lecteur ARM64 peut assembler un tuple (debut, grace, retire) déchiré.
+    g_stall_seq.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     g_stall_debut.store(t, std::memory_order_relaxed);
     g_stall_grace.store(g_stall_credit, std::memory_order_relaxed);
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    g_stall_seq.fetch_add(1, std::memory_order_release);
 }
 void rt_stall_end() {
     if (!stall_actif()) return;
@@ -327,33 +398,47 @@ void rt_stall_end() {
     const int64_t t = host_ns();
     const int64_t duree = t - g_stall_debut.load(std::memory_order_relaxed);
     const int64_t visible = std::min(duree, g_stall_credit);   // ce que le jeu a vu passer
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    g_stall_seq.fetch_add(1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
     if (duree > visible) g_stall_retire.fetch_add(duree - visible, std::memory_order_relaxed);
     g_stall_debut.store(0, std::memory_order_relaxed);
-    g_stall_seq.fetch_add(1, std::memory_order_acq_rel);
+    g_stall_seq.fetch_add(1, std::memory_order_release);
     g_stall_credit -= visible;
     g_stall_fin = t;
 }
 // ms de blocage cachées au jeu depuis le démarrage (journal du rendu)
 uint64_t rt_stall_cache_ms() { return (uint64_t)(g_stall_retire.load(std::memory_order_relaxed) / 1000000); }
+// Lecture unique du seqlock d'horloge (motif de Boehm partagé par rt_cntvct et la sonde de test, pour
+// qu'une modification future du motif soit couverte par le test). Vrai si version paire et stable.
+static bool stall_try_read(uint64_t* seq, int64_t* d, int64_t* g, int64_t* r) {
+    const uint64_t c = g_stall_seq.load(std::memory_order_acquire);
+    *d = g_stall_debut.load(std::memory_order_relaxed);
+    *g = g_stall_grace.load(std::memory_order_relaxed);
+    *r = g_stall_retire.load(std::memory_order_relaxed);
+    // Barrière acquire : les lectures de payload doivent précéder la relecture de version (ARM64).
+    std::atomic_thread_fence(std::memory_order_acquire);
+    const uint64_t c2 = g_stall_seq.load(std::memory_order_relaxed);
+    *seq = c;
+    return c2 == c && !(c & 1);
+}
 
 uint64_t rt_cntvct() {
 #ifdef RECOMP_BENCH
     return 0x123456789ull;
 #else
-    int64_t ns, debut, grace, retire;
-    for (;;) {
-        const uint32_t c = g_stall_seq.load(std::memory_order_acquire);
-        debut = g_stall_debut.load(std::memory_order_relaxed);
-        grace = g_stall_grace.load(std::memory_order_relaxed);
-        retire = g_stall_retire.load(std::memory_order_relaxed);
-        ns = host_ns();
-        if (!(c & 1) && g_stall_seq.load(std::memory_order_acquire) == c) break;
-    }
+    uint64_t seq; int64_t debut, grace, retire;
+    while (!stall_try_read(&seq, &debut, &grace, &retire)) {}
+    int64_t ns = host_ns();
     if (debut && ns > debut + grace) ns = debut + grace;   // blocage en cours, crédit épuisé : compteur arrêté
     ns -= retire;
     return (uint64_t)((unsigned __int128)ns * rt_cntfrq() / 1000000000ull);
 #endif
+}
+
+// Sonde de test : une lecture du seqlock d'horloge (même motif que rt_cntvct). Rend 1 si la version
+// est paire et stable ; le payload n'est alors garanti cohérent qu'avec les barrières de Boehm.
+RECOMP_EXPORT int recomp_stall_snapshot(uint64_t* seq, int64_t* d, int64_t* g, int64_t* r) {
+    return stall_try_read(seq, d, g, r) ? 1 : 0;
 }
 
 // CRC32 / CRC32C d'AArch64 (polynôme réfléchi, sans inversion avant ni après). Le profil d'une cinématique
@@ -377,7 +462,7 @@ constexpr CrcTables crc_tables(uint32_t poly) {
     return r;
 }
 constexpr CrcTables kCrc32 = crc_tables(0xEDB88320u);
-#ifndef __SSE4_2__
+#if !defined(__SSE4_2__) && !(defined(__aarch64__) && defined(__ARM_FEATURE_CRC32))
 constexpr CrcTables kCrc32c = crc_tables(0x82F63B78u);
 #endif
 
@@ -398,7 +483,17 @@ inline uint32_t crc_tab(const CrcTables& T, uint32_t crc, uint64_t data, int byt
 
 uint32_t crc32_update(uint32_t crc, uint64_t data, int bytes, bool castagnoli) {
     if (!castagnoli) return crc_tab(kCrc32, crc, data, bytes);
-#ifdef __SSE4_2__
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    switch (bytes) {
+    case 1: return __crc32cb(crc, (uint8_t)data);
+    case 2: return __crc32ch(crc, (uint16_t)data);
+    case 4: return __crc32cw(crc, (uint32_t)data);
+    case 8: return __crc32cd(crc, data);
+    default:
+        for (int i = 0; i < bytes; i++) crc = __crc32cb(crc, (uint8_t)(data >> (8 * i)));
+        return crc;
+    }
+#elif defined(__SSE4_2__)
     switch (bytes) {
     case 1: return _mm_crc32_u8(crc, (uint8_t)data);
     case 2: return _mm_crc32_u16(crc, (uint16_t)data);
@@ -530,13 +625,33 @@ RECOMP_EXPORT int recomp_call(CPUState* ctx, uint64_t addr) {
 #ifdef RECOMP_CHECK_RET
     g_shadow.push_back(ctx->x[30]);
 #endif
+#ifndef _WIN32
+    if (!fault_gate_available()) {
+        g_last_error = "porte de faute POSIX indisponible";
+        return ST_FAULT;
+    }
+    g_fault_signo = 0;
+    g_fault_addr = 0;
+    g_fault_armed = 1;
+    if (sigsetjmp(g_fault_env, 1) != 0) {
+        char buf[160];
+        snprintf(buf, sizeof buf, "fault signal %d at 0x%llx", (int)g_fault_signo,
+                 (unsigned long long)g_fault_addr);
+        g_last_error = buf;
+        return ST_FAULT;
+    }
+#endif
+    int result = ST_OK;
     try {
         fn(ctx);
     } catch (const RecompStop& s) {
         g_last_error = s.msg;
         ctx->pc = s.pc;
-        return s.code;
+        result = s.code;
     }
-    return ST_OK;
+#ifndef _WIN32
+    g_fault_armed = 0;
+#endif
+    return result;
 }
 #endif  // RECOMP_BENCH

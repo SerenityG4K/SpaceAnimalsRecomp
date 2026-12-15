@@ -29,6 +29,7 @@ class Stage:
         self.code_size = w[0x38 // 4]
         self.num_regs = w[0x4c // 4]
         self.local_size = (w[0x58 // 4], w[0x5c // 4], w[0x60 // 4])
+        self.smem_bytes = w[0x64 // 4]   # mémoire partagée déclarée (octets) — plafond exact des accès SMEM
         self.raw = code[:self.code_size]
         sph0 = struct.unpack_from("<I", self.raw)[0] if len(self.raw) >= 4 else 0
         # en-tête SPH : type 1 (VTG) ou 2 (PS), version 4

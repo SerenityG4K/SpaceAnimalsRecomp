@@ -18,6 +18,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -60,13 +61,38 @@ const Texte TEXTES[] = {
      "Borderless full screen, pixel for pixel, or a window. Alt+Enter and F11 toggle it too."},
     {"res", "Résolution", "Resolution"},
     {"res_auto", "Auto (écran)", "Auto (screen)"},
-    {"res_aide", "Taille de l'image que le jeu dessine. Auto : celle de votre écran.",
-     "Size of the picture the game draws. Auto: your screen's."},
+    {"res_aide",
+     "Taille de l'image que le jeu dessine. Auto : celle de votre écran. Un choix plus grand que l'écran est réduit "
+     "pour y tenir, sans déformation. Une taille exacte « largeur x hauteur » peut être écrite dans recomp.ini "
+     "(resolution = 3440x1440) ; elle vaut au prochain lancement et n'apparaît ici que par sa classe la plus proche. "
+     "Parcourir la ligne sans changer de classe la garde ; choisir une autre classe l'écrit en classe seule et la "
+     "largeur exacte disparaît. Pendant qu'une taille exacte est posée, la ligne Format n'élargit pas l'image : la "
+     "taille porte son propre format.",
+     "Size of the picture the game draws. Auto: your screen's. A pick larger than the screen is reduced to fit it, "
+     "undistorted. An exact \"width x height\" size can be written in recomp.ini (resolution = 3440x1440); it "
+     "applies on the next launch and shows here only as its nearest class. Browsing the row without changing "
+     "class keeps it; picking another class writes the class alone and the exact width goes. While an exact size "
+     "is set, the Aspect row does not widen the image: the size carries its own shape."},
+    {"aspect", "Format de l'image", "Aspect ratio"},
+    {"aspect_aide",
+     "Largeur de la vue pour sa hauteur. Plus large que 16:9 : on voit plus sur les côtés, sans déformation ; "
+     "l'interface reste au centre. Auto : le format de votre écran.",
+     "Width of the view for its height. Wider than 16:9: you see more on the sides, undistorted; the interface "
+     "stays centred. Auto: your screen's shape."},
     {"hz", "Images par seconde", "Frames per second"},
     {"hz_aide", "Cadence du jeu. 90 à 165 ne sont pas encore stables.", "The game's frame rate. 90 to 165 are not stable yet."},
     {"cadence", "Cadence régulière", "Frame pacing"},
     {"cadence_aide", "Chaque image est montrée à un instant fixe, pour un défilement régulier. À désactiver si l'image saccade.",
      "Each frame is shown at a fixed instant, for smooth scrolling. Turn it off if the picture stutters."},
+    {"overlap", "Envoi textures (essai)", "Texture upload (test)"},
+    {"overlap_aide", "Expérimental (macOS) : envoie les copies de textures à la carte graphique par morceaux pendant le calcul, au lieu d'un seul bloc à la fin. À tester si les chargements saccadent.",
+     "Experimental (macOS): sends texture copies to the graphics card in chunks during computation instead of one block at the end. Try it if loading stutters."},
+    {"fp16", "FP16 (essai)", "FP16 (test)"},
+    {"fp16_aide", "Expérimental (macOS) : précision réduite (half) sur les shaders de fragments/calcul, ~2x plus rapide sur Apple. Peut changer le rendu ; relance nécessaire.",
+     "Experimental (macOS): reduced precision (half) on fragment/compute shaders, ~2x faster on Apple. May change rendering; restart required."},
+    {"optimal_layouts", "Dispositions optimales (essai)", "Optimal layouts (test)"},
+    {"optimal_layouts_aide", "Expérimental (macOS) : dispositions d'image optimales pendant la passe (compression AGX). Peut mal rendre une cible relue dans sa propre passe ; relance nécessaire.",
+     "Experimental (macOS): optimal image layouts during the pass (AGX compression). May misrender a target re-read in its own pass; restart required."},
     {"brouillard", "Brouillard", "Fog"},
     {"brouillard_aide", "Brouillard volumétrique du jeu. Désactivé : bien plus rapide sur une petite carte graphique (Steam Deck).",
      "The game's volumetric fog. Off: much faster on a small graphics card (Steam Deck)."},
@@ -79,6 +105,14 @@ const Texte TEXTES[] = {
      "Sans effet quand le DLSS ou le FSR agrandit l'image.",
      "Scale of the 3D rendering. Below 100% (experimental), 3D is rendered smaller then enlarged: faster, less sharp. "
      "No effect when DLSS or FSR enlarges the picture."},
+    {"fov", "Champ de vision", "Field of view"},
+    {"fov_aide",
+     "Multiplicateur du champ de vision vertical, pour toutes les caméras. 1.00x : le cadrage du jeu ; au-delà on "
+     "voit plus, en deçà on zoome. Vaut tout de suite. Si le champ change, désactivez Brouillard dans Graphismes "
+     "ou mettez volumetric_fog = false : son calcul n'est pas encore aligné.",
+     "Vertical field of view multiplier, for every camera. 1.00x: the game's framing; beyond you see more, below "
+     "you zoom in. Applies at once. When changing FOV, turn Fog off in F1 Graphics or set volumetric_fog = false: "
+     "volumetric fog compute is not yet FOV-aligned."},
     {"dlss", "DLSS (NVIDIA)", "DLSS (NVIDIA)"},
 #ifdef _WIN32
     {"dlss_aide",
@@ -265,8 +299,10 @@ std::string pourcent(int v) {
 struct Choix {
     int plein_ecran = 1;   // 0 fenêtré, 1 plein écran sans bordure
     int resolution = 0;    // 0 auto, puis kResolutions
+    int aspect = 3;        // 0 16:9, 1 21:9, 2 32:9, 3 auto (aspect_ratio ; relance)
     int hz = 0;            // kCadences
     int echelle = 0;       // kEchelles
+    int fov = 100;         // champ de vision vertical en % (50 à 200 ; vaut tout de suite)
     int dlss = 0;          // Settings::dlss
     int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5
     int fsr = 0;           // Settings::fsr
@@ -274,6 +310,9 @@ struct Choix {
     int nettete = 0;       // 0 à 100
     int carte = 0;         // 0 automatique, puis les cartes de g_cartes
     int vibration = 100;   // 0 à 100
+    int overlap = 0;       // Settings::overlap_upload (essai macOS)
+    int fp16 = 0;          // Settings::fp16 (essai macOS)
+    int optimal_layouts = 0;   // Settings::optimal_layouts (essai macOS)
     int volume = 100;      // 0 à 100
     int langue = 0;        // 0 auto, puis kLanguages
     int fps = 0;           // compteur d'images
@@ -285,7 +324,9 @@ struct Choix {
 constexpr int kResolutions[] = {0, 720, 1080, 1440, 2160};
 constexpr int kCadences[] = {60, 90, 120, 144, 165};
 constexpr int kEchelles[] = {100, 85, 75, 67};
-Choix g_c, g_depart;
+Choix g_c, g_depart;   // g_depart : valeur au démarrage (badge « au prochain lancement ») ; jamais modifié
+Choix g_ecrit;         // valeur écrite sur disque : c'est à elle qu'une ligne se compare avant d'écrire
+                       // (une ligne ramenée à sa valeur de DÉMARRAGE au 2e passage doit être réécrite)
 std::vector<std::string> g_cartes;
 
 template <size_t N>
@@ -300,12 +341,26 @@ std::string minuscules(std::string s) {
         if (ch >= 'A' && ch <= 'Z') ch = (char)(ch - 'A' + 'a');
     return s;
 }
+// index du choix Format pour un ratio largeur/hauteur : 0 16:9, 1 21:9, 2 32:9, 3 auto (0/0). Un ratio inhabituel
+// va au plus proche (comme plus_proche pour la résolution : le menu ne connaît que ces trois formats) ; auto reste auto.
+int aspect_index(int x, int y) {
+    if (!x && !y) return 3;
+    const double kRatios[] = {16.0 / 9, 21.0 / 9, 32.0 / 9};
+    const double r = y ? (double)x / y : 0;
+    int m = 0;
+    for (int i = 1; i < 3; i++)
+        if (std::abs(kRatios[i] - r) < std::abs(kRatios[m] - r)) m = i;
+    return m;
+}
+constexpr int kAspectsX[] = {16, 21, 32};   // largeurs des trois formats (hauteur 9)
 Choix choix_de(const Settings& s) {
     Choix c;
     c.plein_ecran = s.borderless;
     c.resolution = plus_proche(kResolutions, s.resolution);
     c.hz = plus_proche(kCadences, s.refresh_rate);
     c.echelle = plus_proche(kEchelles, s.render_scale);
+    c.aspect = aspect_index(s.aspect_x, s.aspect_y);
+    c.fov = std::clamp(s.fov, 50, 200);
     c.dlss = std::clamp(s.dlss, 0, 5);
     c.dlss_modele = s.dlss_modele == 2;
     c.fsr = std::clamp(s.fsr, 0, 5);
@@ -320,15 +375,29 @@ Choix choix_de(const Settings& s) {
     c.fps = s.show_fps;
     c.taille = std::clamp(s.menu_size, 1, 3) - 1;
     c.cadence = s.frame_pacing;
+    c.overlap = s.overlap_upload;
+    c.fp16 = s.fp16;
+    c.optimal_layouts = s.optimal_layouts;
     c.brouillard = s.volumetric_fog;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
     return c;
 }
 void vers(const Choix& c, Settings& s) {
     s.borderless = c.plein_ecran != 0;
+    // 2026-12-11 : taille exacte. La classe de résolution est TOUJOURS écrite en clair (largeur exacte
+    // vidée) : settings() est le cliché du démarrage, « je ne touche pas la clé si la classe choisie
+    // égale celle du cliché » ressusciterait la largeur exacte du démarrage sur la hauteur nouvelle
+    // (3440x1440 -> 2160 -> 1440 réécrivait « 1440x3440 »). La protection du va-et-vient vit dans
+    // valeur_changee (comparaison à g_ecrit) : une ligne revenue à l'état écrit n'écrit rien, et une
+    // taille exacte « WxH » de même classe survit à un simple parcours (choix_de la cache en classe ;
+    // l'aide de la ligne Résolution le dit).
     s.resolution = kResolutions[c.resolution];
+    s.resolution_w = 0;
     s.refresh_rate = kCadences[c.hz];
     s.render_scale = kEchelles[c.echelle];
+    s.aspect_x = c.aspect == 3 ? 0 : kAspectsX[std::clamp(c.aspect, 0, 2)];
+    s.aspect_y = c.aspect == 3 ? 0 : 9;
+    s.fov = c.fov;
     s.dlss = c.dlss;
     s.dlss_modele = c.dlss_modele ? 2 : 1;
     s.fsr = c.fsr;
@@ -340,6 +409,9 @@ void vers(const Choix& c, Settings& s) {
     s.show_fps = c.fps != 0;
     s.menu_size = c.taille + 1;
     s.frame_pacing = c.cadence != 0;
+    s.overlap_upload = c.overlap != 0;
+    s.fp16 = c.fp16 != 0;
+    s.optimal_layouts = c.optimal_layouts != 0;
     s.volumetric_fog = c.brouillard != 0;
     s.mouse_speed = c.souris_vitesse;
 }
@@ -352,6 +424,15 @@ std::string tx_res(int v) {
 }
 std::string tx_hz(int v) { return std::to_string(kCadences[v]); }
 std::string tx_echelle(int v) { return v ? pourcent(kEchelles[v]) : T("echelle_natif"); }
+std::string tx_aspect(int v) {
+    static const char* const t[] = {"16:9", "21:9", "32:9"};
+    return v >= 0 && v < 3 ? t[v] : T("auto");
+}
+std::string tx_fov(int v) {
+    char b[16];
+    snprintf(b, sizeof b, "%d.%02dx", v / 100, v % 100);   // entiers, pas de %f : la locale mettrait une virgule
+    return b;
+}
 std::string tx_dlss(int v) {
     static const char* const t[] = {"non", "dlss_dlaa", "q_qualite", "dlss_equilibre", "q_perf", "q_ultra"};
     return T(t[std::clamp(v, 0, 5)]);
@@ -363,6 +444,7 @@ std::string tx_fsr(int v) {
 }
 std::string tx_fsr_version(int v) { return v == 1 ? "FSR 3.1" : v == 2 ? "FSR 4" : T("auto"); }
 std::string tx_nettete(int v) { return v ? pourcent(v) : T("aucune"); }
+
 std::string tx_carte(int v) { return v >= 1 && v <= (int)g_cartes.size() ? g_cartes[v - 1] : T("carte_auto"); }
 std::string tx_vib(int v) { return v ? pourcent(v) : T("aucune"); }
 std::string tx_volume(int v) { return v ? pourcent(v) : T("muet"); }
@@ -385,7 +467,9 @@ void ap_volume(int v) { audio_out::set_volume(v); }
 void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
 void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
+void ap_overlap(int v) { settings_vivants().overlap_upload = v != 0; }   // lu à chaque envoi (vk_render.cpp)
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
+void ap_fov(int v) { settings_vivants().fov = v; }                      // relu à chaque image (vk_render.cpp)
 
 // ---------------------------------------------------------------- lignes
 enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_NB };
@@ -418,9 +502,12 @@ void lignes_init() {
     };
     choix(V_GRAPHISMES, "aff", &Choix::plein_ecran, 1, tx_aff, false, "window_mode", ap_aff);
     choix(V_GRAPHISMES, "res", &Choix::resolution, 4, tx_res, true, "resolution");
+    choix(V_GRAPHISMES, "aspect", &Choix::aspect, 3, tx_aspect, true, "aspect_ratio");
     choix(V_GRAPHISMES, "hz", &Choix::hz, 4, tx_hz, true, "refresh_rate");
     choix(V_GRAPHISMES, "cadence", &Choix::cadence, 1, tx_oui_non, false, "frame_pacing", ap_cadence);
     choix(V_GRAPHISMES, "echelle", &Choix::echelle, 3, tx_echelle, true, "render_scale");
+    // champ de vision vertical : un curseur de 50 à 200 (le lambda curseur borne à 0-100), qui vaut tout de suite
+    g_lignes.push_back(Ligne{V_GRAPHISMES, G_CURSEUR, "fov", &Choix::fov, 50, 200, 5, tx_fov, false, "fov", ap_fov});
     choix(V_GRAPHISMES, "dlss", &Choix::dlss, 5, tx_dlss, true, "dlss");
     choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, 1, tx_dlss_modele, true, "dlss_model");
 #ifndef _WIN32   // brouillard volumétrique : réglage de la page Graphismes du launcher sous Linux (Steam Deck)
@@ -430,6 +517,13 @@ void lignes_init() {
     choix(V_GRAPHISMES, "fsr_version", &Choix::fsr_version, 2, tx_fsr_version, true, "fsr_version");
     curseur(V_GRAPHISMES, "nettete", &Choix::nettete, 10, tx_nettete, "fsr_sharpness", ap_nettete);
     choix(V_GRAPHISMES, "carte", &Choix::carte, (int)g_cartes.size(), tx_carte, true, "gpu");
+#ifndef _WIN32   // envoi des textures en chevauchement : essai macOS (vk_render.cpp), comme le brouillard sous Linux
+    choix(V_GRAPHISMES, "overlap", &Choix::overlap, 1, tx_oui_non, false, "overlap_upload", ap_overlap);
+#endif
+#ifdef __APPLE__   // essais macOS : précision réduite / dispositions optimales (relance)
+    choix(V_GRAPHISMES, "fp16", &Choix::fp16, 1, tx_oui_non, true, "fp16");
+    choix(V_GRAPHISMES, "optimal_layouts", &Choix::optimal_layouts, 1, tx_oui_non, true, "optimal_layouts");
+#endif
     curseur(V_CONTROLES, "vib", &Choix::vibration, 10, tx_vib, "vibration", ap_vib);
     if (settings().mouse_keyboard) {   // mode souris (lu au démarrage) : sa vitesse, qui vaut tout de suite
         Ligne l{V_CONTROLES, G_CURSEUR, "souris_vitesse", &Choix::souris_vitesse, 10, std::max(500, g_c.souris_vitesse), 10,
@@ -522,6 +616,68 @@ bool defaut_clavier() {
     return !memcmp(d.keys, settings().keys, sizeof d.keys);
 }
 
+// La valeur de la ligne diffère-t-elle de ce qui est ÉCRIT sur disque ? (g_ecrit, mis à jour après chaque
+// écriture réussie ; pas g_depart, la valeur du démarrage : une ligne changée puis ramenée à sa valeur de
+// démarrage au 2e passage du menu doit être réécrite, sinon le fichier garde la 1re valeur pour toujours.
+// Une ligne revenue à son point de départ dans le MÊME passage n'écrit rien : un va-et-vient ne peut pas
+// écraser une taille exacte « WxH » ni un format écrit à la main dans recomp.ini.) Les lignes de
+// touches/boutons (groupes key_/pad_) sont écrites clés par clés : toujours « changées ».
+bool valeur_changee(const std::string& groupe) {
+    if (groupe == "key_" || groupe == "pad_") return true;
+    if (groupe == "resolution") return g_c.resolution != g_ecrit.resolution;
+    if (groupe == "refresh_rate") return g_c.hz != g_ecrit.hz;
+    if (groupe == "render_scale") return g_c.echelle != g_ecrit.echelle;
+    if (groupe == "aspect_ratio") return g_c.aspect != g_ecrit.aspect;
+    if (groupe == "fov") return g_c.fov != g_ecrit.fov;
+    if (groupe == "dlss") return g_c.dlss != g_ecrit.dlss;
+    if (groupe == "dlss_model") return g_c.dlss_modele != g_ecrit.dlss_modele;
+    if (groupe == "fsr") return g_c.fsr != g_ecrit.fsr;
+    if (groupe == "fsr_version") return g_c.fsr_version != g_ecrit.fsr_version;
+    if (groupe == "fsr_sharpness") return g_c.nettete != g_ecrit.nettete;
+    if (groupe == "gpu") return g_c.carte != g_ecrit.carte;
+    if (groupe == "window_mode") return g_c.plein_ecran != g_ecrit.plein_ecran;
+    if (groupe == "language") return g_c.langue != g_ecrit.langue;
+    if (groupe == "vibration") return g_c.vibration != g_ecrit.vibration;
+    if (groupe == "overlap_upload") return g_c.overlap != g_ecrit.overlap;
+    if (groupe == "fp16") return g_c.fp16 != g_ecrit.fp16;
+    if (groupe == "optimal_layouts") return g_c.optimal_layouts != g_ecrit.optimal_layouts;
+    if (groupe == "volumetric_fog") return g_c.brouillard != g_ecrit.brouillard;
+    if (groupe == "mouse_speed") return g_c.souris_vitesse != g_ecrit.souris_vitesse;
+    if (groupe == "show_fps") return g_c.fps != g_ecrit.fps;
+    if (groupe == "menu_size") return g_c.taille != g_ecrit.taille;
+    if (groupe == "frame_pacing") return g_c.cadence != g_ecrit.cadence;
+    return true;   // clé inconnue de la table : on l'écrit, comme avant
+}
+
+// Après une écriture réussie, l'état écrit ne suit QUE les lignes parties sur disque (révision 4 :
+// copier g_c entier copiait aussi les champs changés en direct sans passer par une ligne —
+// Alt+Entrée/F11 basculent plein_ecran hors du menu ; l'état écrit déraillait alors de l'ini et
+// un vrai changement de la ligne Fenêtre, plus tard, paraissait « déjà écrit » et se perdait).
+void sync_ecrit(const std::string& groupe) {
+    if (groupe == "resolution") g_ecrit.resolution = g_c.resolution;
+    else if (groupe == "refresh_rate") g_ecrit.hz = g_c.hz;
+    else if (groupe == "render_scale") g_ecrit.echelle = g_c.echelle;
+    else if (groupe == "aspect_ratio") g_ecrit.aspect = g_c.aspect;
+    else if (groupe == "fov") g_ecrit.fov = g_c.fov;
+    else if (groupe == "dlss") g_ecrit.dlss = g_c.dlss;
+    else if (groupe == "dlss_model") g_ecrit.dlss_modele = g_c.dlss_modele;
+    else if (groupe == "fsr") g_ecrit.fsr = g_c.fsr;
+    else if (groupe == "fsr_version") g_ecrit.fsr_version = g_c.fsr_version;
+    else if (groupe == "fsr_sharpness") g_ecrit.nettete = g_c.nettete;
+    else if (groupe == "gpu") g_ecrit.carte = g_c.carte;
+    else if (groupe == "window_mode") g_ecrit.plein_ecran = g_c.plein_ecran;
+    else if (groupe == "language") g_ecrit.langue = g_c.langue;
+    else if (groupe == "vibration") g_ecrit.vibration = g_c.vibration;
+    else if (groupe == "overlap_upload") g_ecrit.overlap = g_c.overlap;
+    else if (groupe == "fp16") g_ecrit.fp16 = g_c.fp16;
+    else if (groupe == "optimal_layouts") g_ecrit.optimal_layouts = g_c.optimal_layouts;
+    else if (groupe == "volumetric_fog") g_ecrit.brouillard = g_c.brouillard;
+    else if (groupe == "mouse_speed") g_ecrit.souris_vitesse = g_c.souris_vitesse;
+    else if (groupe == "show_fps") g_ecrit.fps = g_c.fps;
+    else if (groupe == "menu_size") g_ecrit.taille = g_c.taille;
+    else if (groupe == "frame_pacing") g_ecrit.cadence = g_c.cadence;
+    // touches/boutons (key_/pad_) : écrits clés par clés, pas d'état par ligne à suivre
+}
 void enregistrer() {
     if (g_volume_change) {
         g_volume_change = false;
@@ -530,14 +686,28 @@ void enregistrer() {
     if (g_cles.empty()) return;
     Settings s = settings();
     vers(g_c, s);
+    // une ligne n'est écrite que si sa valeur diffère de ce qui est sur disque (valeur_changee/g_ecrit) ;
+    // un va-et-vient qui ramène une ligne à son point de départ n'écrit rien pour elle (une taille exacte
+    // « WxH » ou un format écrit à la main survit), une ligne revenue à sa valeur de DÉMARRAGE au 2e passage
+    // est réécrite (g_ecrit suit les écritures, g_depart ne bouge pas).
     std::vector<std::pair<std::string, std::string>> lignes;
     for (const auto& l : settings_lignes(s)) {
         const std::string groupe = l.first.compare(0, 4, "key_") == 0 ? "key_" : l.first.compare(0, 4, "pad_") == 0 ? "pad_" : l.first;
-        if (g_cles.count(groupe)) lignes.push_back(l);
+        if (g_cles.count(groupe) && valeur_changee(groupe)) lignes.push_back(l);
+    }
+    if (lignes.empty()) {   // rien de changé : pas d'écriture (ni le faux échec d'un appel vide)
+        g_cles.clear();
+        return;
     }
     const bool ok = settings_enregistrer(lignes);
     logf("menu", "%zu setting(s) %s %s", lignes.size(), ok ? "written to" : "could NOT be written to", settings().file.c_str());
-    if (ok) g_cles.clear();
+    if (ok) {   // l'état écrit ne suit que les lignes parties sur disque (cf. sync_ecrit)
+        g_cles.clear();
+        for (const auto& l : lignes) {
+            const std::string groupe = l.first.compare(0, 4, "key_") == 0 ? "key_" : l.first.compare(0, 4, "pad_") == 0 ? "pad_" : l.first;
+            sync_ecrit(groupe);
+        }
+    }
 }
 
 void ouvrir() {
@@ -823,6 +993,7 @@ void init() {
     g_c = choix_de(settings());
     g_c.volume = audio_out::volume();
     g_depart = g_c;
+    g_ecrit = g_c;   // au démarrage, le disque dit ce que dit le démarrage
     lignes_init();
     g_t0 = std::chrono::steady_clock::now();
     logf("menu", "in-game menu ready (F1, Insert, or the controller's centre button / Back + Start), %zu graphics card(s) listed",

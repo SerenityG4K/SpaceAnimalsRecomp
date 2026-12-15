@@ -53,7 +53,7 @@ struct KSession : KObject {
 
 uint32_t rd32(uint64_t a) {
     uint32_t v;
-    memcpy(&v, (void*)a, 4);
+    memcpy(&v, guest_ptr<void>(a), 4);
     return v;
 }
 
@@ -125,7 +125,7 @@ void parse(uint64_t buf, Parsed& p, Request& r) {
         bool pid = sh & 1;
         uint32_t ncopy = (sh >> 1) & 0xF, nmove = (sh >> 5) & 0xF;
         if (pid) {
-            memcpy(&r.pid, (void*)q, 8);
+            memcpy(&r.pid, guest_ptr<void>(q), 8);
             q += 8;
         }
         for (uint32_t i = 0; i < ncopy; i++, q += 4) r.copy_h.push_back(rd32(q));
@@ -209,8 +209,8 @@ void write_reply(uint64_t buf, uint64_t bufsize, const Request& r, bool tipc, bo
     w[1] = (uint32_t)nwords | (special ? 0x80000000u : 0);
     size_t total = w.size() * 4 + raw.size();
     if (total > bufsize) panic("IPC: response too large (%zu > %llu)", total, (unsigned long long)bufsize);
-    memcpy((void*)buf, w.data(), w.size() * 4);
-    memcpy((void*)(buf + w.size() * 4), raw.data(), raw.size());
+    memcpy(guest_ptr<void>(buf), w.data(), w.size() * 4);
+    memcpy(guest_ptr<void>(buf + w.size() * 4), raw.data(), raw.size());
 }
 
 }  // namespace
@@ -271,7 +271,7 @@ uint32_t ipc_send_sync_request(CPUState* ctx, uint32_t handle, uint64_t buf, uin
     std::vector<uint32_t> out_ids;
     if (tipc) {
         r.cmd = p.type - 16;
-        r.in = (const uint8_t*)p.data;
+        r.in = guest_ptr<const uint8_t>(p.data);
         r.in_size = 4ull * p.ndata;
     } else {
         uint64_t raw = (p.data + 15) & ~15ull;
@@ -279,7 +279,7 @@ uint32_t ipc_send_sync_request(CPUState* ctx, uint32_t handle, uint64_t buf, uin
         uint32_t dom_type = 0, dom_obj = 0, dom_size = 0, dom_nin = 0;
         if (ks->domain && (p.type == 4 || p.type == 6)) {
             uint8_t b[16];
-            memcpy(b, (void*)raw, 16);
+            memcpy(b, guest_ptr<void>(raw), 16);
             dom_type = b[0];
             dom_nin = b[1];
             dom_size = b[2] | (b[3] << 8);
@@ -301,7 +301,7 @@ uint32_t ipc_send_sync_request(CPUState* ctx, uint32_t handle, uint64_t buf, uin
         if (rd32(hdr) != SFCI)
             HLOG("ipc", "%s: unexpected CMIF header 0x%08x (type %u)", target->name.c_str(), rd32(hdr), p.type);
         r.cmd = rd32(hdr + 8);
-        r.in = (const uint8_t*)(hdr + 16);
+        r.in = guest_ptr<const uint8_t>(hdr + 16);
         size_t avail = 4ull * p.ndata - (hdr + 16 - p.data);
         r.in_size = ks->domain && dom_size >= 16 ? std::min<size_t>(dom_size - 16, avail) : avail;
         if (p.type == 5 || p.type == 7) {   // commandes de contrôle

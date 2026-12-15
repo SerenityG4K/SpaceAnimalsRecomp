@@ -258,9 +258,10 @@ std::shared_ptr<Service> make_hid(const char* n) {
 // (code du SDK) : { style, joueur, côté, - } ; la valeur : { amplitude basse, fréquence basse, amplitude haute,
 // fréquence haute } en flottants. Remplacée par une fonction native : la vibration va à la manette de l'hôte.
 void send_vibration_value(CPUState* ctx) {
-    const uint8_t* h = (const uint8_t*)ctx->x[0];
-    const float* v = (const float*)ctx->x[1];
-    if (h && v) host_set_vibration(h[2] == 1 ? 1 : 0, v[0], v[1], v[2], v[3]);
+    if (!ctx->x[0] || !ctx->x[1]) return;
+    const auto* h = guest_ptr<const uint8_t>(ctx->x[0]);
+    const auto* v = guest_ptr<const float>(ctx->x[1]);
+    host_set_vibration(h[2] == 1 ? 1 : 0, v[0], v[1], v[2], v[3]);
 }
 
 struct Registrar {

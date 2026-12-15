@@ -66,10 +66,28 @@ def linux():
     print(f"OK {fini} ({os.path.getsize(fini) / 1e6:.1f} Mo)")
     return 0
 
+def darwin():
+    """macOS : le launcher natif est le paquet .app autonome (recomp/paquet_macos.py : SDL3 + MoltenVK
+    embarqués, signature intacte après lancement). Le GUI lanceur Win32/Direct2D (lanceur.cpp) n'est pas
+    porté sur macOS ; le menu en jeu (F1) et le paquet .app tiennent le rôle de launcher.
+
+      python3 construire.py [--out <chemin.app>]
+    """
+    import runpy
+    paquet = os.path.join(ICI, "..", "paquet_macos.py")
+    argv = ["paquet_macos.py"]
+    if "--out" in sys.argv:
+        argv += ["--out", sys.argv[sys.argv.index("--out") + 1]]
+    sys.argv = argv
+    runpy.run_path(paquet, run_name="__main__")
+    return 0
+
 
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
+    if sys.platform == "darwin":
+        return darwin()
     if sys.platform.startswith("linux"):
         return linux()
     # à la racine du projet, comme dans le paquet (recomp/ à côté) ; autre nom avec --out si lanceur.exe tourne.

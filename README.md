@@ -7,7 +7,8 @@
 > As with anything on the internet, you run the code at your own discretion.
 
 **SpaceAnimalsRecomp is a static recompilation of Star Fox (Nintendo Switch 2, update 2.0.0) into a native Windows
-application (and, since 1.2.0, an experimental Linux one): StarFox Remake [recompiled].** The game's ARM64 code is
+application (and, since 1.2.0, an experimental Linux one; an experimental Apple Silicon macOS port lives on the
+fork): StarFox Remake [recompiled].** The game's ARM64 code is
 translated to C++ and compiled to x86-64 on your PC, the Switch 2 graphics API (NVN) runs on Vulkan, and the game's
 shaders are translated to SPIR-V. There is no emulation: the whole game runs as a native program. The goal is a full PC
 version of your own copy of the game: a launcher, PC display options, keyboard, mouse and controller, and the game's
@@ -148,6 +149,15 @@ What's different on Linux:
 - A too-bright picture was reported on some setups ([#21](https://github.com/SerenityG4K/SpaceAnimalsRecomp/issues/21)):
   if you see it, a bug report there helps.
 
+### macOS (experimental, Apple Silicon)
+
+A native Apple Silicon port lives on the [`port/macos-arm64`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/port/macos-arm64)
+branch of the fork. It keeps the ARM64 → C++ recompilation and runs NVN on Vulkan through **MoltenVK → Metal** — no
+Rosetta and no x86 build. Tested on an Apple M2 Pro. It is built from source (there is no release package yet); the
+port plan and findings are in `docs/plans/`. The in-game menu (F1) › **GRAPHICS** has an experimental **Texture upload
+(test)** option that overlaps texture copies with deswizzling on heavy loads. Mission completion, alternate routes and
+credits still need an interactive play session to verify on this platform.
+
 ## Where are my saves?
 
 In `%APPDATA%\SpaceAnimalsRecomp\save` (since 1.0.3; saves from an older version are copied there the first time),
@@ -167,7 +177,7 @@ logs). It never touches your copy of the game, and keeps your saves unless you a
   console as a single `.nup` file (title ID `0400E88025B1A000`). The launcher tells you if the file isn't the right
   game or version.
 - Windows 10 or 11 (or Linux, experimental) on x86-64 with AVX2, a GPU with Vulkan 1.3, and 32 GB of RAM
-  (recommended).
+  (recommended). An experimental Apple Silicon macOS port (MoltenVK) lives on the fork's `port/macos-arm64` branch.
 
 ## Status
 

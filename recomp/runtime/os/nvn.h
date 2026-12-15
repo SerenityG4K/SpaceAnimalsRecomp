@@ -20,9 +20,10 @@ namespace nvn {
 
 #define A(n) (ctx->x[n])
 inline void R(CPUState* ctx, uint64_t v) { ctx->x[0] = v; }
+// Les adresses restent invitées jusqu'à leur déréférencement côté hôte.
 template <class T>
-inline T* P(uint64_t a) { return (T*)a; }
-inline const char* S(uint64_t a) { return a ? (const char*)a : "(null)"; }
+inline T* P(uint64_t a) { return a ? guest_ptr<T>(a) : nullptr; }
+inline const char* S(uint64_t a) { return a ? P<const char>(a) : "(null)"; }
 
 struct Reg {
     Reg(const char* n, RecompFn f) { nvn_impls()[n] = f; }
@@ -46,12 +47,12 @@ constexpr uint32_t OBJ_MAGIC = 0x4E564831;   // « NVH1 »
 extern std::atomic<uint32_t> g_obj_id;
 inline uint64_t obj_key(uint64_t a) {
     if (!a) return 0;
-    uint64_t v = *(volatile uint64_t*)a;
+    uint64_t v = *P<volatile uint64_t>(a);
     return (v >> 32) == OBJ_MAGIC ? (1ull << 63) | (v & 0xffffffffu) : a;
 }
 inline uint64_t obj_new(uint64_t a) {
     uint32_t id = g_obj_id++;
-    *(volatile uint64_t*)a = ((uint64_t)OBJ_MAGIC << 32) | id;
+    *P<volatile uint64_t>(a) = ((uint64_t)OBJ_MAGIC << 32) | id;
     return (1ull << 63) | id;
 }
 

@@ -6,16 +6,26 @@ en-têtes de la glibc) : un seul compilateur, fourni avec le paquet, compile le 
 l'édition de liens. SDL3 (fenêtre, son, manettes) et glslang sont fournis aussi, dans outils/.
 """
 import os
+import platform
+import re
+import shutil
+import subprocess
 import sys
 
 LINUX = sys.platform.startswith("linux")
-EXE = "" if LINUX else ".exe"            # suffixe des exécutables (recomp_main, lanceur)
+DARWIN = sys.platform == "darwin"
+EXE = "" if LINUX or DARWIN else ".exe"      # suffixe des exécutables (recomp_main, lanceur)
 ICI = os.path.dirname(os.path.abspath(__file__))   # recomp/
 RACINE = os.path.dirname(ICI)
 # glibc visée par zig : celle du Steam Runtime « sniper » (Debian 11). Le jeu est construit sur le PC du joueur, mais
 # une cible fixe rend la construction identique d'un PC à l'autre (mêmes empreintes d'objets) et l'exécutable
 # démarre sur toute distribution au moins aussi récente.
 CIBLE_LINUX = "x86_64-linux-gnu.2.31"
+# Port macOS du poste de développement : Apple silicon seulement. Le CPU reste explicite plutôt que « native » pour que
+# deux objets construits avec la même ligne de drapeaux aient la même cible (RECOMP_MACOS_CPU l'impose autrement).
+CIBLE_DARWIN_ARCH = "arm64"
+CIBLE_DARWIN_CPU = os.environ.get("RECOMP_MACOS_CPU", "apple-m2")
+RECOMP_MEM_OFFSET_DARWIN = 0x1000000000
 
 
 def dossiers_outils():
@@ -30,6 +40,54 @@ def outil(*chemin):
         if os.path.exists(p):
             return p
     return None
+
+
+def _commande_texte(args):
+    """stdout d'une commande courte du système, vide si elle n'est pas disponible."""
+    try:
+        r = subprocess.run(args, capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
+def clang_cxx_darwin():
+    """clang++ d'Apple sous macOS : RECOMP_CXX, sinon celui du Xcode actif (xcrun), sinon celui du PATH."""
+    choix = os.environ.get("RECOMP_CXX")
+    if choix:
+        return choix
+    return _commande_texte(["xcrun", "-f", "clang++"]) or shutil.which("clang++") or "clang++"
+
+
+def sdk_macos():
+    """SDK macOS explicite de la construction (RECOMP_MACOS_SDK, sinon le SDK macOS actif)."""
+    return os.environ.get("RECOMP_MACOS_SDK") or _commande_texte(["xcrun", "--sdk", "macosx", "--show-sdk-path"])
+
+
+def sdk_macos_version():
+    return _commande_texte(["xcrun", "--sdk", "macosx", "--show-sdk-version"])
+
+
+def version_cible_macos():
+    """Version minimale de macOS visée : RECOMP_MACOS_DEPLOYMENT, sinon le système hôte (majeur.mineur)."""
+    choix = os.environ.get("RECOMP_MACOS_DEPLOYMENT")
+    if choix:
+        return choix
+    m = re.match(r"(\d+\.\d+)", platform.mac_ver()[0] or "")
+    return m.group(1) if m else "14.0"
+
+
+def cible_darwin(cxx):
+    """Drapeaux de cible du compilateur macOS : arm64, CPU Apple silicon, SDK et version de déploiement explicites.
+    Même interface que cible_linux ; ici la cible ne dépend pas du chemin de clang++."""
+    flags = ["-arch", CIBLE_DARWIN_ARCH, "-mcpu=" + CIBLE_DARWIN_CPU,
+             "-mmacosx-version-min=" + version_cible_macos(),
+             "-D_XOPEN_SOURCE=700", "-D_DARWIN_C_SOURCE",
+             f"-DRECOMP_MEM_OFFSET={RECOMP_MEM_OFFSET_DARWIN:#x}"]
+    sdk = sdk_macos()
+    if sdk:
+        flags += ["-isysroot", sdk]
+    return flags
 
 
 def zig_cxx():
@@ -84,9 +142,28 @@ def cible_linux(cxx):
 
 
 def sdl3():
-    """(dossier des en-têtes, dossier de libSDL3.so) fournis avec le paquet, ou (None, None)."""
+    """(dossier des en-têtes, dossier de la bibliothèque SDL3) fournis avec le paquet ou installés sur l'hôte."""
     inc, lib = outil("sdl3", "include"), outil("sdl3", "lib")
-    return (inc, lib) if inc and lib else (None, None)
+    if inc and lib:
+        return inc, lib
+    if DARWIN:
+        # Pas de SDL3 dans le paquet de développement macOS : Homebrew est la source de développement. Les liens de
+        # /opt/homebrew suffisent en général ; opt/sdl3 garde le cas d'un keg non relié. /usr/local reste le repli Intel.
+        prefixes = []
+        homebrew = os.environ.get("HOMEBREW_PREFIX")
+        if homebrew:
+            prefixes += [homebrew, os.path.join(homebrew, "opt", "sdl3")]
+        prefixes += ["/opt/homebrew", "/opt/homebrew/opt/sdl3", "/usr/local", "/usr/local/opt/sdl3"]
+        vus = set()
+        for pre in prefixes:
+            if pre in vus:
+                continue
+            vus.add(pre)
+            inc = os.path.join(pre, "include")
+            lib = os.path.join(pre, "lib")
+            if os.path.exists(os.path.join(inc, "SDL3", "SDL.h")) and os.path.exists(os.path.join(lib, "libSDL3.dylib")):
+                return inc, lib
+    return None, None
 
 
 def glslang():
@@ -110,6 +187,38 @@ def _meminfo():
     return v
 
 
+def _memoire_libre_darwin():
+    """(Go disponibles, Go validables) sous macOS, d'après vm_stat et vm.swapusage.
+
+    macOS n'a pas MemAvailable : les pages libres, inactives, spéculatives et purgeables sont reprises avant de créer
+    des pages compressées ou d'échanger. C'est une borne de conduite des compilations, pas une mesure exacte du système.
+    """
+    r = subprocess.run(["vm_stat"], capture_output=True, text=True, timeout=5)
+    if r.returncode:
+        raise OSError("vm_stat")
+    m = re.search(r"page size of (\d+) bytes", r.stdout)
+    if not m:
+        raise OSError("vm_stat: page size")
+    taille_page = int(m.group(1))
+    pages = {}
+    for ligne in r.stdout.splitlines():
+        m = re.match(r"^(.+?):\s+(\d+)\.$", ligne.strip())
+        if m:
+            pages[m.group(1)] = int(m.group(2))
+    try:
+        disponibles = (pages["Pages free"] + pages["Pages inactive"] + pages["Pages speculative"] +
+                       pages["Pages purgeable"])
+    except KeyError as e:
+        raise OSError("vm_stat: " + str(e)) from e
+    ram = disponibles * taille_page
+    swap = 0
+    r = subprocess.run(["sysctl", "vm.swapusage"], capture_output=True, text=True, timeout=5)
+    m = re.search(r"free\s*=\s*([0-9]+(?:\.[0-9]+)?)M", r.stdout)
+    if r.returncode == 0 and m:
+        swap = int(float(m.group(1)) * 1e6)
+    return ram / 1e9, (ram + swap) / 1e9
+
+
 def memoire_libre():
     """(Go de RAM disponibles, Go « validables » disponibles). Linux : MemAvailable, et MemAvailable + SwapFree (Linux
     surengage : la mémoire validable de Windows n'a pas d'équivalent strict). Lève OSError si illisible."""
@@ -120,6 +229,8 @@ def memoire_libre():
         m = _meminfo()
         ram = m.get("MemAvailable", 0)
         return ram / 1e9, (ram + m.get("SwapFree", 0)) / 1e9
+    if DARWIN:
+        return _memoire_libre_darwin()
     import ctypes
 
     class Etat(ctypes.Structure):
@@ -175,9 +286,40 @@ def memoire_processus_linux(pid):
         a_voir += _enfants_linux(p)
     return total / 1e9
 
+def memoire_processus_darwin(pid):
+    """Mémoire (Go) d'un processus macOS et de ses descendants actuels, d'après leur RSS ps ; 0 si illisible.
+    ps ne donne pas le pic : cette borne sert seulement au garde-fou de parallélisme des compilations."""
+    try:
+        r = subprocess.run(["ps", "-xo", "pid=,ppid=,rss="], capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    if r.returncode:
+        return 0
+    infos, enfants = {}, {}
+    for ligne in r.stdout.splitlines():
+        champs = ligne.split()
+        if len(champs) != 3 or not champs[0].isdigit() or not champs[1].isdigit():
+            continue
+        p, ppid = int(champs[0]), int(champs[1])
+        infos[p] = int(champs[2]) * 1024 if champs[2].isdigit() else 0
+        enfants.setdefault(ppid, []).append(p)
+    if pid not in infos:
+        return 0
+    total, vus, a_voir = 0, set(), [pid]
+    while a_voir:
+        p = a_voir.pop()
+        if p in vus:
+            continue
+        vus.add(p)
+        total += infos.get(p, 0)
+        a_voir += enfants.get(p, [])
+    return total / 1e9
+
 
 def avx2():
-    """Le processeur a-t-il l'AVX2 ? (Linux : /proc/cpuinfo ; Windows : IsProcessorFeaturePresent)"""
+    """Le processeur a-t-il l'AVX2 ? (Linux : /proc/cpuinfo ; Windows : IsProcessorFeaturePresent)."""
+    if DARWIN:
+        return False   # Apple silicon n'a pas d'AVX2 ; le port macOS ne l'exige pas.
     if LINUX:
         try:
             with open("/proc/cpuinfo") as f:
@@ -193,10 +335,12 @@ def avx2():
 
 def dossier_donnees():
     """Dossier des données du joueur hors de l'installation : %APPDATA%\\SpaceAnimalsRecomp sous Windows,
-    $XDG_DATA_HOME/SpaceAnimalsRecomp (~/.local/share/…) sous Linux, comme runtime/os/svc_fs.cpp. None si inconnu."""
+    $XDG_DATA_HOME/SpaceAnimalsRecomp (~/.local/share/…) sous Linux, ~/Library/Application Support/… sous macOS."""
     if LINUX:
         base = os.environ.get("XDG_DATA_HOME") or (os.path.join(os.environ["HOME"], ".local", "share")
                                                    if os.environ.get("HOME") else None)
+    elif DARWIN:
+        base = os.path.join(os.environ["HOME"], "Library", "Application Support") if os.environ.get("HOME") else None
     else:
         base = os.environ.get("APPDATA")
     return os.path.join(base, "SpaceAnimalsRecomp") if base else None

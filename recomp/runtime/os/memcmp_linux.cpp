@@ -6,8 +6,9 @@
 // clé de pipeline, étage de textures sauté, bloc de la banque 2, cible de rendu), ≈ 5 Ko par dessin. Mesuré le
 // 2026-11-30 (Meteo, 165 Hz, i5-13600KF) : dans les scènes à 3 700 dessins par image, bcmp prenait 39 % du fil du GPU,
 // qui passait au-delà de la période d'écran (6,06 ms). Les définitions fortes ci-dessous remplacent celles de zig.
-// Windows (g++ et sa bibliothèque C) n'est pas concerné : rien n'est compilé ici pour lui.
-#ifndef _WIN32
+// Windows (g++ et sa bibliothèque C) n'est pas concerné : rien n'est compilé ici pour lui. Darwin non plus à ce
+// stade : le plan macOS impose le memcmp système jusqu'à ce qu'un profilage démontre qu'un remplacement est utile.
+#if !defined(_WIN32) && !defined(__APPLE__)
 #include <immintrin.h>
 #include <cstddef>
 #include <cstdint>

@@ -136,7 +136,7 @@ std::shared_ptr<Service> make_timezone() {
             lt.tm_isdst = -1;
             int64_t t = (int64_t)mktime(&lt);
             auto b = r.out_buf();
-            if (b.addr && b.size >= 8) memcpy((void*)b.addr, &t, 8);
+            if (b.addr && b.size >= 8) memcpy(guest_ptr<void>(b.addr), &t, 8);
             r.push<uint32_t>(1);
             return true;
         }

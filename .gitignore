@@ -6,6 +6,16 @@ recomp/build/
 recomp/out/
 recomp/launcher/extraits/
 recomp/launcher/build/
+# sorties privées de vérification/banc (dérivées du jeu)
+recomp/bench/results/
+recomp/verif/rapports/
+# artefacts macOS/objets locaux : jamais dans le dépôt source
+*.dylib
+*.so
+*.a
+*.o
+*.dSYM/
+*.app/
 # outils téléchargés (outils.py), launcher compilé, réglages et mises à jour locales
 recomp/outils/
 outils/

@@ -116,6 +116,8 @@ std::string sha1_16(const uint8_t* d, size_t n);
 
 // Exécute une liste de commandes (soumission à la file).
 void nvn_execute(const std::vector<Op>& ops);
+// Précompile en parallèle les pipelines graphics manquants de plusieurs lots Cmds (fil GPU, revue agy).
+size_t nvn_precompile_batch(const std::vector<const std::vector<Op>*>& batches);
 // Présentation d'une texture de fenêtre (nvnQueuePresentTexture).
 void nvn_present(uint64_t texture_obj, uint64_t frame);
 

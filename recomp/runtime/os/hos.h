@@ -79,6 +79,12 @@ constexpr uint64_t NATIVE_BASE = 0x7F7F000000ull;  // adresses fictives des fonc
 constexpr uint64_t USER_EXC_CTX = 0x7F70000000ull;  // GetInfo 20 (dans KMISC, hors des TLR)
 constexpr uint64_t RTLD_DATA = 0x7F71000000ull;     // variables que rtld partage avec nn::ro
 
+// Conversion explicite d'une adresse canonique invitée en pointeur hôte. Les registres,
+// descripteurs IPC, clés d'objets et métadonnées restent canoniques ; seule la frontière de
+// déréférencement utilise cette conversion (RECOMP_MEM_OFFSET est nul sur les cibles identité).
+template <class T>
+inline T* guest_ptr(uint64_t a) { return reinterpret_cast<T*>(GPTR(a)); }
+
 enum : uint32_t {  // svc::MemoryState
     MS_FREE = 0x00, MS_IO = 0x01, MS_STATIC = 0x02, MS_CODE = 0x03, MS_CODEDATA = 0x04,
     MS_NORMAL = 0x05, MS_SHARED = 0x06, MS_ALIAS = 0x07, MS_ALIASCODE = 0x08,
