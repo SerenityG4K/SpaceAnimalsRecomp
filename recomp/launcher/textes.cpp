@@ -229,6 +229,12 @@ const Texte TEXTES[] = {
     {"reg_vib", L"Vibrations", L"Rumble"},
     {"reg_vib_aide", L"manettes Xbox, PS4, PS5, Pro", L"Xbox, PS4, PS5, Pro controllers"},
     {"vib_aucune", L"Aucune", L"Off"},
+#ifdef _WIN32
+    {"reg_hdr", L"Vibrations HD", L"HD Rumble"},
+    {"reg_hdr_aide",
+     L"Vibrations précises pour DualSense, Switch Pro, Xbox et Steam Controller, par RenHDrum. Désactivé : vibrations normales du jeu.",
+     L"Precise rumble for DualSense, Switch Pro, Xbox and Steam Controller, by RenHDrum. Off: the game's normal rumble."},
+#endif
     {"reg_fond", L"Fond animé", L"Background"},
     {"fond_extraits", L"Extraits du jeu", L"Game footage"},
     {"fond_sobre", L"Sobre", L"Plain"},
@@ -350,6 +356,7 @@ const Texte TEXTES[] = {
     {"e_recompiler", L"Recompilation ARM64 → C++ → x86-64", L"Recompiling ARM64 → C++ → x86-64"},
     {"e_lier", L"Édition de liens", L"Linking"},
     {"e_shaders", L"Traduction des shaders", L"Translating the shaders"},
+    {"e_son", L"Extraction des sons pour la manette", L"Extracting controller sounds"},
     {"e_pipelines", L"Compilation des shaders pour votre GPU", L"Compiling the shaders for your GPU"},
     {"cons_ecoule", L"écoulé", L"elapsed"},
     {"cons_fini", L"Terminé : le jeu est prêt.", L"Done: the game is ready."},

@@ -11,3 +11,6 @@ sdk _ZN2nn2os15GetCurrentFiberEv
 # coroutines du moteur (assembleur maison façon boost.context) : changement de contexte
 # (sauve les registres préservés, range sp dans *x0, reprend le contexte *x1) → fibres Windows
 main 0xba33c30
+
+# Wwise 2024.1.13 (AK::SoundEngine::PostEvent) : journalisation optionnelle des événements audio
+main 0xbc3cc80

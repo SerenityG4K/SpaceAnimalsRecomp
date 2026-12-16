@@ -110,10 +110,13 @@ def objet_a_jour(obj, cles):
 def compile_one(cxx, src, obj, flags):
     extra = b""
     osdir = os.path.join(RUNTIME, "os")
-    if os.path.dirname(os.path.abspath(src)) == osdir:
-        # couche hôte (runtime/os) : dépend aussi de ses propres en-têtes
-        extra = b"".join(open(os.path.join(osdir, h), "rb").read()
-                         for h in sorted(os.listdir(osdir)) if h.endswith(".h"))
+    rhdir = os.path.join(RUNTIME, "renhdrum")
+    if os.path.dirname(os.path.abspath(src)) in (osdir, rhdir):
+        # couche hôte (runtime/os) et pont RenHDrum : dépendent aussi de leurs en-têtes
+        for d in (osdir, rhdir):
+            if os.path.isdir(d):
+                extra += b"".join(open(os.path.join(d, h), "rb").read()
+                                  for h in sorted(os.listdir(d)) if h.endswith(".h"))
     cles = cles_objet(flags, open(src, "rb").read(), extra)
     key = cles[0]
     stamp = obj + ".key"

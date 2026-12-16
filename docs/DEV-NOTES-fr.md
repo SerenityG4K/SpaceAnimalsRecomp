@@ -3931,7 +3931,7 @@ de la fenêtre à la dernière étape de la présentation. Fermé, il ne coûte 
   vérification de Dear ImGui qui échoue est notée dans le journal (`menu`), elle n'arrête pas la partie.
 
 **Ouverture.** F1 toujours ; Inser aussi, sauf si le joueur l'a donnée à une action ; à la manette, le bouton central
-(Guide, PS, Home) ou Back et Start ensemble. Le premier bouton de l'accord part au jeu avant que le menu s'ouvre : le
+(Guide, PS, Home), le clic du pavé tactile, ou Back et Start ensemble. Le premier bouton de l'accord part au jeu avant que le menu s'ouvre : le
 jeu se met donc souvent en pause, ce qui tombe bien. Les neuf premières secondes, un rappel « Réglages F1 » est montré
 en bas à gauche (pas pendant le relevé des shaders : `RECOMP_WINDOW_HIDDEN` ; `RECOMP_NO_MENU_HINT=1` le coupe).
 
@@ -4353,6 +4353,7 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   contrôle rapide. **Pas vérifié** : une vraie mise à jour depuis GitHub avec ce `maj.py` (la première sera celle
   d'après la 1.3.0).
 
+
 ## Reconstruction avec un mod et Python fourni ; essai en ligne (2026-12-16 ; pas publié)
 
 - Défaut trouvé par l'utilisateur dans la 1.3.0 avant sa sortie : avec un mod qui a un `hooks.txt` (SpaceAnimalsMP),
@@ -4403,3 +4404,55 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   locuteurs natifs.
 - Guide du modding : `recomp/MODDING.md`, exporté en `docs/MODDING.md` (`depot.py`), écrit par un agent d'après le
   code (ses exemples compilés avec la GCC 16.2 et le Clang 23 des outils ; commandes Linux et zig pas essayées).
+
+## Vibrations HD (RenHDrum) (Windows seulement)
+
+- Le moteur de vibrations HD (`recomp/runtime/renhdrum/renhdrum_recomp_bridge.{c,h}` et `renhdrum.h`, pont C générique
+  de RenHDrum 0.8.0, compilé uniquement sous Windows par `link.py`, avec les fonctions hôtes `hos_log`, `hos_now_ns` et
+  `hos_sdl_init` dans `recomp/runtime/os/renhdrum_hote.cpp`) charge dynamiquement `renhdrum.dll` placée à côté de
+  `recomp_main.exe` (`outils/renhdrum/renhdrum.dll` téléchargée avec contrôle SHA-256 par `outils.py`, copiée par
+  `preparer.py` à la fin de l'étape `lier`).
+- Points d'accroche dans le runtime (`recomp/runtime/os/input.cpp`, tous sous `#ifdef _WIN32`) :
+  - `init()` : `rh_set_switch_gen(2)`, `rh_load()`, `rh_set_enabled(settings().hd_rumble)` puis `suivre_pads()` (qui
+    appelle `rh_attach()` en écartant les manettes virtuelles Steam Input via `SDL_GetGamepadSteamHandle` et
+    `28DE:11FF`, et `rh_detach()` avant `SDL_CloseGamepad()`).
+  - `host_set_vibration()` : transmet les valeurs brutes (amplitudes et fréquences basse/haute par côté, sans l'échelle
+    `vibration`) à `rh_vibration()` hors verrou `g_vib_lk`.
+  - `appliquer_vibrations()` : appelle `rh_permit(actif)` lors des changements de focus ou d'ouverture du menu F1, et
+    saute `SDL_RumbleGamepad()` pour chaque manette revendiquée (`rh_pad_is_claimed()`).
+  - `input_fermer()` : appelle `rh_shutdown()`, puis sous `g_pads_lk` coupe la vibration et ferme toutes les manettes
+    SDL avant de quitter (`present.cpp` `WM_CLOSE` et sortie Linux, `kernel.cpp` SVC `0x07`, `record.cpp`
+    `RECOMP_RECORD_EXIT` ; jamais dans les gestionnaires de plantage).
+- Réglages et désactivation : interrupteur `hd_rumble = 1` dans `recomp.ini` (menu F1 › Contrôles, page dynamique
+  Réglages HD Rumble alimentée par `rh_option_*` et sauvée dans `renhdrum.ini`, et launcher › Réglages). Pour revenir
+  aux vibrations classiques : `hd_rumble = 0`, `RECOMP_HD_RUMBLE=0`, ou supprimer `renhdrum.dll` à côté de
+  `recomp_main.exe` (le jeu bascule sans erreur sur les vibrations SDL normales). Sous Linux, la voie SDL d'origine
+  reste inchangée.
+
+## Haut-parleur de la manette (Windows seulement)
+
+- **Construction de la table** (`recomp/launcher/son_renhdrum.py`, étape `son` de `preparer.py`, après `shaders`) : lit
+  la copie `.nup` du joueur (en lecture seule, via `DataZip` de `recomp/shaders/romfs_shaders.py`), associe les
+  événements Wwise à leur nom (FNV-1 32 bits) et à leur bus audio, classe les événements en `WEAPON` / `HIT` / `ENV` /
+  `UI`, suit les conteneurs `Switch` (`player=self`, `split_screen=none`, `wing_status=not_broken`) en écartant les bus
+  de vibration Wwise Motion (`motion_master`, `rumble_*`, `lfe_*`), et rassemble les médias WEM (`0x3041` Opus et
+  `0x8311` Platinum ADPCM) dans `recomp/build/full/renhdrum_snd.bin` (format `RHSND1`, jamais distribué ni suivi dans
+  git). Une erreur de l'étape `son` écrit un avertissement et laisse la construction se poursuivre.
+- **Décodeurs** :
+  - **libopus 1.6.1** (BSD-3-Clause) : téléchargé par `outils.py` avec contrôle SHA-256 dans `outils/opus/` (réduit à
+    `include/`, `celt/`, `silk/`, `src/` et `COPYING`), compilé statiquement sous Windows par `link.py` (décodeur seul
+    en flottant, CELT + SILK + multistream 4 canaux, `-ffunction-sections -fdata-sections` + `-Wl,--gc-sections`).
+  - **Platinum ADPCM (`0x8311`)** : `recomp/runtime/os/ptadpcm.{h,cpp}`, table et algorithme adaptés de vgmstream
+    (licence ISC), blocs entrelacés de `36 × canaux` octets pour 64 échantillons.
+- **Exécution** (`recomp/runtime/os/hle_wwise.cpp`) : le crochet sur `AK::SoundEngine::PostEvent` (`main+0xbc3cc80`,
+  `recomp/hooks.txt`) appelle toujours la fonction d'origine avant toute chose (la sortie principale Wwise reste
+  intacte). Sous `#ifdef _WIN32`, si `renhdrum_snd.bin` est présent à côté de `recomp_main.exe`, chaque événement classé
+  interroge `rh_game_audio_route(cls)` ; uniquement lorsque le bit `RENHDRUM_ROUTE_PAD` est levé, une variante est tirée
+  au hasard et poussée sans blocage dans une file circulaire vers un fil de diffusion dédié (cache LRU PCM plafonné à
+  64 Mo par `source_id`, en `shared_ptr` pour qu'une lecture en cours finisse même après éviction). Comme le cœur
+  RenHDrum attend un flux continu (tampon circulaire court par voix), ce fil pousse chaque lecture en temps réel d'après
+  `steady_clock` (avec 40 ms de pré-tampon, un `voice_id` unique et au plus 16 voix simultanées) via
+  `rh_game_audio_push()`, et `hle_wwise_son_actif()` démasque les réglages de haut-parleur dans le menu en jeu. Le fil
+  est arrêté proprement par `hle_wwise_fermer()` dans `input_fermer()` avant `rh_shutdown()`. Si `renhdrum_snd.bin` est
+  absent, la fonction est désactivée avec une ligne au journal. Sous Linux, seul le crochet de journalisation
+  `RECOMP_WWISE_LOG=1` est compilé.

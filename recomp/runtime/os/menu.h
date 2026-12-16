@@ -1,7 +1,7 @@
 // Menu en jeu (menu.cpp) : les réglages pendant la partie, dessinés par-dessus l'image du jeu à la dernière étape de
-// la présentation. F1 (ou Inser) l'ouvre et le ferme ; à la manette, le bouton central (Guide, PS, Home), ou Back et
-// Start ensemble (Share et Options, − et +). Tant qu'il est ouvert, le jeu ne reçoit ni clavier ni manette ; il
-// continue de tourner (mettre le jeu en pause d'abord).
+// la présentation. F1 (ou Inser) l'ouvre et le ferme ; à la manette, le bouton central (Guide, PS, Home), le clic
+// du pavé tactile, ou Back et Start ensemble (Share et Options, − et +). Tant qu'il est ouvert, le jeu ne reçoit ni
+// clavier ni manette ; il continue de tourner (mettre le jeu en pause d'abord).
 //
 // D'après le menu des recompilations Switch 2 de MagicBeanDev (Longshot, GPLv3 :
 // https://git.magicbean.dev/MagicBeanDev/Longshot, gpu/vk/vk_menu.cpp, vk_imgui.cpp, vk_ui.h) : même principe (Dear
@@ -21,6 +21,8 @@
 namespace hos {
 // journal (hos.h) : redéclaré ici, menu.cpp et menu_vk.cpp n'incluent pas hos.h (qui tire cpu.h)
 void logf(const char* tag, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+// hle_wwise.cpp (hos.h) : vrai si la table des sons du haut-parleur manette est chargée et active
+bool hle_wwise_son_actif();
 
 namespace menu {
 

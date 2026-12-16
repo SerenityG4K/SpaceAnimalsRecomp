@@ -11,6 +11,7 @@ mise à jour, seules les étapes dont le code a changé sont refaites) :
   recompiler  code ARM64 → C++ → objets x86-64 (fullbuild.py, ≈ 35 min sur 16 fils ; objets inchangés réutilisés)
   lier        exécutable recomp/build/full/recomp_main.exe (link.py)
   shaders     shaders du jeu extraits de la romfs puis traduits en SPIR-V (romfs_shaders.py, shaderc.py)
+  son         table audio des sons du jeu pour le haut-parleur de la manette (son_renhdrum.py)
   pipelines   tous les shaders compilés pour ce GPU (recomp_main --precompile → pipelines.cache) : aucune saccade ;
               une fois par exécutable construit, le jeu est aussi lancé quelques secondes pour relever les shaders qu'il
               crée au démarrage (absents des paquets de la romfs), qui sont alors traduits et compilés eux aussi
@@ -63,7 +64,7 @@ EXEFS = {
     "subsdk2": "517e7eb922bbe312740b9e4af4eab01aeeec6d5b230b5fa9ef28fcd897ed18d8",
     "subsdk3": "164f09d5abfc3a31df47e2665087aabbf704943286806d1a5b685de675a22cd8",
 }
-ETAPES = ["verifier", "extraire", "images", "recompiler", "lier", "shaders", "pipelines"]
+ETAPES = ["verifier", "extraire", "images", "recompiler", "lier", "shaders", "son", "pipelines"]
 # Code dont dépend chaque étape (chemins relatifs à la racine, motifs glob) et étape dont elle reprend le résultat :
 # une étape est refaite quand ce code change, ou quand l'étape dont elle dépend a été refaite.
 DEPENDANCES = {
@@ -78,11 +79,13 @@ DEPENDANCES = {
                                 "recomp/a64/*.py", "recomp/runtime/*.h"]),
     "lier": (["recompiler"], ["recomp/link.py", "recomp/plateforme.py", "recomp/runtime/*.cpp", "recomp/runtime/os/*.cpp",
                               "recomp/runtime/os/*.h",
+                              "recomp/runtime/renhdrum/*.c", "recomp/runtime/renhdrum/*.h",
                               "recomp/runtime/plugin/*.h",   # API des greffons (plugin.cpp)
                               # Dear ImGui (menu en jeu), compilée avec le runtime par link.py
                               "recomp/runtime/third_party/imgui/*.cpp", "recomp/runtime/third_party/imgui/*.h",
                               "recomp/runtime/third_party/imgui/backends/*"]),
     "shaders": ([], ["recomp/shaders/*.py"]),
+    "son": ([], ["recomp/launcher/son_renhdrum.py"]),
 }
 # étape refaite à chaque construction : recomp_main --precompile ne recompile que si le GPU, le pilote ou les shaders
 # ont changé (sa propre marque, pipelines.ok)
@@ -928,6 +931,15 @@ def e_lier(copie, a):
         lancer(lien, RECOMP)
     if not os.path.exists(JEU):
         raise Echec("the executable was not produced")
+    if not plateforme.LINUX:
+        # Pont RenHDrum : la DLL doit se trouver à côté de recomp_main.exe (recomp/build/full/)
+        dll = next((os.path.join(d, "renhdrum", "renhdrum.dll") for d in dossiers_outils()
+                    if os.path.exists(os.path.join(d, "renhdrum", "renhdrum.dll"))), None)
+        if dll:
+            shutil.copy2(dll, os.path.join(os.path.dirname(os.path.abspath(JEU)), "renhdrum.dll"))
+            dire("renhdrum.dll copied next to recomp_main.exe")
+        else:
+            dire("renhdrum.dll missing from outils/renhdrum: skipped")
 
 
 def compter(dossier, motif):
@@ -973,6 +985,24 @@ def e_shaders(copie, a):
     dire(f"shaders: {compter(dump, 'h*_r.bin')} extracted from the game copy, {n} translated to SPIR-V ({cache})")
     if n < 2000:
         raise Echec(f"too few shaders translated ({n} out of ≈ 2 300: see the '[glslang]' lines of the log)")
+
+
+def e_son(copie, a):
+    """Construit la table des sons du jeu (renhdrum_snd.bin) pour le haut-parleur de la manette.
+    Un échec n'est jamais bloquant : le runtime désactive simplement le haut-parleur si le fichier manque."""
+    out = os.path.join(FULL, "renhdrum_snd.bin")
+
+    def analyse(l):
+        if l.startswith("@progres ") or l.startswith("@info "):
+            dire(l)
+
+    try:
+        lancer([sys.executable, "-X", "utf8", os.path.join(LANCEUR, "son_renhdrum.py"),
+                "--nup", copie.chemin, "--out", out], RECOMP, analyse)
+        if not os.path.exists(out):
+            dire("warning: renhdrum_snd.bin was not produced (controller speaker sounds disabled)")
+    except Exception as e:
+        dire(f"warning: controller speaker sound table skipped ({e})")
 
 
 def e_pipelines(copie, a):
@@ -1059,7 +1089,7 @@ def releve_shaders(a):
 
 
 FONCTIONS = {"extraire": e_extraire, "images": e_images, "recompiler": e_recompiler, "lier": e_lier,
-             "shaders": e_shaders, "pipelines": e_pipelines}
+             "shaders": e_shaders, "son": e_son, "pipelines": e_pipelines}
 
 
 def main():

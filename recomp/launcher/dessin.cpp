@@ -497,8 +497,8 @@ void titre(float t) {
 
 double progres_total(Construction& c) {
     static const struct { const char* id; double poids; } P[] = {
-        {"verifier", 1}, {"extraire", 2}, {"images", 2}, {"recompiler", 78}, {"lier", 3}, {"shaders", 9}, {"pipelines", 3},
-        {"dep_verifier", 1}, {"dep_copier", 30}};   // déplacement de l'installation (deplacer.py)
+        {"verifier", 1}, {"extraire", 2}, {"images", 2}, {"recompiler", 78}, {"lier", 3}, {"shaders", 9}, {"son", 3},
+        {"pipelines", 3}, {"dep_verifier", 1}, {"dep_copier", 30}};   // déplacement de l'installation (deplacer.py)
     auto poids = [&](const std::string& id) {
         for (auto& p : P)
             if (id == p.id) return p.poids;
@@ -762,8 +762,13 @@ std::wstring chemin_court(const std::wstring& p) {
 
 void page_reglages() {
     panneau(T("reg_titre"));
+#ifdef _WIN32
+    float y = PY0 + 54;
+    const float pas = 31;
+#else
     float y = PY0 + 60;
     const float pas = 33;
+#endif
     // copie
     libelle(y, "reg_copie", nullptr);
     rect(652, y, 846, y + 28, NOIR, 0.65f);
@@ -785,6 +790,11 @@ void page_reglages() {
     selecteur(y, g.reglages.canaux_audio == 2 ? T("son_stereo") : g.reglages.canaux_audio == 6 ? L"5.1" : T("son_auto"),
               Z_SON_G, Z_SON_D);
     y += pas;
+#ifdef _WIN32
+    libelle(y, "reg_hdr", "reg_hdr_aide");
+    selecteur(y, g.reglages.hd_rumble ? T("sou_oui") : T("sou_non"), Z_HDR_G, Z_HDR_D);
+    y += pas;
+#endif
     libelle(y, "reg_vib", "reg_vib_aide");
     if (g.reglages.vibration == 0) wcscpy(v, T("vib_aucune"));
     else swprintf(v, 64, L"%d %%", g.reglages.vibration);
@@ -809,10 +819,10 @@ void page_reglages() {
     const int rac = raccourci_etat();
     libelle(y, "reg_raccourci", rac == 1 ? "rac_present" : rac == 2 ? "rac_ailleurs" : "rac_absent");
     bouton_contour(652, y, 940, y + 28, T(rac == 1 ? "rac_retirer" : "rac_creer"), Z_RACCOURCI);
-    y += pas + 8;
+    y += pas + 6;
     texte(T("experts"), F_PETIT, PX0 + 24, y, VERT, 0.85f, 3.f);
     ligne(PX0 + 140, y + 8, PX1 - 24, y + 8, VERT, 0.15f);
-    y += 20;
+    y += 18;
     libelle(y, "reg_fils", nullptr);
     if (g.fils == 0) swprintf(v, 64, T("auto_fils"), fils_effectifs());
     else swprintf(v, 64, L"%d", g.fils);
@@ -1710,10 +1720,10 @@ void page_construction(float t) {
         } else if (s == 3) {
             texte(T("deja_fait"), F_PETIT, PX1 - 30, y + 2, GRIS, 1.f, 0.f, 2);
         }
-        y += 28;
+        y += 26;
     }
-    // barre globale
-    const float by = PY0 + 268;
+    // barre globale (marge pour 8 étapes)
+    const float by = PY0 + 278;
     if (!c.etapes.empty()) {
         const double p = c.finie && !c.echec && !c.annulee ? 1.0 : progres_total(c);
         rect(PX0 + 24, by, PX1 - 24, by + 6, VERT, 0.12f);
@@ -1726,7 +1736,7 @@ void page_construction(float t) {
         texte(s, F_PETIT, PX1 - 24, by + 12, VERT, 1.f, 1.f, 2);
     }
     // résultat
-    float ry = by + 36;
+    float ry = by + 34;
     if (c.finie) {
         if (c.annulee) texte(T("cons_annulee"), F_CORPS, PX0 + 24, ry, AMBRE);
         else if (c.echec) texte_lignes(std::wstring(T("cons_echec")) + c.erreur, F_CORPS, PX0 + 24, ry, PX1 - PX0 - 48, AMBRE);
@@ -1736,7 +1746,7 @@ void page_construction(float t) {
         texte_lignes(T("cons_info_releve"), F_CORPS, PX0 + 24, ry, PX1 - PX0 - 48, VERT_PALE);
     }
     // journal : dernières lignes
-    const float jy0 = PY0 + 352, jy1 = PY1 - 56;
+    const float jy0 = PY0 + 360, jy1 = PY1 - 56;
     rect(PX0 + 24, jy0, PX1 - 24, jy1, NOIR, 0.7f);
     cadre(PX0 + 24, jy0, PX1 - 24, jy1, VERT, 0.14f);
     const int n = (int)c.journal.size(), nmax = (int)((jy1 - jy0 - 10) / 15);

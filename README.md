@@ -190,7 +190,7 @@ SpaceAnimalsRecomp so far.
 | 🔧 | Frame rate | 90% | A steady 60 fps; 90 and 120 fps are not stable yet (55 to 118 fps in Corneria at 120 for now) |
 | 🔧 | Horizon OS services | 90% | Threads, files, controllers, applets, time and audio: everything the game has used so far |
 | 🔧 | Graphics (NVN on Vulkan) | 90% | The whole game draws correctly on NVIDIA; AMD support improved in 1.0.3; Intel is untested |
-| 🔧 | Controls | 90% | Keyboard and controllers (Xbox, PlayStation, Switch Pro, Joy-Con), all remappable in the launcher or in game |
+| 🔧 | Controls | 90% | Keyboard and controllers (Xbox, PlayStation, Switch Pro, Joy-Con), all remappable in the launcher or in game; Windows HD Rumble via RenHDrum |
 | 🔧 | Mouse controls | 60% | Experimental since 1.2.0, Windows only: the game's own mouse mode, with the PC mouse |
 | 🔧 | In-game menu | 70% | Since 1.2.0: F1, Insert, or Guide on a controller; settings without going back to the launcher |
 | 🔧 | Linux | 60% | Experimental since 1.2.0: AppImage and `.deb`, Steam Deck included; DLSS on NVIDIA RTX, FSR 4 only with a library you provide |
@@ -218,9 +218,9 @@ Xbox B, and so on). The keys and buttons below are the default ones. You can cha
 - **KEYBOARD**: pick **WASD (QWERTY)** or **ZQSD (AZERTY)**, or click a key's box and press the key you want;
 - **CONTROLLER**: click a button, then press the new one or click it on the drawing of your controller.
 
-Changes apply the next time you start the game. In game, **F1** or **Insert** (on a controller, the Guide button, or
-Back and Start together) opens a menu where you can change them right away, along with the window mode, volume and
-other settings; **Quit the game** is there too.
+Changes apply the next time you start the game. In game, **F1** or **Insert** (on a controller, the Guide button,
+touchpad click, or Back and Start together) opens a menu where you can change them right away, along with the window
+mode, volume and other settings; **Quit the game** is there too.
 
 **Mouse mode** (experimental, Windows only, since 1.2.0): turn it on in **CONTROLS › MOUSE**. The PC mouse then works
 like the Joy-Con 2 mouse on the console, and the game switches to mouse aiming by itself. Each mouse button and the
@@ -229,6 +229,10 @@ cursor; **F9** (or Alt+Tab) frees it.
 
 **The launcher with a controller** (since 1.2.0): D-pad or left stick to move, A to click, B to go back, Start to
 play, LB and RB to switch tabs.
+
+**HD Rumble** (Windows only, via [RenHDrum](https://github.com/trzz1214/RenHDrum)): detailed HD Rumble and DualSense HD Haptics+ for Switch Pro, DualSense, Xbox, DualShock 4 and Steam Controller (experimental), enabled by default and configurable in **SETTINGS** and in game (**F1 › Controls › HD Rumble settings**).
+
+**Controller speaker** (Windows only, DualSense via RenHDrum): weapon, impact, collision, engine and UI sounds from your own copy can also play through the DualSense speaker (USB or Bluetooth), configurable in **F1 › Controls › HD Rumble settings**.
 
 | Switch | Keyboard | Xbox controller |
 |---|---|---|
@@ -306,7 +310,8 @@ debugging switches (`RECOMP_*` environment variables), are in [docs/DEV-NOTES-fr
   (BSD), [python-lz4](https://github.com/python-lz4/python-lz4) (BSD), [glslang](https://github.com/KhronosGroup/glslang)
   (BSD-3-Clause and Apache 2.0), the Vulkan headers (Apache 2.0), [GCC](https://gcc.gnu.org) through
   [WinLibs](https://winlibs.com) (GPL 3 with the GCC Runtime Library Exception), [Python](https://www.python.org) (PSF License),
-  [SDL](https://www.libsdl.org) (zlib), the [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+  [SDL](https://www.libsdl.org) (zlib), [RenHDrum](https://github.com/trzz1214/RenHDrum) (MIT or Apache-2.0),
+  the [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
   (MIT), [NVIDIA DLSS](https://github.com/NVIDIA/DLSS) (NVIDIA's license), [Dear ImGui](https://github.com/ocornut/imgui)
   (MIT), and on Linux [zig](https://ziglang.org) (MIT), [pl_mpeg](https://github.com/phoboslab/pl_mpeg) (MIT),
   [stb_image](https://github.com/nothings/stb) (MIT or public domain) and the Barlow font (OFL). This software uses
@@ -338,6 +343,7 @@ uses.
 - glslang 16.6.0 (BSD-3-Clause, Apache 2.0 and other free licenses);
 - Python 3.13.17 embeddable (PSF License), with zstandard 0.25.0, lz4 4.4.5 and capstone 5.0.7 (BSD);
 - SDL 3.4.20 (zlib), for controllers;
+- RenHDrum 0.8.0 (MIT or Apache-2.0), for HD Rumble and DualSense haptics (Windows);
 - AMD FSR libraries from the FidelityFX SDK 2.4.0 (MIT);
 - NVIDIA DLSS (`nvngx_dlss.dll`, DLSS SDK 310.9.16). It is **not** free software and **not** under the GPL: it stays
   under NVIDIA's license (`NVIDIA-DLSS-SDK-LICENSE.txt`), may only be used with this application, and may not be

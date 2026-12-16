@@ -304,8 +304,8 @@ def main():
     for f in os.listdir(os.path.join(RECOMP, "shaders")):
         if f.endswith(".py"):
             copier(os.path.join(RECOMP, "shaders", f), os.path.join(r, "shaders", f))
-    for f in ("preparer.py", "maj.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller.py", "deplacer.py", "mods.py",
-              "crochets_mods.py", "mods_en_ligne.py"):
+    for f in ("preparer.py", "son_renhdrum.py", "maj.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller.py",
+              "deplacer.py", "mods.py", "crochets_mods.py", "mods_en_ligne.py"):
         copier(os.path.join(LANCEUR, f), os.path.join(r, "launcher", f))
     # extraits du fond du launcher : gameplay enregistré par SerenityG4K, distribué à sa demande (1.0.2)
     extraits = sorted(f for f in os.listdir(os.path.join(LANCEUR, "extraits")) if f.startswith("extrait_") and f.endswith(".mp4"))

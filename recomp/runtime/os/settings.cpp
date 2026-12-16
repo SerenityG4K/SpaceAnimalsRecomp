@@ -62,6 +62,9 @@ language = auto
 ; Vibrations de la manette, en % : 0 (aucune) à 100. Manettes Xbox, PlayStation 4 et 5, Pro de la Switch
 ; (SDL3), sinon Xbox seulement (XInput).
 vibration = 100
+; Vibrations HD par RenHDrum (Windows seulement, avec renhdrum.dll à côté du jeu) : 1 (activé) ou 0 (vibrations classiques).
+; HD Rumble by RenHDrum (Windows only, with renhdrum.dll next to the game): 1 (on) or 0 (normal rumble).
+hd_rumble = 1
 
 )";
 
@@ -244,14 +247,21 @@ vertex_buffers_vram_mb = 2048
 // Apparu en 1.2.0 (PR 48 : menu en jeu, F1)
 const char* const kCleMenu = R"(
 [menu]
-; Menu en jeu (F1, ou Inser ; à la manette : bouton central, ou Back et Start ensemble) : il change ces réglages
-; pendant la partie. show_fps : compteur d'images par seconde dans le coin de l'image, true ou false. menu_size :
-; taille du menu, small, medium ou large.
-; In-game menu (F1, or Insert; on a controller: the centre button, or Back and Start together): it changes these
-; settings while playing. show_fps: frames-per-second counter in the corner of the picture, true or false. menu_size:
-; size of the menu, small, medium or large.
+; Menu en jeu (F1, ou Inser ; à la manette : bouton central, clic du pavé tactile, ou Back et Start ensemble) : il
+; change ces réglages pendant la partie. show_fps : compteur d'images par seconde dans le coin de l'image, true ou
+; false. menu_size : taille du menu, small, medium ou large.
+; In-game menu (F1, or Insert; on a controller: the centre button, touchpad click, or Back and Start together): it
+; changes these settings while playing. show_fps: frames-per-second counter in the corner of the picture, true or
+; false. menu_size: size of the menu, small, medium or large.
 show_fps = false
 menu_size = medium
+)";
+
+// Vibrations HD (RenHDrum, Windows seulement)
+const char* const kCleHdRumble = R"(
+; Vibrations HD par RenHDrum (Windows seulement, avec renhdrum.dll à côté du jeu) : 1 (activé) ou 0 (vibrations classiques).
+; HD Rumble by RenHDrum (Windows only, with renhdrum.dll next to the game): 1 (on) or 0 (normal rumble).
+hd_rumble = 1
 )";
 
 std::string trim(const std::string& s) {
@@ -406,6 +416,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         if (parse_int(v, &n) && n >= 0 && n <= 100) g_settings.vibration = (int)n;
         else if (parse_bool(v, &b)) g_settings.vibration = b ? 100 : 0;
         else HLOG("cfg", "%s: vibration = '%s' invalid (0 to 100): ignored", src, v.c_str());
+    } else if (k == "hd_rumble") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.hd_rumble = b;
+        else HLOG("cfg", "%s: hd_rumble = '%s' invalid (1 or 0): ignored", src, v.c_str());
     } else if (k == "volumetric_fog") {
         bool b;
         if (parse_bool(v, &b)) g_settings.volumetric_fog = b;
@@ -607,6 +621,7 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("audio_channels")) ajout += kCleAudio;
         if (!vues.count("staging_arena_mb")) ajout += kClePerf;
         if (!vues.count("show_fps")) ajout += kCleMenu;
+        if (!vues.count("hd_rumble")) ajout += kCleHdRumble;
         if (!ajout.empty()) {
             if (FILE* w = fopen(path.c_str(), "ab")) {
                 fputs(ajout.c_str(), w);
@@ -752,6 +767,7 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_WINDOW")) apply("window_mode", e, "RECOMP_WINDOW");
     if (const char* e = getenv("RECOMP_LANGUAGE")) apply("language", e, "RECOMP_LANGUAGE");
     if (const char* e = getenv("RECOMP_VIBRATION")) apply("vibration", e, "RECOMP_VIBRATION");
+    if (const char* e = getenv("RECOMP_HD_RUMBLE")) apply("hd_rumble", e, "RECOMP_HD_RUMBLE");
     if (const char* e = getenv("RECOMP_MEMORY_SAVER")) apply("memory_saver", e, "RECOMP_MEMORY_SAVER");
     if (getenv("RECOMP_EAGER_COMMIT")) apply("memory_saver", "false", "RECOMP_EAGER_COMMIT");   // ancien nom (essais)
     // section [performance] : les variables d'essai d'avant passent devant recomp.ini

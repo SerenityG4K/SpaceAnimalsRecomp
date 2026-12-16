@@ -33,6 +33,7 @@
 #include <windows.h>
 
 #include <xinput.h>
+#include "renhdrum_recomp_bridge.h"
 #else
 // Linux : SDL3 est liée au jeu (fenêtre, son) : ses fonctions sont prises dans le processus ; clavier lu par SDL, en
 // scancodes (scancodes.h fait la correspondance avec ceux de recomp.ini) ; pas de XInput
@@ -45,6 +46,7 @@
 #endif
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -112,6 +114,11 @@ bool (*RumbleGamepad)(Gamepad*, uint16_t, uint16_t, uint32_t);
 const char* (*GetGamepadName)(Gamepad*);
 int (*GetGamepadType)(Gamepad*);
 void (*Free)(void*);
+#ifdef _WIN32
+uint64_t (*GetGamepadSteamHandle)(Gamepad*);
+uint16_t (*GetGamepadVendor)(Gamepad*);
+uint16_t (*GetGamepadProduct)(Gamepad*);
+#endif
 }  // namespace sdl
 
 struct Pad {
@@ -123,7 +130,14 @@ struct Pad {
     uint64_t t_vib = 0;
 };
 bool g_sdl = false;
+std::mutex g_pads_lk;          // protège g_pads entre le fil d'entrée (60 Hz) et input_fermer() à la sortie
+std::atomic<bool> g_ferme{false};
 std::vector<Pad> g_pads;
+#ifdef _WIN32
+std::atomic<bool> g_vib_actif{true};   // fenêtre active et menu F1 fermé : autorise les vibrations RenHDrum
+uint64_t g_rh_init_ms = 0;             // horodatage de init() pour rejournaliser rh_status_line() après ~3 s
+bool g_rh_statut_relu = false;
+#endif
 
 #ifdef _WIN32
 std::string utf8(const std::wstring& w) {
@@ -202,6 +216,15 @@ bool charger_sdl() {
     f(sdl::GetGamepadType, "SDL_GetGamepadType");
     f(sdl::Free, "SDL_free");
     if (!ok) return false;
+#ifdef _WIN32
+    // Fonctions optionnelles de SDL 3 pour écarter les manettes virtuelles de Steam Input avant RenHDrum
+    auto fopt = [&](auto& ptr, const char* nom) {
+        ptr = reinterpret_cast<std::remove_reference_t<decltype(ptr)>>((void*)GetProcAddress(m, nom));
+    };
+    fopt(sdl::GetGamepadSteamHandle, "SDL_GetGamepadSteamHandle");
+    fopt(sdl::GetGamepadVendor, "SDL_GetGamepadVendor");
+    fopt(sdl::GetGamepadProduct, "SDL_GetGamepadProduct");
+#endif
     const int v = sdl::GetVersion();
     if (v / 1000000 != 3) {
         HLOG("input", "SDL3.dll: unexpected version %d, skipped", v);
@@ -267,6 +290,9 @@ void suivre_pads() {
         Pad& p = g_pads[i];
         if (std::find(vus.begin(), vus.end(), p.id) == vus.end() || !sdl::GamepadConnected(p.g)) {
             HLOG("input", "controller disconnected: %s", p.nom.c_str());
+#ifdef _WIN32
+            rh_detach(p.g);
+#endif
             sdl::CloseGamepad(p.g);
             g_pads.erase(g_pads.begin() + i);
         } else {
@@ -290,6 +316,18 @@ void suivre_pads() {
              p.type >= 0 && p.type < (int)(sizeof sdl::kTypes / sizeof *sdl::kTypes) ? sdl::kTypes[p.type] : "?",
              vib ? "yes" : "no");
         g_pads.push_back(p);
+#ifdef _WIN32
+        // Ne pas attacher les manettes virtuelles de Steam Input (sinon double vibration avec la manette réelle)
+        const uint64_t steam_h = sdl::GetGamepadSteamHandle ? sdl::GetGamepadSteamHandle(p.g) : 0;
+        const uint16_t vid = sdl::GetGamepadVendor ? sdl::GetGamepadVendor(p.g) : 0;
+        const uint16_t pid = sdl::GetGamepadProduct ? sdl::GetGamepadProduct(p.g) : 0;
+        if (steam_h != 0 || (vid == 0x28DE && pid == 0x11FF)) {
+            HLOG("renhdrum", "controller ignored (Steam Input virtual pad): %s (%04X:%04X)", p.nom.c_str(),
+                 (unsigned)vid, (unsigned)pid);
+        } else {
+            rh_attach(p.g);
+        }
+#endif
     }
 }
 
@@ -304,10 +342,22 @@ void init() {
             g_xset = (XInputSetStateFn)(void*)GetProcAddress(m, "XInputSetState");
         }
     } else {
-        suivre_pads();
+        // Chargement de RenHDrum avant suivre_pads() pour attacher les manettes déjà branchées
+        rh_set_switch_gen(2);
+        rh_load();
+        rh_set_enabled(settings().hd_rumble ? 1 : 0);
+        {
+            std::lock_guard<std::mutex> lk(g_pads_lk);
+            if (!g_ferme.load(std::memory_order_acquire)) suivre_pads();
+        }
+        HLOG("renhdrum", "%s", rh_status_line());
+        g_rh_init_ms = GetTickCount64();
     }
 #else
-    if (g_sdl) suivre_pads();
+    if (g_sdl) {
+        std::lock_guard<std::mutex> lk(g_pads_lk);
+        if (!g_ferme.load(std::memory_order_acquire)) suivre_pads();
+    }
 #endif
     HLOG("input", "inputs: keyboard%s, read when the window is active%s; rumble %d %%",
          g_sdl ? " + controllers (SDL3)" : g_xget ? " + XInput controller" : "",
@@ -333,6 +383,21 @@ uint16_t amplitude(float a, bool lineaire) {
 }
 
 void appliquer_vibrations(bool actif) {
+#ifdef _WIN32
+    g_vib_actif.store(actif, std::memory_order_relaxed);
+    // Rejournalisation unique ~3 s après init() : laisse le temps à RenHDrum de détecter les manettes
+    if (!g_rh_statut_relu && g_rh_init_ms && GetTickCount64() - g_rh_init_ms >= 3000) {
+        g_rh_statut_relu = true;
+        HLOG("renhdrum", "%s", rh_status_line());
+    }
+    // Prévenir RenHDrum seulement lorsque l'autorisation change (perte de focus, ouverture/fermeture du menu F1)
+    static int rh_actif_avant = -1;
+    const int rh_actif = actif ? 1 : 0;
+    if (rh_actif != rh_actif_avant) {
+        rh_actif_avant = rh_actif;
+        rh_permit(rh_actif);
+    }
+#endif
     float v[2][4];
     {
         std::lock_guard<std::mutex> lk(g_vib_lk);
@@ -343,6 +408,13 @@ void appliquer_vibrations(bool actif) {
     const uint64_t t = GetTickCount64();
     if (g_sdl) {
         for (Pad& p : g_pads) {
+#ifdef _WIN32
+            // Manette prise en charge par RenHDrum : sauter la vibration SDL classique (évite la double vibration)
+            if (rh_pad_is_claimed(p.g)) {
+                p.vib[0] = 0, p.vib[1] = 0;
+                continue;
+            }
+#endif
             const bool pro = p.type == sdl::TYPE_SWITCH_PRO;
             const uint16_t b = amplitude(bas, pro), h = amplitude(haut, pro);
             // renvoyée à chaque changement, et toutes les 150 ms tant qu'elle dure (durée 250 ms : elle s'arrête
@@ -580,19 +652,58 @@ void input_record(uint64_t ms, uint64_t buttons) {
 
 void host_set_vibration(int side, float amp_low, float freq_low, float amp_high, float freq_high) {
     if (side < 0 || side > 1) return;
-    std::lock_guard<std::mutex> lk(g_vib_lk);
-    g_vib[side][0] = std::isfinite(amp_low) ? amp_low : 0.0f;
-    g_vib[side][1] = freq_low;
-    g_vib[side][2] = std::isfinite(amp_high) ? amp_high : 0.0f;
-    g_vib[side][3] = freq_high;
-    // la première valeur reçue est notée ; RECOMP_INPUT_LOG=1 : les 20 premières
-    static const bool log = getenv("RECOMP_INPUT_LOG") != nullptr;
-    if (g_vib_n++ < 20 && (log || g_vib_n == 1))
-        HLOG("input", "rumble %s: low %.2f at %.0f Hz, high %.2f at %.0f Hz%s", side ? "right" : "left", amp_low,
-             freq_low, amp_high, freq_high, g_vib_n == 1 && !log ? " (first value from the game)" : "");
+    const float al = std::isfinite(amp_low) ? amp_low : 0.0f;
+    const float fl = std::isfinite(freq_low) ? freq_low : 0.0f;
+    const float ah = std::isfinite(amp_high) ? amp_high : 0.0f;
+    const float fh = std::isfinite(freq_high) ? freq_high : 0.0f;
+    {
+        std::lock_guard<std::mutex> lk(g_vib_lk);
+        g_vib[side][0] = al;
+        g_vib[side][1] = freq_low;
+        g_vib[side][2] = ah;
+        g_vib[side][3] = freq_high;
+        // la première valeur reçue est notée ; RECOMP_INPUT_LOG=1 : les 20 premières
+        static const bool log = getenv("RECOMP_INPUT_LOG") != nullptr;
+        if (g_vib_n++ < 20 && (log || g_vib_n == 1))
+            HLOG("input", "rumble %s: low %.2f at %.0f Hz, high %.2f at %.0f Hz%s", side ? "right" : "left", amp_low,
+                 freq_low, amp_high, freq_high, g_vib_n == 1 && !log ? " (first value from the game)" : "");
+    }
+#ifdef _WIN32
+    // Valeurs brutes transmises à RenHDrum (hors verrou g_vib_lk, sans échelle settings().vibration)
+    if (!g_ferme.load(std::memory_order_acquire) && g_vib_actif.load(std::memory_order_relaxed))
+        rh_vibration(side, al, fl, ah, fh);
+#endif
+}
+
+void input_fermer() {
+    // Protégé contre les appels répétés ou concurrents (fermeture de fenêtre, SVC ExitProcess, RECOMP_RECORD_EXIT)
+    static std::mutex lk_fermer;
+    std::lock_guard<std::mutex> guard(lk_fermer);
+    if (g_ferme.exchange(true, std::memory_order_acq_rel)) return;
+#ifdef _WIN32
+    hle_wwise_fermer();
+    rh_shutdown();
+#endif
+    std::lock_guard<std::mutex> lk(g_pads_lk);
+    if (g_sdl) {
+        for (Pad& p : g_pads) {
+            if (p.g) {
+                sdl::RumbleGamepad(p.g, 0, 0, 0);
+                sdl::CloseGamepad(p.g);
+            }
+        }
+        g_pads.clear();
+    }
+#ifdef _WIN32
+    if (!g_sdl && g_xset) {
+        XINPUT_VIBRATION z{0, 0};
+        g_xset(0, &z);
+    }
+#endif
 }
 
 HostPad host_poll_input() {
+    if (g_ferme.load(std::memory_order_acquire)) return HostPad{};
     std::call_once(g_once, init);
     HostPad p;
     if (gfx_window_focused()) {
@@ -634,37 +745,41 @@ HostPad host_poll_input() {
     // joueur, et stick gauche de la première manette qui le penche
     uint32_t brut = 0;
     int32_t brut_lx = 0, brut_ly = 0, brut_ry = 0;
-    if (g_sdl) {
-        static int tour = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_pads_lk);
+        if (g_ferme.load(std::memory_order_acquire)) return HostPad{};
+        if (g_sdl) {
+            static int tour = 0;
 #ifdef _WIN32
-        sdl::PumpEvents();
+            sdl::PumpEvents();
 #endif   // (Linux : les événements de SDL sont traités par le fil principal, present.cpp)
-        if (++tour % 30 == 0) suivre_pads();
-        sdl::UpdateGamepads();
-        for (Pad& pd : g_pads) {
-            if (!lire) break;
-            p.xinput = true;
-            // chaque bouton de la Switch : l'entrée choisie (settings().pad ; par défaut, la disposition par position)
-            for (int i = 0; i < Settings::PAD_NB; i++)
-                if (entree_sdl(pd.g, settings().pad[i])) p.buttons |= kBoutons[i];
-            for (int e = Settings::P_SUD; e < Settings::P_NB; e++)
-                if (entree_sdl(pd.g, e)) brut |= 1u << e;
-            // SDL : y positif vers le bas ; Switch : vers le haut
-            auto ax = [&](int a, bool inv, int32_t dz) {
-                int32_t v = sdl::GetGamepadAxis(pd.g, a);
-                if (inv) v = -v;
-                return dead(std::max(-STICK_MAX, std::min(STICK_MAX, v)), dz);
-            };
-            p.lx = mix(p.lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            p.ly = mix(p.ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            p.rx = mix(p.rx, ax(sdl::RIGHTX, false, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
-            p.ry = mix(p.ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
-            brut_lx = mix(brut_lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            brut_ly = mix(brut_ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
-            brut_ry = mix(brut_ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
+            if (++tour % 30 == 0) suivre_pads();
+            sdl::UpdateGamepads();
+            for (Pad& pd : g_pads) {
+                if (!lire) break;
+                p.xinput = true;
+                // chaque bouton de la Switch : l'entrée choisie (settings().pad ; par défaut, la disposition par position)
+                for (int i = 0; i < Settings::PAD_NB; i++)
+                    if (entree_sdl(pd.g, settings().pad[i])) p.buttons |= kBoutons[i];
+                for (int e = Settings::P_SUD; e < Settings::P_NB; e++)
+                    if (entree_sdl(pd.g, e)) brut |= 1u << e;
+                // SDL : y positif vers le bas ; Switch : vers le haut
+                auto ax = [&](int a, bool inv, int32_t dz) {
+                    int32_t v = sdl::GetGamepadAxis(pd.g, a);
+                    if (inv) v = -v;
+                    return dead(std::max(-STICK_MAX, std::min(STICK_MAX, v)), dz);
+                };
+                p.lx = mix(p.lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
+                p.ly = mix(p.ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
+                p.rx = mix(p.rx, ax(sdl::RIGHTX, false, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
+                p.ry = mix(p.ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
+                brut_lx = mix(brut_lx, ax(sdl::LEFTX, false, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
+                brut_ly = mix(brut_ly, ax(sdl::LEFTY, true, XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE));
+                brut_ry = mix(brut_ry, ax(sdl::RIGHTY, true, XINPUT_GAMEPAD_RIGHT_THUMB_DEADZONE));
+            }
         }
+        appliquer_vibrations(lire && !menu::ouvert());   // pas de vibrations pendant que le menu en jeu est ouvert
     }
-    appliquer_vibrations(lire && !menu::ouvert());   // pas de vibrations pendant que le menu en jeu est ouvert
 #ifdef _WIN32
     XINPUT_STATE st{};
     if (!g_sdl && g_xget && lire && g_xget(0, &st) == ERROR_SUCCESS) {

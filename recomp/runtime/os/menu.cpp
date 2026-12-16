@@ -16,6 +16,9 @@
 #include "menu_ui.h"
 #include "settings.h"
 #include "ui_mods.h"
+#ifdef _WIN32
+#include "renhdrum_recomp_bridge.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -57,6 +60,9 @@ const Texte TEXTES[] = {
     {"o_jeu", "JEU", "GAME"},
     {"p_manette", "BOUTONS DE LA MANETTE", "CONTROLLER BUTTONS"},
     {"p_clavier", "TOUCHES DU CLAVIER", "KEYBOARD KEYS"},
+#ifdef _WIN32
+    {"p_hdr", "RÉGLAGES HD RUMBLE", "HD RUMBLE SETTINGS"},
+#endif
     // graphismes
     {"aff", "Affichage", "Display"},
     {"aff_plein", "Plein écran", "Full screen"},
@@ -149,6 +155,29 @@ const Texte TEXTES[] = {
     {"en_service", "En service : ", "In use: "},
     {"carte_service", "Carte : ", "Card: "},
     // contrôles
+#ifdef _WIN32
+    {"hd_rumble", "Vibrations HD", "HD Rumble"},
+    {"hd_rumble_aide",
+     "Vibrations précises par RenHDrum (DualSense, Switch Pro, Xbox, Steam Controller). Désactivé : vibrations normales.",
+     "Plays the game's HD Rumble in full detail (DualSense, Switch Pro, Xbox, Steam Controller). Off: the standard rumble."},
+    {"vib_hdr_aide", "Vibrations HD actives : utilisez Réglages HD Rumble pour la force.",
+     "HD Rumble is active: use HD Rumble settings for its strength."},
+    {"hdr_page", "Réglages HD Rumble", "HD Rumble settings"},
+    {"hdr_page_aide", "Réglages par manette (renhdrum.ini). Vaut tout de suite.",
+     "Per-controller HD Rumble settings (renhdrum.ini). Applies at once."},
+    {"hdr_autres", "Autres manettes", "Other controllers"},
+    {"hdr_autres_aide", "Afficher ou masquer les réglages des autres familles de manettes.",
+     "Show or hide settings for other controller families."},
+    {"hdr_avance", "Avancé", "Advanced"},
+    {"hdr_avance_aide", "Afficher ou masquer les réglages avancés de RenHDrum.",
+     "Show or hide advanced RenHDrum settings."},
+    {"hdr_afficher", "Afficher", "Show"},
+    {"hdr_masquer", "Masquer", "Hide"},
+    {"hdr_recommande", "Valeurs recommandées", "Recommended"},
+    {"hdr_recommande_aide", "Remet tous les réglages HD Rumble aux valeurs recommandées.",
+     "Resets all HD Rumble settings to the recommended defaults."},
+    {"hdr_indispo", "RenHDrum indisponible", "RenHDrum unavailable"},
+#endif
     {"vib", "Vibrations", "Rumble"},
     {"vib_aide", "Intensité des vibrations de la manette (Xbox, PlayStation 4 et 5, Pro de la Switch).",
      "Strength of the controller's rumble (Xbox, PlayStation 4 and 5, Switch Pro)."},
@@ -215,7 +244,7 @@ const Texte TEXTES[] = {
     {"i_fermer", "Fermer", "Close"},
     {"t_entree", "Entrée", "Enter"},
     {"t_echap", "Échap", "Esc"},
-    {"rappel", "Réglages", "Settings"},
+    {"rappel", "Réglages (pavé tactile / bouton central)", "Settings (touchpad / centre button)"},
     // boutons de la Switch (ordre de Settings::keys)
     {"b_10", "Clic du stick gauche", "Left stick click"},
     {"b_11", "Clic du stick droit", "Right stick click"},
@@ -299,6 +328,9 @@ struct Choix {
     int nettete = 0;       // 0 à 100
     int carte = 0;         // 0 automatique, puis les cartes de g_cartes
     int vibration = 100;   // 0 à 100
+#ifdef _WIN32
+    int hd_rumble = 1;     // 0 vibrations classiques, 1 RenHDrum
+#endif
     int volume = 100;      // 0 à 100
     int langue = 0;        // 0 auto, puis kLanguages
     int fps = 0;           // compteur d'images
@@ -344,6 +376,9 @@ Choix choix_de(const Settings& s) {
         for (size_t i = 0; i < g_cartes.size() && !c.carte; i++)
             if (minuscules(g_cartes[i]).find(minuscules(s.gpu)) != std::string::npos) c.carte = (int)i + 1;
     c.vibration = std::clamp(s.vibration, 0, 100);
+#ifdef _WIN32
+    c.hd_rumble = s.hd_rumble ? 1 : 0;
+#endif
     for (int i = 0; i < kNbLanguages; i++)
         if (s.language == kLanguages[i]) c.langue = i + 1;
     c.fps = s.show_fps;
@@ -366,6 +401,9 @@ void vers(const Choix& c, Settings& s) {
     s.fsr_sharpness = c.nettete;
     s.gpu = c.carte >= 1 && c.carte <= (int)g_cartes.size() ? g_cartes[c.carte - 1] : "auto";
     s.vibration = c.vibration;
+#ifdef _WIN32
+    s.hd_rumble = c.hd_rumble != 0;
+#endif
     s.language = c.langue >= 1 && c.langue <= kNbLanguages ? kLanguages[c.langue - 1] : "auto";
     s.show_fps = c.fps != 0;
     s.menu_size = c.taille + 1;
@@ -416,6 +454,12 @@ std::string tx_taille(int v) { return T(v == 0 ? "taille_1" : v == 2 ? "taille_3
 void ap_aff(int v) { hote::plein_ecran(v != 0); }
 void ap_nettete(int v) { settings_vivants().fsr_sharpness = v; }
 void ap_vib(int v) { settings_vivants().vibration = v; }
+#ifdef _WIN32
+void ap_hd_rumble(int v) {
+    settings_vivants().hd_rumble = v != 0;
+    rh_set_enabled(v ? 1 : 0);
+}
+#endif
 void ap_volume(int v) { audio_out::set_volume(v); }
 void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
@@ -424,7 +468,7 @@ void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à
 
 // ---------------------------------------------------------------- lignes
 // V_MOD : l'onglet Mods ou un onglet d'un greffon (ui_mods.cpp, g_onglet_mod), après les trois du runtime
-enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_MOD, V_NB };
+enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_HDRUMBLE, V_MOD, V_NB };
 enum Genre { G_CHOIX, G_CURSEUR, G_PAGE, G_ACTION };
 enum Action { AC_AUCUNE, AC_QUITTER };
 struct Ligne {
@@ -466,7 +510,15 @@ void lignes_init() {
     choix(V_GRAPHISMES, "fsr_version", &Choix::fsr_version, 2, tx_fsr_version, true, "fsr_version");
     curseur(V_GRAPHISMES, "nettete", &Choix::nettete, 10, tx_nettete, "fsr_sharpness", ap_nettete);
     choix(V_GRAPHISMES, "carte", &Choix::carte, (int)g_cartes.size(), tx_carte, true, "gpu");
+#ifdef _WIN32
+    choix(V_CONTROLES, "hd_rumble", &Choix::hd_rumble, 1, tx_oui_non, false, "hd_rumble", ap_hd_rumble);
+#endif
     curseur(V_CONTROLES, "vib", &Choix::vibration, 10, tx_vib, "vibration", ap_vib);
+#ifdef _WIN32
+    Ligne hdr_page{V_CONTROLES, G_PAGE, "hdr_page"};
+    hdr_page.ouvre = V_HDRUMBLE;
+    g_lignes.push_back(hdr_page);
+#endif
     if (settings().mouse_keyboard) {   // mode souris (lu au démarrage) : sa vitesse, qui vaut tout de suite
         Ligne l{V_CONTROLES, G_CURSEUR, "souris_vitesse", &Choix::souris_vitesse, 10, std::max(500, g_c.souris_vitesse), 10,
                 pourcent, false, "mouse_speed", ap_souris};
@@ -496,9 +548,141 @@ std::vector<int> lignes_de(int vue) {
 // Touches du clavier montrées : SL et SR de chaque Joy-Con (les dernières actions) seulement en mode souris, comme la
 // page Contrôles du launcher (la manette Pro, sinon, n'en a pas)
 int nb_touches() { return settings().mouse_keyboard ? Settings::K_NB : Settings::K_LSL; }
+#ifdef _WIN32
+// ---- page Réglages HD Rumble (options dynamiques du cœur RenHDrum) ----
+bool g_hdr_autres = false;
+bool g_hdr_avance = false;
+
+bool hdr_pad_pris() {
+    for (int i = 0; i < 8; i++)
+        if (rh_pad_claimed(i)) return true;
+    return false;
+}
+bool hdr_bloque_vib() { return g_c.hd_rumble != 0 && hdr_pad_pris(); }
+
+// Famille et lien de la manette en cours, lus une seule fois d'après rh_status_line()
+void hdr_detecter_actif(uint32_t* out_dev, int* out_link) {
+    *out_dev = 0;
+    *out_link = 0;
+    const char* s = rh_status_line();
+    if (!s || !*s) return;
+    if (strstr(s, "Pro Controller")) {
+        *out_dev = 1u;
+        *out_link = strstr(s, "Bluetooth") ? 2 : strstr(s, "USB") ? 1 : 0;
+    } else if (strstr(s, "DualSense")) {
+        *out_dev = 2u;
+        *out_link = strstr(s, "Bluetooth") ? 2 : strstr(s, "USB") ? 1 : 0;
+    } else if (strstr(s, "Xbox")) {
+        *out_dev = 4u;
+    } else if (strstr(s, "Steam Controller")) {
+        *out_dev = 8u;
+    } else if (strstr(s, "DualShock 4")) {
+        *out_dev = 16u;
+    }
+}
+
+bool hdr_option_cachee(const RenHdcOption* opt) {
+    if (!opt || !opt->key || !*opt->key) return true;
+    // L'interrupteur général est déjà sur l'onglet Contrôles ; dualsense_hd_haptics est réuni avec dualsense_haptics
+    if (strcmp(opt->key, "enable_hd_rumble") == 0) return true;
+    if (strcmp(opt->key, "dualsense_hd_haptics") == 0) return true;
+    if (opt->flags & RENHDRUM_OPT_NEEDS_GAME_LAYER) return true;
+    if ((opt->flags & RENHDRUM_OPT_NEEDS_GAME_AUDIO) && !hos::hle_wwise_son_actif()) return true;
+    return false;
+}
+
+bool hdr_req_ok(int idx, int prof = 0) {
+    if (prof > 8) return true;
+    const RenHdcOption* opt = rh_option_at(idx);
+    if (!opt) return false;
+    if (opt->requires_row < 0) return true;
+    const RenHdcOption* req = rh_option_at(opt->requires_row);
+    if (!req || !req->key) return true;
+    if (req->flags & RENHDRUM_OPT_NEEDS_GAME_LAYER) return false;
+    if ((req->flags & RENHDRUM_OPT_NEEDS_GAME_AUDIO) && !hos::hle_wwise_son_actif()) return false;
+    int rv = 0;
+    if (rh_option_get(req->key, &rv) != RENHDRUM_OK || rv == 0) return false;
+    return hdr_req_ok(opt->requires_row, prof + 1);
+}
+
+struct HdrEntree {
+    enum Type { OPT, RUMBLE_TYPE, TOGGLE_AUTRES, TOGGLE_AVANCE, RESET, INDISPO } type = OPT;
+    int opt_idx = -1;
+};
+
+std::vector<HdrEntree> hdr_lignes() {
+    std::vector<HdrEntree> r;
+    const int n = rh_option_count();
+    if (n <= 0) {
+        r.push_back({HdrEntree::INDISPO, -1});
+        return r;
+    }
+    uint32_t cur_dev = 0;
+    int cur_link = 0;
+    hdr_detecter_actif(&cur_dev, &cur_link);
+    std::vector<HdrEntree> autres, avances;
+    for (int i = 0; i < n; i++) {
+        const RenHdcOption* opt = rh_option_at(i);
+        if (hdr_option_cachee(opt) || !hdr_req_ok(i)) continue;
+        const HdrEntree::Type tp = strcmp(opt->key, "dualsense_haptics") == 0 ? HdrEntree::RUMBLE_TYPE : HdrEntree::OPT;
+        if (opt->tier == 0) {
+            const bool dev_ok = cur_dev != 0 && (opt->devices == 0 || (opt->devices & cur_dev) != 0);
+            const bool lien_ok = opt->link == 0 || cur_link == 0 || opt->link == cur_link;
+            if (dev_ok && lien_ok) r.push_back({tp, i});
+            else autres.push_back({tp, i});
+        } else {
+            avances.push_back({tp, i});
+        }
+    }
+    if (!autres.empty()) {
+        r.push_back({HdrEntree::TOGGLE_AUTRES, -1});
+        if (g_hdr_autres) r.insert(r.end(), autres.begin(), autres.end());
+    }
+    if (!avances.empty()) {
+        r.push_back({HdrEntree::TOGGLE_AVANCE, -1});
+        if (g_hdr_avance) r.insert(r.end(), avances.begin(), avances.end());
+    }
+    r.push_back({HdrEntree::RESET, -1});
+    return r;
+}
+
+std::vector<std::string> hdr_choix(const char* s) {
+    std::vector<std::string> v;
+    if (!s || !*s) return v;
+    const char* p = s;
+    while (*p) {
+        const char* bar = strchr(p, '|');
+        if (!bar) {
+            v.emplace_back(p);
+            break;
+        }
+        v.emplace_back(p, (size_t)(bar - p));
+        p = bar + 1;
+    }
+    return v;
+}
+
+int hdr_lire_rumble_type() {
+    int h = 1, hdp = 1;
+    rh_option_get("dualsense_haptics", &h);
+    rh_option_get("dualsense_hd_haptics", &hdp);
+    if (!h) return 0;
+    return hdp ? 2 : 1;
+}
+
+void hdr_ecrire_rumble_type(int v) {
+    v = std::clamp(v, 0, 2);
+    rh_option_set("dualsense_haptics", v > 0 ? 1 : 0);
+    rh_option_set("dualsense_hd_haptics", v == 2 ? 1 : 0);
+}
+#endif
+
 int nb_lignes(int vue) {
     if (vue == V_MANETTE) return Settings::PAD_NB + 1;   // les boutons, puis « Remettre par défaut »
     if (vue == V_CLAVIER) return nb_touches() + 1;
+#ifdef _WIN32
+    if (vue == V_HDRUMBLE) return (int)hdr_lignes().size();
+#endif
     return (int)lignes_de(vue).size();
 }
 
@@ -672,6 +856,9 @@ void aller_onglet(int o) {
 mods::Act act_mods(int a);
 void pas_de_valeur(const Ligne& l, int sens) {
     if (!l.v) return;
+#ifdef _WIN32
+    if (l.v == &Choix::vibration && hdr_bloque_vib()) return;
+#endif
     int v = g_c.*l.v + sens * l.pas;
     if (l.genre == G_CURSEUR) v = std::clamp(v, l.lo, l.hi);   // un curseur s'arrête à ses bouts
     else if (v > l.hi) v = l.lo;                              // un choix fait le tour
@@ -724,6 +911,55 @@ void agir(Act a) {
         }
         return;
     }
+#ifdef _WIN32
+    if (g_vue == V_HDRUMBLE) {
+        const std::vector<HdrEntree> ent = hdr_lignes();
+        if (ent.empty()) return;
+        sel = std::clamp(sel, 0, (int)ent.size() - 1);
+        const HdrEntree& e = ent[sel];
+        const int sens = a == A_GAUCHE ? -1 : 1;
+        if (e.type == HdrEntree::TOGGLE_AUTRES) {
+            if (a == A_VALIDER || a == A_GAUCHE || a == A_DROITE) g_hdr_autres = !g_hdr_autres;
+            return;
+        }
+        if (e.type == HdrEntree::TOGGLE_AVANCE) {
+            if (a == A_VALIDER || a == A_GAUCHE || a == A_DROITE) g_hdr_avance = !g_hdr_avance;
+            return;
+        }
+        if (e.type == HdrEntree::RESET) {
+            if (a == A_VALIDER) {
+                rh_option_reset();
+                g_c.hd_rumble = 1;
+                settings_vivants().hd_rumble = true;
+                g_cles.insert("hd_rumble");
+            }
+            return;
+        }
+        if (e.type == HdrEntree::INDISPO || !g_c.hd_rumble) return;
+        if (e.type == HdrEntree::RUMBLE_TYPE) {
+            const int cur = hdr_lire_rumble_type();
+            hdr_ecrire_rumble_type((cur + sens + 3) % 3);
+            return;
+        }
+        const RenHdcOption* opt = rh_option_at(e.opt_idx);
+        if (!opt || !opt->key) return;
+        int val = opt->def;
+        rh_option_get(opt->key, &val);
+        if (opt->kind == 0) {
+            rh_option_set(opt->key, val ? 0 : 1);
+        } else if (opt->kind == 1) {
+            if (a == A_GAUCHE || a == A_DROITE) {
+                const int pas = opt->step > 0 ? opt->step : 1;
+                rh_option_set(opt->key, std::clamp(val + sens * pas, opt->min, opt->max));
+            }
+        } else if (opt->kind == 2) {
+            const std::vector<std::string> ch = hdr_choix(opt->choices);
+            const int nc = (int)ch.size();
+            if (nc > 0) rh_option_set(opt->key, (val + sens + nc) % nc);
+        }
+        return;
+    }
+#endif
     const std::vector<int> lv = lignes_de(g_vue);
     const Ligne& l = g_lignes[lv[sel]];
     if (l.genre == G_PAGE) {
@@ -839,17 +1075,42 @@ void clic_menu(int bouton) {
     case Z_GAUCHE: agir(A_GAUCHE); break;
     case Z_DROITE: agir(A_DROITE); break;
     case Z_CURSEUR: {
+        const float jeu = 8 * ui::unite(g_h, settings().menu_size);   // la zone déborde la piste de 8 points de chaque côté
+        const float k = std::clamp((x - z->a.x - jeu) / std::max(1.0f, z->b.x - z->a.x - 2 * jeu), 0.0f, 1.0f);
+#ifdef _WIN32
+        if (g_vue == V_HDRUMBLE) {
+            if (!g_c.hd_rumble) break;
+            const std::vector<HdrEntree> ent = hdr_lignes();
+            if (z->i < 0 || z->i >= (int)ent.size() || ent[z->i].type != HdrEntree::OPT) break;
+            const RenHdcOption* opt = rh_option_at(ent[z->i].opt_idx);
+            if (!opt || !opt->key || opt->kind != 1) break;
+            const int pas = opt->step > 0 ? opt->step : 1;
+            const int nv = std::clamp((int)std::lround(k * (opt->max - opt->min) / pas) * pas + opt->min, opt->min, opt->max);
+            rh_option_set(opt->key, nv);
+            break;
+        }
+#endif
         const std::vector<int> lv = lignes_de(g_vue);
         if (z->i >= (int)lv.size()) break;
         const Ligne& l = g_lignes[lv[z->i]];
-        const float jeu = 8 * ui::unite(g_h, settings().menu_size);   // la zone déborde la piste de 8 points de chaque côté
-        const float k = std::clamp((x - z->a.x - jeu) / std::max(1.0f, z->b.x - z->a.x - 2 * jeu), 0.0f, 1.0f);
+#ifdef _WIN32
+        if (l.v == &Choix::vibration && hdr_bloque_vib()) break;
+#endif
         changer(l, std::clamp((int)std::lround(k * (l.hi - l.lo) / l.pas) * l.pas + l.lo, l.lo, l.hi));
         break;
     }
     default: {   // la ligne elle-même : une page s'ouvre, une action se fait, une touche ou un bouton attend sa réponse
         bool valide = g_vue == V_MANETTE || g_vue == V_CLAVIER;
-        if (!valide) {
+#ifdef _WIN32
+        if (g_vue == V_HDRUMBLE) {
+            const std::vector<HdrEntree> ent = hdr_lignes();
+            if (z->i >= 0 && z->i < (int)ent.size()) {
+                const HdrEntree::Type tp = ent[z->i].type;
+                valide = tp == HdrEntree::TOGGLE_AUTRES || tp == HdrEntree::TOGGLE_AVANCE || tp == HdrEntree::RESET;
+            }
+        }
+#endif
+        if (!valide && g_vue != V_HDRUMBLE) {
             const std::vector<int> lv = lignes_de(g_vue);
             valide = z->i < (int)lv.size() && g_lignes[lv[z->i]].genre >= G_PAGE;
         }
@@ -914,13 +1175,14 @@ void manette_menu() {
     else if (nouveaux & bit(Settings::P_EPAULE_D)) agir(A_ONGLET_D);
 }
 
-// la manette ouvre et ferme le menu : bouton central, ou Back et Start ensemble
+// la manette ouvre et ferme le menu : bouton central, clic du pavé tactile, ou Back et Start ensemble
 bool bascule_manette() {
     static uint32_t avant = 0;
     const uint32_t e = g_pad.load(), nouveaux = e & ~avant;
     avant = e;
     const uint32_t accord = bit(Settings::P_BACK) | bit(Settings::P_START);
-    return (nouveaux & bit(Settings::P_GUIDE)) || ((e & accord) == accord && (nouveaux & accord));
+    return (nouveaux & (bit(Settings::P_GUIDE) | bit(Settings::P_PAVE))) ||
+           ((e & accord) == accord && (nouveaux & accord));
 }
 
 void init() {
@@ -932,7 +1194,7 @@ void init() {
     g_depart = g_c;
     lignes_init();
     g_t0 = std::chrono::steady_clock::now();
-    logf("menu", "in-game menu ready (F1, Insert, or the controller's centre button / Back + Start), %zu graphics card(s) listed",
+    logf("menu", "in-game menu ready (F1, Insert, or the controller's centre button / touchpad / Back + Start), %zu graphics card(s) listed",
          g_cartes.size());
 }
 
@@ -952,6 +1214,7 @@ struct Vu {   // une ligne telle qu'elle se montre
     bool relance = false;   // changée, vaut au prochain lancement
     bool attend = false;    // attend une touche ou un bouton
     bool alerte = false;    // valeur en ambre (« Confirmer ? »)
+    bool fige = false;      // ligne grisée, non modifiable (ex. vibrations classiques quand HD Rumble gère la manette)
 };
 Vu voir(int vue, int i) {
     Vu v;
@@ -973,6 +1236,74 @@ Vu voir(int vue, int i) {
         if (manette && !v.attend) v.genre = G_CHOIX;   // Gauche et Droite la changent aussi
         return v;
     }
+#ifdef _WIN32
+    if (vue == V_HDRUMBLE) {
+        const std::vector<HdrEntree> ent = hdr_lignes();
+        if (i < 0 || i >= (int)ent.size()) return v;
+        const HdrEntree& e = ent[i];
+        if (e.type == HdrEntree::INDISPO) {
+            v.genre = G_ACTION;
+            v.nom = T("hdr_indispo");
+            v.valeur = "-";
+            v.aide = rh_status_line();
+            v.fige = true;
+            return v;
+        }
+        if (e.type == HdrEntree::TOGGLE_AUTRES) {
+            v.genre = G_ACTION;
+            v.nom = T("hdr_autres");
+            v.valeur = T(g_hdr_autres ? "hdr_masquer" : "hdr_afficher");
+            v.aide = T("hdr_autres_aide");
+            return v;
+        }
+        if (e.type == HdrEntree::TOGGLE_AVANCE) {
+            v.genre = G_ACTION;
+            v.nom = T("hdr_avance");
+            v.valeur = T(g_hdr_avance ? "hdr_masquer" : "hdr_afficher");
+            v.aide = T("hdr_avance_aide");
+            return v;
+        }
+        if (e.type == HdrEntree::RESET) {
+            v.genre = G_ACTION;
+            v.nom = T("hdr_recommande");
+            v.aide = T("hdr_recommande_aide");
+            return v;
+        }
+        const bool griser = !g_c.hd_rumble;
+        if (e.type == HdrEntree::RUMBLE_TYPE) {
+            static const char* const types[3] = {"Standard", "HD Haptics", "HD Haptics+"};
+            v.genre = G_CHOIX;
+            v.nom = "Rumble type";
+            v.valeur = types[hdr_lire_rumble_type()];
+            v.aide = "Standard: regular rumble. HD Haptics: detailed haptic rumble through the voice coils. "
+                     "HD Haptics+: adds the controller speaker and reactive L2/R2 triggers over USB and Bluetooth.";
+            v.fige = griser;
+            return v;
+        }
+        const RenHdcOption* opt = rh_option_at(e.opt_idx);
+        if (!opt || !opt->key) return v;
+        int val = opt->def;
+        rh_option_get(opt->key, &val);
+        v.nom = (opt->label && *opt->label) ? opt->label : opt->key;
+        v.aide = (opt->help && *opt->help) ? opt->help : "";
+        v.fige = griser;
+        if (opt->kind == 0) {
+            v.genre = G_CHOIX;
+            v.valeur = tx_oui_non(val != 0);
+        } else if (opt->kind == 1) {
+            v.genre = G_CURSEUR;
+            v.part = opt->max > opt->min ? std::clamp((float)(val - opt->min) / (float)(opt->max - opt->min), 0.0f, 1.0f) : 0.0f;
+            const size_t kl = strlen(opt->key);
+            if (kl >= 3 && strcmp(opt->key + kl - 3, "_ms") == 0) v.valeur = std::to_string(val) + " ms";
+            else v.valeur = pourcent(val);
+        } else {
+            v.genre = G_CHOIX;
+            const std::vector<std::string> ch = hdr_choix(opt->choices);
+            v.valeur = !ch.empty() ? ch[std::clamp(val, 0, (int)ch.size() - 1)] : std::to_string(val);
+        }
+        return v;
+    }
+#endif
     const std::vector<int> lv = lignes_de(vue);
     const Ligne& l = g_lignes[lv[i]];
     v.genre = l.genre;
@@ -984,11 +1315,24 @@ Vu voir(int vue, int i) {
         v.part = l.hi > l.lo ? (float)(val - l.lo) / (float)(l.hi - l.lo) : 0;
         v.relance = l.relance && val != g_depart.*l.v;
     }
-    if (l.genre == G_PAGE) v.valeur = l.ouvre == V_MANETTE ? T(defaut_manette() ? "defaut" : "perso_m") : T(defaut_clavier() ? "defaut" : "perso_f");
+    if (l.genre == G_PAGE) {
+        if (l.ouvre == V_MANETTE) v.valeur = T(defaut_manette() ? "defaut" : "perso_m");
+        else if (l.ouvre == V_CLAVIER) v.valeur = T(defaut_clavier() ? "defaut" : "perso_f");
+        else v.valeur = T("ouvrir");
+    }
     if (l.genre == G_ACTION && g_confirme && g_sel[vue] == i) v.valeur = T("confirmer"), v.alerte = true;
     if (l.v == &Choix::volume && !g_volume_garde) v.aide += std::string(" ") + T("volume_partie");
     if (l.v == &Choix::dlss_modele)   // une description par modèle
         v.aide = T(("dlss_modele_aide" + std::to_string(std::clamp(g_c.dlss_modele, 0, 3))).c_str());
+#ifdef _WIN32
+    if (l.v == &Choix::hd_rumble)
+        v.aide += std::string("\n") + rh_status_line();
+    if (l.v == &Choix::vibration && hdr_bloque_vib()) {
+        v.valeur = "-";
+        v.aide = T("vib_hdr_aide");
+        v.fige = true;
+    }
+#endif
     return v;
 }
 
@@ -1053,6 +1397,10 @@ void dessiner_menu(ui::Ctx& c) {
     const float y_onglets = y;
     if (g_vue == V_MANETTE || g_vue == V_CLAVIER)
         texte_milieu_droite(c, c.f.titre, 15 * s, b.x - bord, y + h_onglets * 0.5f, kVertPale, T(g_vue == V_MANETTE ? "p_manette" : "p_clavier"));
+#ifdef _WIN32
+    else if (g_vue == V_HDRUMBLE)
+        texte_milieu_droite(c, c.f.titre, 15 * s, b.x - bord, y + h_onglets * 0.5f, kVertPale, T("p_hdr"));
+#endif
     y += h_onglets;
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
@@ -1083,10 +1431,10 @@ void dessiner_menu(ui::Ctx& c) {
             c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(b.x - trait, yb), kFondLigne);
             c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(a.x + trait + 3 * s, yb), kVert);
         }
-        texte_milieu(c, c.f.texte, px, a.x + bord, ym, choisi ? kBlanc : kTexte, v.nom.c_str());
+        texte_milieu(c, c.f.texte, px, a.x + bord, ym, v.fige ? (choisi ? kTexte : kGris) : choisi ? kBlanc : kTexte, v.nom.c_str());
         const float xr = b.x - bord;
-        const ImU32 col = v.alerte || v.attend ? kAmbre : choisi ? kVert : kVertPale;
-        if (v.genre == G_CURSEUR) {
+        const ImU32 col = v.fige ? kGris : v.alerte || v.attend ? kAmbre : choisi ? kVert : kVertPale;
+        if (v.genre == G_CURSEUR && !v.fige) {
             const float fl = 16 * s, nombre = 64 * s, piste = 190 * s, x1 = xr - fl - nombre, x0 = x1 - piste, ep = 3 * s;
             c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x1, ym + ep), alpha(kVertFonce, 0.45f), ep);
             c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x0 + piste * v.part, ym + ep), choisi ? kVert : kVertFonce, ep);
@@ -1094,7 +1442,7 @@ void dessiner_menu(ui::Ctx& c) {
             texte_milieu_droite(c, c.f.gras, px, xr - fl, ym, col, v.valeur.c_str());   // aligné sur les valeurs des choix
             g_zones.push_back({ImVec2(x0 - 8 * s, ya), ImVec2(x1 + 8 * s, yb), Z_CURSEUR, i});
         } else {
-            const bool fleches = choisi && v.genre == G_CHOIX;
+            const bool fleches = choisi && v.genre == G_CHOIX && !v.fige;
             const float fl = 16 * s;   // place d'une flèche
             const float place = pw * 0.52f - 2 * fl;
             const float vpx = taille_qui_tient(c.f.gras, px, 11 * s, s, place, v.valeur.c_str());
@@ -1104,10 +1452,10 @@ void dessiner_menu(ui::Ctx& c) {
             if (fleches) {
                 triangle(c, ImVec2(xr - 5 * s, ym), 10 * s, 1, kVert);
                 triangle(c, ImVec2(tx - fl + 5 * s, ym), 10 * s, 0, kVert);
-            } else if (v.genre == G_PAGE) {
+            } else if (v.genre == G_PAGE && !v.fige) {
                 triangle(c, ImVec2(xr - 5 * s, ym), 10 * s, 1, choisi ? kVert : kGris);
             }
-            if (v.genre == G_CHOIX) {   // moitié gauche : la valeur d'avant ; moitié droite : la suivante
+            if (v.genre == G_CHOIX && !v.fige) {   // moitié gauche : la valeur d'avant ; moitié droite : la suivante
                 const float xm = tx + tw * 0.5f;
                 g_zones.push_back({ImVec2(tx - fl - 8 * s, ya), ImVec2(xm, yb), Z_GAUCHE, i});
                 g_zones.push_back({ImVec2(xm, ya), ImVec2(b.x, yb), Z_DROITE, i});
@@ -1137,6 +1485,10 @@ void dessiner_menu(ui::Ctx& c) {
             if (!carte.empty()) note += (note.empty() ? "" : "   ·   ") + std::string(T("carte_service")) + carte;
         } else if (g_vue == V_JEU) {
             note = T("tourne");
+#ifdef _WIN32
+        } else if (g_vue == V_HDRUMBLE) {
+            note = std::string(rh_status_line()) + "   ·   Powered by RenHDrum";
+#endif
         }
         const float dispo = h_aide - 20 * s;
         auto hauteur = [&](float p) {
@@ -1156,7 +1508,7 @@ void dessiner_menu(ui::Ctx& c) {
     {
         const char* entree = T("t_entree");
         const char* echap = T("t_echap");
-        const bool page = g_vue == V_MANETTE || g_vue == V_CLAVIER;
+        const bool page = g_vue == V_MANETTE || g_vue == V_CLAVIER || g_vue == V_HDRUMBLE;
         std::vector<Invite> v;
         if (g_attente) {
             v.push_back({kTouche_, T("i_retour"), echap});
@@ -1171,8 +1523,9 @@ void dessiner_menu(ui::Ctx& c) {
             v.push_back({kRetour, T("i_retour"), echap});
         } else {
             v.push_back({kHautBas, T("i_choisir")});
-            if (choisie.genre == G_CHOIX || choisie.genre == G_CURSEUR) v.push_back({kGaucheDroite, T("i_changer")});
-            if (choisie.genre >= G_PAGE || page) v.push_back({kValider, T("i_valider"), entree});
+            if ((choisie.genre == G_CHOIX || choisie.genre == G_CURSEUR) && !choisie.fige) v.push_back({kGaucheDroite, T("i_changer")});
+            if ((choisie.genre >= G_PAGE && !choisie.fige) || g_vue == V_MANETTE || g_vue == V_CLAVIER)
+                v.push_back({kValider, T("i_valider"), entree});
             if (!page) v.push_back({kOnglets, T("i_onglet")});
             v.push_back({kRetour, T(page ? "i_retour" : "i_fermer"), echap});
         }
@@ -1354,7 +1707,7 @@ bool a_dessiner() {
         std::lock_guard<std::mutex> lk(g_ev_mx);
         evs.swap(g_evs);
     }
-    // (pendant l'attente d'un bouton, le bouton central et Back + Start sont des réponses, pas la fermeture)
+    // (pendant l'attente d'un bouton, le bouton central, le pavé tactile et Back + Start sont des réponses, pas la fermeture)
     bool bascule = bascule_manette() && !(g_ouvert && g_attente);
     if (bascule) g_pad_dernier = true;
     for (const Ev& e : evs) {

@@ -696,6 +696,7 @@ void reglages_lire() {
         else if (k == "window_mode") g.reglages.sans_bordure = !(v == "windowed" || v == "window" || v == "fenetre");
         else if (k == "language") g.reglages.langue = v.empty() ? "auto" : v;
         else if (k == "vibration") g.reglages.vibration = std::clamp(atoi(v.c_str()), 0, 100);
+        else if (k == "hd_rumble") lire_bool(v, &g.reglages.hd_rumble);
         else if (k == "audio_channels") g.reglages.canaux_audio = v == "2" ? 2 : v == "6" ? 6 : 0;
         else if (k == "fsr4_library") g.reglages.fsr4_lib = wide(v);
         else if (k == "volumetric_fog") g.reglages.brouillard = !(v == "false" || v == "0" || v == "off" || v == "non");
@@ -750,6 +751,9 @@ void reglages_ecrire() {
         {"window_mode", g.reglages.sans_bordure ? "borderless" : "windowed"},
         {"language", g.reglages.langue},
         {"vibration", std::to_string(g.reglages.vibration)},
+#ifdef _WIN32
+        {"hd_rumble", g.reglages.hd_rumble ? "1" : "0"},
+#endif
         {"audio_channels", g.reglages.canaux_audio ? std::to_string(g.reglages.canaux_audio) : "auto"},
         {"mouse_keyboard", g.reglages.souris ? "true" : "false"},
     };
@@ -2238,6 +2242,10 @@ void action(int z) {
     case Z_JOURNAL: ShellExecuteW(g.hwnd, L"open", (g.jeu + ch(L"/preparation.log")).c_str(), nullptr, nullptr, SW_SHOWNORMAL); return;
     case Z_VIB_G:
     case Z_VIB_D: cycler(g.reglages.vibration, {0, 25, 50, 75, 100}, z == Z_VIB_D ? 1 : -1); reglages_ecrire(); return;
+#ifdef _WIN32
+    case Z_HDR_G:
+    case Z_HDR_D: g.reglages.hd_rumble = !g.reglages.hd_rumble; reglages_ecrire(); return;
+#endif
     case Z_MENU_RAPPORT: rapport_de_bug(); return;
     case Z_DESINSTALLER: desinstaller(); return;
     case Z_DEPLACER: deplacer(); return;

@@ -184,6 +184,7 @@ LRESULT CALLBACK wndproc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         vkr::save_caches();   // pipelines créés pendant la partie
         fflush(nullptr);
         kbm_release();
+        input_fermer();
         ExitProcess(0);
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -723,6 +724,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
                 plugin_fin();         // on_exit des greffons (2 s au plus)
                 vkr::save_caches();   // pipelines créés pendant la partie
                 fflush(nullptr);
+                input_fermer();
                 _exit(0);
             case SDL_EVENT_WINDOW_FOCUS_GAINED: g_focus = true; break;
             case SDL_EVENT_WINDOW_FOCUS_LOST: g_focus = false; break;
