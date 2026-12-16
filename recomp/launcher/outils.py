@@ -14,6 +14,7 @@ Résultat (par défaut recomp/outils/) :
   gcc/        GCC 16.2 (WinLibs, UCRT, threads POSIX) : compile le C++ généré, le runtime et le launcher
   glslang/    glslang 16.6 : traduit les shaders GLSL en SPIR-V
   sdl3/       SDL 3.4 (SDL3.dll seule) : manettes PlayStation, Switch Pro et Joy-Con, pour le jeu et le launcher
+  renhdrum/   RenHDrum 0.8.0 (renhdrum.dll) : vibrations HD (Switch Pro, DualSense, Xbox, Steam Controller)
   fsr/        FSR d'AMD (FidelityFX SDK 2.4.0) : les deux bibliothèques signées que le jeu charge (runtime/os/fsr.cpp)
   dlss/       DLSS de NVIDIA (SDK 310.9.16) : nvngx_dlss.dll, que le pilote NVIDIA charge pour le jeu (runtime/os/dlss.cpp)
   LISEZMOI.txt   versions, sources et licences
@@ -73,6 +74,13 @@ OUTILS = [
      "sha256": "368bed8b24e44ad9ea372990814f2343fcfb9e468abb7f8f4a3bc146c7304752", "dest": "sdl3", "racine": False,
      "temoin": "SDL3.dll",   # fichier dont l'absence dit que l'outil est à réinstaller (preparer.outils_manquants)
      "licence": "zlib"},
+    # Vibrations HD (Switch Pro, DualSense, Xbox, Steam Controller) : renhdrum.dll, copiée à côté de recomp_main.exe
+    # par preparer.py (étape lier) et chargée dynamiquement par le pont runtime/renhdrum.
+    {"nom": "renhdrum", "version": "0.8.0", "fichier": True,
+     "url": "https://github.com/trzz1214/RenHDrum/releases/download/v0.8.0/renhdrum.dll",
+     "sha256": "cbacf4eae2527bda6835b155c5d03da519723dfef4aa0b61d61ac796645c7338", "dest": "renhdrum", "racine": False,
+     "temoin": "renhdrum.dll",
+     "licence": "MIT OR Apache-2.0, voir LICENCES/RenHDrum-MIT.txt"},
     # Mises à l'échelle (1.1.0), livrées avec le paquet comme dans un jeu du commerce (décision de SerenityG4K) : un
     # fichier chacune, pris tel quel dans le dépôt officiel de son éditeur ("fichier" : pas une archive). Aucune n'est
     # sous GPL : licences dans LICENCES/ (MIT pour ces fichiers d'AMD, licence des SDK RTX pour NVIDIA).

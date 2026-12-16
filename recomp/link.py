@@ -13,6 +13,7 @@ import argparse
 import concurrent.futures as cf
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -74,14 +75,18 @@ def main():
     rt += IMGUI_SOURCES
     rtobj = os.path.join(FULL, "rt")
     os.makedirs(rtobj, exist_ok=True)
+    rh_dir = os.path.join(build.RUNTIME, "renhdrum")
+    rh_src = os.path.join(rh_dir, "renhdrum_recomp_bridge.c")
     flags = build.BASE_FLAGS + ["-O" + a.O, "-g1", "-Wall", "-Wno-unused-function",
                                 "-I" + os.path.join(build.RUNTIME, "third_party"),   # en-têtes Vulkan
+                                "-I" + rh_dir,
                                 # API de Windows 10 : MSYS2 les expose par défaut, WinLibs (outils/ du paquet) vise Windows 7
                                 "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00",
                                 # GCC suppose la pile alignée sur 32 octets pour l'AVX, Windows ne l'aligne que sur 16 :
                                 # les écritures vectorielles alignées (vmovdqa) deviennent non alignées (même vitesse)
                                 "-Wa,-muse-unaligned-vector-move"] + IMGUI_FLAGS
     cxx = "g++"
+    cc = None
     if plateforme.LINUX:
         # Linux : zig (clang) pour le runtime comme pour le code généré ; en-têtes de SDL3 fournis (fenêtre, son, clavier)
         cxx = build.compilateur_genere()[0]
@@ -90,6 +95,11 @@ def main():
                                     "-I" + os.path.join(build.RUNTIME, "third_party"), *plateforme.cible_linux(cxx)] + IMGUI_FLAGS
         if inc:
             flags.append("-I" + inc)
+    else:
+        gxx_exe = shutil.which(cxx)
+        cc = os.path.join(os.path.dirname(gxx_exe), "gcc.exe") if gxx_exe else "gcc"
+        if not os.path.exists(cc):
+            cc = "gcc"
     flags_imgui = flags + [imgui_empreinte()]
     errs = []
     # compilés côte à côte (comme les lots du jeu) : la première fois, Dear ImGui ne rallonge presque pas l'étape
@@ -98,6 +108,11 @@ def main():
         for s in rt:
             o = os.path.join(rtobj, os.path.splitext(os.path.basename(s))[0] + ".o")
             futs.append((s, o, ex.submit(build.compile_one, cxx, s, o, flags_imgui if s in IMGUI_SOURCES else flags)))
+        if not plateforme.LINUX and os.path.exists(rh_src):
+            rh_flags = ["-std=c11", "-O" + a.O, "-g1", "-Wall",
+                        "-D_WIN32_WINNT=0x0A00", "-DWINVER=0x0A00", "-I" + rh_dir]
+            rh_obj = os.path.join(rtobj, "renhdrum_recomp_bridge.o")
+            futs.append((rh_src, rh_obj, ex.submit(build.compile_one, cc, rh_src, rh_obj, rh_flags)))
         for s, o, f in futs:
             _, err = f.result()
             if err:
@@ -188,7 +203,6 @@ def main():
         sys.exit(1)
     os.replace(part, a.out)
     # le manifeste accompagne l'exécutable
-    import shutil
     if os.path.dirname(os.path.abspath(a.out)) != FULL:
         shutil.copy(os.path.join(FULL, "manifest.txt"), os.path.dirname(os.path.abspath(a.out)))
     print(f"OK {a.out} ({os.path.getsize(a.out) / 1e6:.0f} MB, {len(objs)} objects) [{time.time() - t0:.1f} s]")

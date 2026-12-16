@@ -306,7 +306,8 @@ debugging switches (`RECOMP_*` environment variables), are in [docs/DEV-NOTES-fr
   (BSD), [python-lz4](https://github.com/python-lz4/python-lz4) (BSD), [glslang](https://github.com/KhronosGroup/glslang)
   (BSD-3-Clause and Apache 2.0), the Vulkan headers (Apache 2.0), [GCC](https://gcc.gnu.org) through
   [WinLibs](https://winlibs.com) (GPL 3 with the GCC Runtime Library Exception), [Python](https://www.python.org) (PSF License),
-  [SDL](https://www.libsdl.org) (zlib), the [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
+  [SDL](https://www.libsdl.org) (zlib), [RenHDrum](https://github.com/trzz1214/RenHDrum) (MIT or Apache-2.0),
+  the [AMD FidelityFX SDK](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)
   (MIT), [NVIDIA DLSS](https://github.com/NVIDIA/DLSS) (NVIDIA's license), [Dear ImGui](https://github.com/ocornut/imgui)
   (MIT), and on Linux [zig](https://ziglang.org) (MIT), [pl_mpeg](https://github.com/phoboslab/pl_mpeg) (MIT),
   [stb_image](https://github.com/nothings/stb) (MIT or public domain) and the Barlow font (OFL). This software uses
@@ -338,6 +339,7 @@ uses.
 - glslang 16.6.0 (BSD-3-Clause, Apache 2.0 and other free licenses);
 - Python 3.13.17 embeddable (PSF License), with zstandard 0.25.0, lz4 4.4.5 and capstone 5.0.7 (BSD);
 - SDL 3.4.20 (zlib), for controllers;
+- RenHDrum 0.8.0 (MIT or Apache-2.0), for HD Rumble and DualSense haptics (Windows);
 - AMD FSR libraries from the FidelityFX SDK 2.4.0 (MIT);
 - NVIDIA DLSS (`nvngx_dlss.dll`, DLSS SDK 310.9.16). It is **not** free software and **not** under the GPL: it stays
   under NVIDIA's license (`NVIDIA-DLSS-SDK-LICENSE.txt`), may only be used with this application, and may not be

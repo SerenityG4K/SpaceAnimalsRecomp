@@ -78,6 +78,7 @@ DEPENDANCES = {
                                 "recomp/a64/*.py", "recomp/runtime/*.h"]),
     "lier": (["recompiler"], ["recomp/link.py", "recomp/plateforme.py", "recomp/runtime/*.cpp", "recomp/runtime/os/*.cpp",
                               "recomp/runtime/os/*.h",
+                              "recomp/runtime/renhdrum/*.c", "recomp/runtime/renhdrum/*.h",
                               "recomp/runtime/plugin/*.h",   # API des greffons (plugin.cpp)
                               # Dear ImGui (menu en jeu), compilée avec le runtime par link.py
                               "recomp/runtime/third_party/imgui/*.cpp", "recomp/runtime/third_party/imgui/*.h",
@@ -928,6 +929,15 @@ def e_lier(copie, a):
         lancer(lien, RECOMP)
     if not os.path.exists(JEU):
         raise Echec("the executable was not produced")
+    if not plateforme.LINUX:
+        # Pont RenHDrum : la DLL doit se trouver à côté de recomp_main.exe (recomp/build/full/)
+        dll = next((os.path.join(d, "renhdrum", "renhdrum.dll") for d in dossiers_outils()
+                    if os.path.exists(os.path.join(d, "renhdrum", "renhdrum.dll"))), None)
+        if dll:
+            shutil.copy2(dll, os.path.join(os.path.dirname(os.path.abspath(JEU)), "renhdrum.dll"))
+            dire("renhdrum.dll copied next to recomp_main.exe")
+        else:
+            dire("renhdrum.dll missing from outils/renhdrum: skipped")
 
 
 def compter(dossier, motif):
