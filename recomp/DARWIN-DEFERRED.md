@@ -239,3 +239,122 @@ Not triggered in normal gameplay (pools import cleanly); exercised only when imp
   silent (libopus absent; online voice disabled by design); ~100-140 ms audio latency; mouse mode
   Windows-only; gray-haze ellipses (DEV-NOTES lim 25); 80 untranslated shaders (79 DLSS tensor-core
   + 1, unused because HLE replaces DLSS). None block gameplay; each is a separate feature if wanted.
+
+## 10. Analytic fog fallback silhouettes distant objects — RESOLVED 2026-12-10 (commit 0012b5a)
+
+The title-screen Great Fox **and the Corneria planet** rendered as flat dark-blue invisible
+silhouettes ("model not rendered"). **Not** a shadow, normal, or light-buffer defect — those
+hypotheses were refuted by an adversarial audit (agy/Gemini Neon, `/tmp/fox-agy-analysis2.md`):
+the CSM atlas renders the ship correctly, sun radiance `cb1_6[92..94]` is bright, and forcing
+shadow comparison to `ALWAYS` or flipping `gl_FrontFacing` left the hull black.
+
+- **Root cause:** `volumetric_fog = false` (the perf toggle, `recomp.ini`) leaves `cb1_6[156] = 0`,
+  so the engine falls back to analytic distance/height fog whose params are authored for
+  indoor/hangar scale (distance density `cb1_6[143] = 1.0`/100u, height density `[151] = 8.55`,
+  start `[149] = 74.3`, max opacity `[152] = 1.0`). At the Great Fox's orbital distance (~16k units)
+  optical depth ~160-185 saturates fog opacity to `1.0`, and `fma(fog - lit, 1.0, lit)` replaces
+  100% of sun/local/IBL/emissive shading with the view-ray-only blue fog color.
+- **Fix:** in the fragment UBO bind (`vk_render.cpp`, bank 6 path, line 9381), when
+  `!settings().volumetric_fog`, copy `cb1_6` into the constants ring and zero words 143 and 151
+  **in the copy** (guest memory untouched), so the analytic gate
+  `P0 = ((0 < cb1_6[151]) || (0 < cb1_6[143])) && (0 == cb1_6[156])` is false. The volumetric-fog-on
+  path is unaffected; the perf option is preserved.
+- **Verified:** Great Fox + Corneria fully lit at 60 fps via the `.app` (LaunchServices), fog still
+  off, no descriptor exhaustion; `verif/` 147 passed 1 skipped.
+- **Trap for the next person:** `cb1_6[252] = 0` in `frontend.level` means `cb1_16` (the GI voxel
+  irradiance volume) is never read there — it is NOT the local-light buffer (local lights are
+  `cb1_8/9/10/15`, populated). A zero `cb1_16` is benign. Check the fog UBO densities before
+  chasing shadows/normals/light buffers for a "model not rendered" report.
+
+## 11. Rumble fidelity, fps cost, and stop-on-exit — RESOLVED 2026-12-10 (commit 41db2cf)
+
+Controller rumble was "always maximum" with no intensity variation, dropped fps while vibrating,
+and kept buzzing after the game closed. Fixes in `runtime/os/input.cpp` (per the
+`macos-sdl3-gamepad-rumble` skill):
+
+- **Intensity:** `amplitude()` now passes the game's amplitude linearly; the old boost curve
+  `0.5*(a + a^0.35)` squashed everything toward max. SDL→DS4-Bluetooth was faithful all along.
+- **fps:** game-driven vibration writes are mailboxed to a dedicated writer thread (one-slot
+  mailbox, idle↔active transitions immediate, value changes coalesced to 10 Hz, 150 ms keepalive,
+  stop repeated 3×), so sustained BT HID writes (5-20 ms, peaks 78-142 ms) no longer steal frames.
+  Controller discovery still issues a brief synchronous zero-rumble capability probe
+  (`suivre_pads()`, `input.cpp:307`, every 30 polls) on the input thread — a single (0,0,0) check,
+  negligible, not a sustained vibration write.
+- **Stop-on-exit:** the writer writes 3 zero frames on quit; `atexit` joins it; SIGTERM/SIGINT
+  handlers only set an atomic flag and wait (no SDL calls in signal context).
+- **Diagnostics:** `RECOMP_RUMBLE_DEMO` (scripted full-range ramp), `RECOMP_RUMBLE_TRACE`
+  (nonzero game amplitudes + per-write + writes/s avg/max ms).
+- **Verified:** distinct intensities and silent-on-exit confirmed by hand; regression green.
+
+## 12. Developer-folder cleaner — added 2026-12-10 (commit e837c51)
+
+`recomp/nettoyer.py` is the dev-worktree counterpart of `launcher/desinstaller.py` (which refuses
+source folders). Tiers: `--nettoyer` (debug artifacts: `tex_dump/`, `drawdump/`, `rt_*.png`,
+`snapshot_*.png`, `recomp_textures_*.tmp`), `--caches` (+ `shader_cache` + `pipelines.cache`),
+`--build`/`--tout` (+ `build/` + `out/`). Never deletes the game copy (`.nup/.nsp/.xci/.nsz`),
+saves, or `recomp.ini`; refuses folders lacking the `recomp/` dev markers. `--lister` dry-run.
+Covered by `verif/test_darwin_nettoyer.py` (6 tests).
+
+## Open for long-horizon work (status 2026-12-10)
+
+Gates 0-5 landed; the items below are what remains. Accepted degradations (§1, §2) and deliberate
+long-tail limitations (§9) are ratified, not regressions.
+
+- **Full-gameplay verification (the main real gap):** Gate 4 reached active Corneria combat + a
+  checkpoint but did **not** finish the mission. **Alternate routes and credits are not reached**;
+  the port plan (`MACOS-PORT-PLAN.md`, at the project root above this worktree, not tracked in it)
+  gate 4 requires them before the full-game port is "complete". Needs a longer interactive session
+  (owner or agent). Authoritative in-worktree source: `docs/plans/gate4-interactive-report.md`
+  "Not reached".
+- **Cold-compile stutter (Class B):** first Corneria load ~13 s on cold full-pipeline compiles; a
+  warm `pipelines.cache` + batch-PSO (961ad4a) mitigate it. A further prewarm could smooth first
+  load; not a correctness issue.
+- **HDR10 (upstream PR #52, deferred):** the ultrawide change adopts only the aspect-ratio
+  mechanism from the PR. The HDR10 output path is separate future work; this change leaves SDR
+  presentation unchanged.
+- **Compute-stage FOV alignment (volumetric fog, deferred):** `volumetric_fog` still defaults to
+  `true` on macOS. With fog on and `fov != 100`, graphics use a patched projection, but volume
+  shadow/light injection and other volumetric compute passes reconstruct rays with the game's
+  native bank-7 words 21 and 25 (`P[5]`/`P[9]`) and inverse view. Until the producer and reprojection
+  paths are aligned, set `volumetric_fog = false` in `recomp.ini` or turn **Fog** off in
+  **F1 → Graphics** and relaunch. Changing the macOS fog default to off is optional future
+  work, not part of this change. Bank-7 words 48–63 are inverse view and must stay unchanged;
+  no reads of words 64–95 were found in the 2,380 cached shaders audited.
+- **Ultrawide/FOV verification follow-ups:** repeat synchronized pre-feature/current captures
+  at 16:9 and 1.0× for a bit-exact nonblack title/gameplay comparison. Verify sustained 60 fps
+  in wide fullscreen gameplay with warmed caches and no capture overhead. Check TAA ghosting
+  at camera cuts and while dragging the live FOV slider; keyboard adjustment alone was verified.
+  Use an Area 6 replay to check sub-view framing, multi-camera cache pressure, and runtime
+  coverage of the 48 split-projection vertex shaders not seen in the tested route. Audit SSAO's
+  separate bank-3 projection constants at non-native FOV. The 3440×1440 source filled the frame,
+  but a 2293×960 window rounded the destination height to 959, leaving one black bottom row.
+  Fullscreen fit and the remaining HUD centering checks are still open.
+- **Exact-resolution cap (2026-12-11, `docs/plans/2026-12-11-exact-resolution-design.md`):** the virtual
+  display is fit-capped to the host panel's backing-pixel grid (`gfx_screen_pixels`, snapshotted on the
+  main thread at video init, BEFORE the lock/notify that wakes guest-thread readers), so a pick larger
+  than the panel renders at most the panel size; deliberate supersampling stays available through
+  `resolution_oversample` (`RECOMP_RESOLUTION_OVERSAMPLE` or a hand-written ini key, which survives every
+  F1 menu save: the menu write path only rewrites its own keys). The density gate (auto+auto exact-fit
+  only at density 1.0) reads `max(pixel_density, content_scale)` and FAILS CLOSED: an unreadable or
+  garbage density reads as 4.0 (conservative table pick, logged) instead of enabling exact-fit on an
+  unknown grid; the Windows getter returns `echelle_ecran()` (DPI-aware, `RECOMP_DPI`-overridable) so a
+  150 % Windows display never takes the exact-fit path, and `RECOMP_DPI` drives both the points pick
+  and the density gate, keeping the DEV-NOTES 2026-11-12 contract (`RECOMP_DPI=144` -> conservative
+  720p). Deferred edges: the cap measures the PRIMARY display at launch, so a laptop-primary +
+  larger-external setup undersamples on the external (renders only the primary's grid; the hatch
+  is the only escape — an exact `WxH` is capped to the same primary grid); on Retina/scaled
+  displays (density > 1) the auto default stays the conservative points-based table pick, so
+  exact-fit auto applies only where the backing grid equals the physical panel (owner decision
+  2026-12-11); windowed mode presents with scaling because the window is smaller than the panel
+  (and the 2293×960 window rounds the destination height to 959, one black bottom row — separate
+  pre-existing bug; a capped 1440p windowed launch has the same class of 1px bar, deferred with
+  it); the Windows/Linux launcher parses `WxH` with `atoi` and corrupts the key on save (unused
+  on macOS); Ver+ camera support for genuinely taller-than-16:9 rendering is separate work
+  (taller panels do get an exact full-width 16:9 frame instead of a table snap, which needs no
+  camera change; a PORTRAIT panel floors that frame to 1080x604, which reads just over the wide
+  threshold — accepted, the letterboxed frame stays pixel-perfect).
+- **Opt-ins still default-OFF (ratified):** FP16 (`RECOMP_FP16`, precision tradeoff) and optimal
+  attachment layouts (`RECOMP_OPTIMAL_LAYOUTS`, target-re-read feedback hazard) — see §9.
+- **Deliberate long-tail (§9):** Opus/GameChat voice silent, ~100-140 ms audio latency, mouse mode
+  Windows-only, gray-haze ellipses (DEV-NOTES lim 25), 80 untranslated DLSS shaders. Each a separate
+  feature if wanted; none block gameplay.

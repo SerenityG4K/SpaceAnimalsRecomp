@@ -33,8 +33,16 @@ bool ligne_de(const std::string& ligne, const std::string& cle) {
 std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings& s) {
     std::vector<std::pair<std::string, std::string>> v = {
         {"refresh_rate", std::to_string(s.refresh_rate)},
-        {"resolution", s.resolution ? std::to_string(s.resolution) : "auto"},
+        // taille exacte : la clé repart en « largeur x hauteur » pour survivre à une sauvegarde du menu
+        // (la trappe de surexéchantillonnage, sans ligne de menu, n'est jamais écrite ici : la ligne
+        // écrite à la main dans recomp.ini survit aux réécritures du menu, qui ne touchent que ses clés)
+        {"resolution", s.resolution_w > 0
+                           ? std::to_string(s.resolution_w) + "x" + std::to_string(s.resolution)
+                           : s.resolution ? std::to_string(s.resolution) : "auto"},
         {"render_scale", std::to_string(s.render_scale)},
+        {"aspect_ratio",
+         s.aspect_x == 0 && s.aspect_y == 0 ? "auto" : std::to_string(s.aspect_x) + ":" + std::to_string(s.aspect_y)},
+        {"fov", std::to_string(s.fov)},
         {"dlss", kModesDlss[std::clamp(s.dlss, 0, 5)]},
         {"dlss_model", s.dlss_modele == 2 ? "dlss45" : "dlss4"},
         {"fsr", kModesFsr[std::clamp(s.fsr, 0, 5)]},

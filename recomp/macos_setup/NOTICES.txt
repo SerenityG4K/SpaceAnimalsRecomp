@@ -1,0 +1,27 @@
+SpaceAnimalsRecomp Setup — Apple Silicon
+
+No Nintendo game files, executables, assets or shaders are distributed in this setup.
+The only bundled executable is the AppKit setup program. No third-party dynamic
+libraries, Python modules or native tool executables are distributed in the setup.
+The locally generated player is for local use and must not be redistributed.
+
+Project license: GNU GPL v3 (payload/LICENSE). The exact corresponding source for
+this setup is provided here (Setup.swift, setup_worker.py, player-launch.sh,
+package_setup.py, payload.txt, and the allowlisted payload/ source files).
+package_setup.py builds and signs this setup using Apple's tools. It selects the
+reviewed source revision of https://github.com/fabzter/SpaceAnimalsRecomp.
+
+Bundled third-party source:
+- Dear ImGui (MIT), license in payload/recomp/runtime/third_party/imgui/LICENSE.txt.
+- AMD FidelityFX API headers, license in payload/recomp/runtime/third_party/ffx/LICENSE.md.
+- stb_image (MIT or public domain), license in its source header.
+- Khronos Vulkan and video headers (Apache-2.0), copyright in each file; the full
+  Apache-2.0 text is in payload/recomp/licences/glslang-LICENSE.txt.
+- Khronos SPIR-V grammar (MIT), license and copyright in spirv.core.grammar.json.
+  vk_spirv_scan.h is reproduced by recomp/shaders/spirv_scan_table.py from that
+  grammar; it contains no game shader or bytecode.
+
+The prerequisite glslang compiler builds the three project-authored passes under
+recomp/runtime/os at setup time. No compiled compositor or game shaders are
+shipped. SDL3 and MoltenVK are taken from your installed arm64 Homebrew formulas
+when this setup builds your local player; neither is in this release ZIP.
