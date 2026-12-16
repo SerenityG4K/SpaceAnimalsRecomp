@@ -218,9 +218,9 @@ Xbox B, and so on). The keys and buttons below are the default ones. You can cha
 - **KEYBOARD**: pick **WASD (QWERTY)** or **ZQSD (AZERTY)**, or click a key's box and press the key you want;
 - **CONTROLLER**: click a button, then press the new one or click it on the drawing of your controller.
 
-Changes apply the next time you start the game. In game, **F1** or **Insert** (on a controller, the Guide button, or
-Back and Start together) opens a menu where you can change them right away, along with the window mode, volume and
-other settings; **Quit the game** is there too.
+Changes apply the next time you start the game. In game, **F1** or **Insert** (on a controller, the Guide button,
+touchpad click, or Back and Start together) opens a menu where you can change them right away, along with the window
+mode, volume and other settings; **Quit the game** is there too.
 
 **Mouse mode** (experimental, Windows only, since 1.2.0): turn it on in **CONTROLS › MOUSE**. The PC mouse then works
 like the Joy-Con 2 mouse on the console, and the game switches to mouse aiming by itself. Each mouse button and the

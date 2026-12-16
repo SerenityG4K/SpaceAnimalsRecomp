@@ -244,7 +244,7 @@ const Texte TEXTES[] = {
     {"i_fermer", "Fermer", "Close"},
     {"t_entree", "Entrée", "Enter"},
     {"t_echap", "Échap", "Esc"},
-    {"rappel", "Réglages", "Settings"},
+    {"rappel", "Réglages (pavé tactile / bouton central)", "Settings (touchpad / centre button)"},
     // boutons de la Switch (ordre de Settings::keys)
     {"b_10", "Clic du stick gauche", "Left stick click"},
     {"b_11", "Clic du stick droit", "Right stick click"},
@@ -1173,13 +1173,14 @@ void manette_menu() {
     else if (nouveaux & bit(Settings::P_EPAULE_D)) agir(A_ONGLET_D);
 }
 
-// la manette ouvre et ferme le menu : bouton central, ou Back et Start ensemble
+// la manette ouvre et ferme le menu : bouton central, clic du pavé tactile, ou Back et Start ensemble
 bool bascule_manette() {
     static uint32_t avant = 0;
     const uint32_t e = g_pad.load(), nouveaux = e & ~avant;
     avant = e;
     const uint32_t accord = bit(Settings::P_BACK) | bit(Settings::P_START);
-    return (nouveaux & bit(Settings::P_GUIDE)) || ((e & accord) == accord && (nouveaux & accord));
+    return (nouveaux & (bit(Settings::P_GUIDE) | bit(Settings::P_PAVE))) ||
+           ((e & accord) == accord && (nouveaux & accord));
 }
 
 void init() {
@@ -1191,7 +1192,7 @@ void init() {
     g_depart = g_c;
     lignes_init();
     g_t0 = std::chrono::steady_clock::now();
-    logf("menu", "in-game menu ready (F1, Insert, or the controller's centre button / Back + Start), %zu graphics card(s) listed",
+    logf("menu", "in-game menu ready (F1, Insert, or the controller's centre button / touchpad / Back + Start), %zu graphics card(s) listed",
          g_cartes.size());
 }
 
@@ -1704,7 +1705,7 @@ bool a_dessiner() {
         std::lock_guard<std::mutex> lk(g_ev_mx);
         evs.swap(g_evs);
     }
-    // (pendant l'attente d'un bouton, le bouton central et Back + Start sont des réponses, pas la fermeture)
+    // (pendant l'attente d'un bouton, le bouton central, le pavé tactile et Back + Start sont des réponses, pas la fermeture)
     bool bascule = bascule_manette() && !(g_ouvert && g_attente);
     if (bascule) g_pad_dernier = true;
     for (const Ev& e : evs) {

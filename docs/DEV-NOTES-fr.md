@@ -3931,7 +3931,7 @@ de la fenêtre à la dernière étape de la présentation. Fermé, il ne coûte 
   vérification de Dear ImGui qui échoue est notée dans le journal (`menu`), elle n'arrête pas la partie.
 
 **Ouverture.** F1 toujours ; Inser aussi, sauf si le joueur l'a donnée à une action ; à la manette, le bouton central
-(Guide, PS, Home) ou Back et Start ensemble. Le premier bouton de l'accord part au jeu avant que le menu s'ouvre : le
+(Guide, PS, Home), le clic du pavé tactile, ou Back et Start ensemble. Le premier bouton de l'accord part au jeu avant que le menu s'ouvre : le
 jeu se met donc souvent en pause, ce qui tombe bien. Les neuf premières secondes, un rappel « Réglages F1 » est montré
 en bas à gauche (pas pendant le relevé des shaders : `RECOMP_WINDOW_HIDDEN` ; `RECOMP_NO_MENU_HINT=1` le coupe).
 

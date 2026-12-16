@@ -247,12 +247,12 @@ vertex_buffers_vram_mb = 2048
 // Apparu en 1.2.0 (PR 48 : menu en jeu, F1)
 const char* const kCleMenu = R"(
 [menu]
-; Menu en jeu (F1, ou Inser ; à la manette : bouton central, ou Back et Start ensemble) : il change ces réglages
-; pendant la partie. show_fps : compteur d'images par seconde dans le coin de l'image, true ou false. menu_size :
-; taille du menu, small, medium ou large.
-; In-game menu (F1, or Insert; on a controller: the centre button, or Back and Start together): it changes these
-; settings while playing. show_fps: frames-per-second counter in the corner of the picture, true or false. menu_size:
-; size of the menu, small, medium or large.
+; Menu en jeu (F1, ou Inser ; à la manette : bouton central, clic du pavé tactile, ou Back et Start ensemble) : il
+; change ces réglages pendant la partie. show_fps : compteur d'images par seconde dans le coin de l'image, true ou
+; false. menu_size : taille du menu, small, medium ou large.
+; In-game menu (F1, or Insert; on a controller: the centre button, touchpad click, or Back and Start together): it
+; changes these settings while playing. show_fps: frames-per-second counter in the corner of the picture, true or
+; false. menu_size: size of the menu, small, medium or large.
 show_fps = false
 menu_size = medium
 )";
