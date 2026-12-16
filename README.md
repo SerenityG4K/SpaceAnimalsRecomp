@@ -24,11 +24,11 @@ your copy and must not be redistributed.
 ### What the macOS port adds
 
 - **Native Apple Silicon rendering:** the game's recompiled ARM64 code runs natively, with its graphics translated through Vulkan and MoltenVK to Metal.
-- **Ultrawide and field of view:** the release branch adds experimental Hor+ ultrawide support (including 21:9, 32:9 and automatic display aspect) and a live field-of-view slider in the in-game Graphics menu. Some backdrops remain 16:9; with a non-default FOV, turn volumetric fog off and restart the game to avoid misalignment.
+- **Ultrawide and field of view:** the macOS port adds experimental Hor+ ultrawide support (including 21:9, 32:9 and automatic display aspect) and a live field-of-view slider in the in-game Graphics menu. Some backdrops remain 16:9; with a non-default FOV, turn volumetric fog off and restart the game to avoid misalignment.
 - **Controller and graphics fixes:** the macOS port includes work on game-driven rumble intensity and stopping vibration on exit, along with Apple GPU rendering fixes and measures to reduce shader and loading stutter.
 - **Your own local build:** the native Setup app builds from your copy and keeps each build attempt and its saves separate. It does not include or distribute the game.
 
-These features come from the [macOS release branch](https://github.com/fabzter/SpaceAnimalsRecomp/tree/port/macos-arm64). They remain experimental: wider-screen edge cases, controller combinations and complete gameplay have not all been verified. The port builds on the upstream project; see its feature and platform notes below.
+The macOS port and these features are included in this repository's `main` branch and the [macOS release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.1). They remain experimental: wider-screen edge cases, controller combinations and complete gameplay have not all been verified. The port builds on the upstream project; see its feature and platform notes below.
 
 **Prerequisites and build:** macOS 13 or later on Apple Silicon, Xcode or Command Line Tools, arm64 Python 3.13+ with
 `capstone`, `lz4` and `zstandard`, plus SDL3, MoltenVK and glslang. The Setup app shows manual prerequisite instructions
