@@ -356,6 +356,7 @@ const Texte TEXTES[] = {
     {"e_recompiler", L"Recompilation ARM64 → C++ → x86-64", L"Recompiling ARM64 → C++ → x86-64"},
     {"e_lier", L"Édition de liens", L"Linking"},
     {"e_shaders", L"Traduction des shaders", L"Translating the shaders"},
+    {"e_son", L"Extraction des sons pour la manette", L"Extracting controller sounds"},
     {"e_pipelines", L"Compilation des shaders pour votre GPU", L"Compiling the shaders for your GPU"},
     {"cons_ecoule", L"écoulé", L"elapsed"},
     {"cons_fini", L"Terminé : le jeu est prêt.", L"Done: the game is ready."},

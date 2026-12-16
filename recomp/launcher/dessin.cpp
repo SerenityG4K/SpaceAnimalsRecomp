@@ -497,8 +497,8 @@ void titre(float t) {
 
 double progres_total(Construction& c) {
     static const struct { const char* id; double poids; } P[] = {
-        {"verifier", 1}, {"extraire", 2}, {"images", 2}, {"recompiler", 78}, {"lier", 3}, {"shaders", 9}, {"pipelines", 3},
-        {"dep_verifier", 1}, {"dep_copier", 30}};   // déplacement de l'installation (deplacer.py)
+        {"verifier", 1}, {"extraire", 2}, {"images", 2}, {"recompiler", 78}, {"lier", 3}, {"shaders", 9}, {"son", 3},
+        {"pipelines", 3}, {"dep_verifier", 1}, {"dep_copier", 30}};   // déplacement de l'installation (deplacer.py)
     auto poids = [&](const std::string& id) {
         for (auto& p : P)
             if (id == p.id) return p.poids;
@@ -1720,10 +1720,10 @@ void page_construction(float t) {
         } else if (s == 3) {
             texte(T("deja_fait"), F_PETIT, PX1 - 30, y + 2, GRIS, 1.f, 0.f, 2);
         }
-        y += 28;
+        y += 26;
     }
-    // barre globale
-    const float by = PY0 + 268;
+    // barre globale (marge pour 8 étapes)
+    const float by = PY0 + 278;
     if (!c.etapes.empty()) {
         const double p = c.finie && !c.echec && !c.annulee ? 1.0 : progres_total(c);
         rect(PX0 + 24, by, PX1 - 24, by + 6, VERT, 0.12f);
@@ -1736,7 +1736,7 @@ void page_construction(float t) {
         texte(s, F_PETIT, PX1 - 24, by + 12, VERT, 1.f, 1.f, 2);
     }
     // résultat
-    float ry = by + 36;
+    float ry = by + 34;
     if (c.finie) {
         if (c.annulee) texte(T("cons_annulee"), F_CORPS, PX0 + 24, ry, AMBRE);
         else if (c.echec) texte_lignes(std::wstring(T("cons_echec")) + c.erreur, F_CORPS, PX0 + 24, ry, PX1 - PX0 - 48, AMBRE);
@@ -1746,7 +1746,7 @@ void page_construction(float t) {
         texte_lignes(T("cons_info_releve"), F_CORPS, PX0 + 24, ry, PX1 - PX0 - 48, VERT_PALE);
     }
     // journal : dernières lignes
-    const float jy0 = PY0 + 352, jy1 = PY1 - 56;
+    const float jy0 = PY0 + 360, jy1 = PY1 - 56;
     rect(PX0 + 24, jy0, PX1 - 24, jy1, NOIR, 0.7f);
     cadre(PX0 + 24, jy0, PX1 - 24, jy1, VERT, 0.14f);
     const int n = (int)c.journal.size(), nmax = (int)((jy1 - jy0 - 10) / 15);

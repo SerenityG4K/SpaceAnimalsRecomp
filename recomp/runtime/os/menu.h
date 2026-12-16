@@ -21,6 +21,8 @@
 namespace hos {
 // journal (hos.h) : redéclaré ici, menu.cpp et menu_vk.cpp n'incluent pas hos.h (qui tire cpu.h)
 void logf(const char* tag, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
+// hle_wwise.cpp (hos.h) : vrai si la table des sons du haut-parleur manette est chargée et active
+bool hle_wwise_son_actif();
 
 namespace menu {
 

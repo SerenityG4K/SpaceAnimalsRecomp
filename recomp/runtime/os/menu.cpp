@@ -586,7 +586,8 @@ bool hdr_option_cachee(const RenHdcOption* opt) {
     // L'interrupteur général est déjà sur l'onglet Contrôles ; dualsense_hd_haptics est réuni avec dualsense_haptics
     if (strcmp(opt->key, "enable_hd_rumble") == 0) return true;
     if (strcmp(opt->key, "dualsense_hd_haptics") == 0) return true;
-    if (opt->flags & (RENHDRUM_OPT_NEEDS_GAME_LAYER | RENHDRUM_OPT_NEEDS_GAME_AUDIO)) return true;
+    if (opt->flags & RENHDRUM_OPT_NEEDS_GAME_LAYER) return true;
+    if ((opt->flags & RENHDRUM_OPT_NEEDS_GAME_AUDIO) && !hos::hle_wwise_son_actif()) return true;
     return false;
 }
 
@@ -597,7 +598,8 @@ bool hdr_req_ok(int idx, int prof = 0) {
     if (opt->requires_row < 0) return true;
     const RenHdcOption* req = rh_option_at(opt->requires_row);
     if (!req || !req->key) return true;
-    if (req->flags & (RENHDRUM_OPT_NEEDS_GAME_LAYER | RENHDRUM_OPT_NEEDS_GAME_AUDIO)) return false;
+    if (req->flags & RENHDRUM_OPT_NEEDS_GAME_LAYER) return false;
+    if ((req->flags & RENHDRUM_OPT_NEEDS_GAME_AUDIO) && !hos::hle_wwise_son_actif()) return false;
     int rv = 0;
     if (rh_option_get(req->key, &rv) != RENHDRUM_OK || rv == 0) return false;
     return hdr_req_ok(opt->requires_row, prof + 1);

@@ -4428,3 +4428,31 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   aux vibrations classiques : `hd_rumble = 0`, `RECOMP_HD_RUMBLE=0`, ou supprimer `renhdrum.dll` à côté de
   `recomp_main.exe` (le jeu bascule sans erreur sur les vibrations SDL normales). Sous Linux, la voie SDL d'origine
   reste inchangée.
+
+## Haut-parleur de la manette (Windows seulement)
+
+- **Construction de la table** (`recomp/launcher/son_renhdrum.py`, étape `son` de `preparer.py`, après `shaders`) : lit
+  la copie `.nup` du joueur (en lecture seule, via `DataZip` de `recomp/shaders/romfs_shaders.py`), associe les
+  événements Wwise à leur nom (FNV-1 32 bits) et à leur bus audio, classe les événements en `WEAPON` / `HIT` / `ENV` /
+  `UI`, suit les conteneurs `Switch` (`player=self`, `split_screen=none`, `wing_status=not_broken`) en écartant les bus
+  de vibration Wwise Motion (`motion_master`, `rumble_*`, `lfe_*`), et rassemble les médias WEM (`0x3041` Opus et
+  `0x8311` Platinum ADPCM) dans `recomp/build/full/renhdrum_snd.bin` (format `RHSND1`, jamais distribué ni suivi dans
+  git). Une erreur de l'étape `son` écrit un avertissement et laisse la construction se poursuivre.
+- **Décodeurs** :
+  - **libopus 1.6.1** (BSD-3-Clause) : téléchargé par `outils.py` avec contrôle SHA-256 dans `outils/opus/` (réduit à
+    `include/`, `celt/`, `silk/`, `src/` et `COPYING`), compilé statiquement sous Windows par `link.py` (décodeur seul
+    en flottant, CELT + SILK + multistream 4 canaux, `-ffunction-sections -fdata-sections` + `-Wl,--gc-sections`).
+  - **Platinum ADPCM (`0x8311`)** : `recomp/runtime/os/ptadpcm.{h,cpp}`, table et algorithme adaptés de vgmstream
+    (licence ISC), blocs entrelacés de `36 × canaux` octets pour 64 échantillons.
+- **Exécution** (`recomp/runtime/os/hle_wwise.cpp`) : le crochet sur `AK::SoundEngine::PostEvent` (`main+0xbc3cc80`,
+  `recomp/hooks.txt`) appelle toujours la fonction d'origine avant toute chose (la sortie principale Wwise reste
+  intacte). Sous `#ifdef _WIN32`, si `renhdrum_snd.bin` est présent à côté de `recomp_main.exe`, chaque événement classé
+  interroge `rh_game_audio_route(cls)` ; uniquement lorsque le bit `RENHDRUM_ROUTE_PAD` est levé, une variante est tirée
+  au hasard et poussée sans blocage dans une file circulaire vers un fil de diffusion dédié (cache LRU PCM plafonné à
+  64 Mo par `source_id`, en `shared_ptr` pour qu'une lecture en cours finisse même après éviction). Comme le cœur
+  RenHDrum attend un flux continu (tampon circulaire court par voix), ce fil pousse chaque lecture en temps réel d'après
+  `steady_clock` (avec 40 ms de pré-tampon, un `voice_id` unique et au plus 16 voix simultanées) via
+  `rh_game_audio_push()`, et `hle_wwise_son_actif()` démasque les réglages de haut-parleur dans le menu en jeu. Le fil
+  est arrêté proprement par `hle_wwise_fermer()` dans `input_fermer()` avant `rh_shutdown()`. Si `renhdrum_snd.bin` est
+  absent, la fonction est désactivée avec une ligne au journal. Sous Linux, seul le crochet de journalisation
+  `RECOMP_WWISE_LOG=1` est compilé.

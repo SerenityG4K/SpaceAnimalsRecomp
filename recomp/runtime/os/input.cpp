@@ -135,6 +135,8 @@ std::atomic<bool> g_ferme{false};
 std::vector<Pad> g_pads;
 #ifdef _WIN32
 std::atomic<bool> g_vib_actif{true};   // fenêtre active et menu F1 fermé : autorise les vibrations RenHDrum
+uint64_t g_rh_init_ms = 0;             // horodatage de init() pour rejournaliser rh_status_line() après ~3 s
+bool g_rh_statut_relu = false;
 #endif
 
 #ifdef _WIN32
@@ -349,6 +351,7 @@ void init() {
             if (!g_ferme.load(std::memory_order_acquire)) suivre_pads();
         }
         HLOG("renhdrum", "%s", rh_status_line());
+        g_rh_init_ms = GetTickCount64();
     }
 #else
     if (g_sdl) {
@@ -382,6 +385,11 @@ uint16_t amplitude(float a, bool lineaire) {
 void appliquer_vibrations(bool actif) {
 #ifdef _WIN32
     g_vib_actif.store(actif, std::memory_order_relaxed);
+    // Rejournalisation unique ~3 s après init() : laisse le temps à RenHDrum de détecter les manettes
+    if (!g_rh_statut_relu && g_rh_init_ms && GetTickCount64() - g_rh_init_ms >= 3000) {
+        g_rh_statut_relu = true;
+        HLOG("renhdrum", "%s", rh_status_line());
+    }
     // Prévenir RenHDrum seulement lorsque l'autorisation change (perte de focus, ouverture/fermeture du menu F1)
     static int rh_actif_avant = -1;
     const int rh_actif = actif ? 1 : 0;
@@ -673,6 +681,7 @@ void input_fermer() {
     std::lock_guard<std::mutex> guard(lk_fermer);
     if (g_ferme.exchange(true, std::memory_order_acq_rel)) return;
 #ifdef _WIN32
+    hle_wwise_fermer();
     rh_shutdown();
 #endif
     std::lock_guard<std::mutex> lk(g_pads_lk);

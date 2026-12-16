@@ -232,6 +232,8 @@ play, LB and RB to switch tabs.
 
 **HD Rumble** (Windows only, via [RenHDrum](https://github.com/trzz1214/RenHDrum)): detailed HD Rumble and DualSense HD Haptics+ for Switch Pro, DualSense, Xbox, DualShock 4 and Steam Controller (experimental), enabled by default and configurable in **SETTINGS** and in game (**F1 › Controls › HD Rumble settings**).
 
+**Controller speaker** (Windows only, DualSense via RenHDrum): weapon, impact, collision, engine and UI sounds from your own copy can also play through the DualSense speaker (USB or Bluetooth), configurable in **F1 › Controls › HD Rumble settings**.
+
 | Switch | Keyboard | Xbox controller |
 |---|---|---|
 | A | C or Enter | B |
