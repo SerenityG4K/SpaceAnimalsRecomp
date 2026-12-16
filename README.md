@@ -36,6 +36,8 @@ and can select an existing Python and shader compiler; it does not install depen
 more of free disk space and may be slow. Each attempt and its saves are stored in a separate private `Application
 Support` directory.
 
+To package the source-only setup ZIP from a clean checkout, run `recomp/macos_setup/build_release_zip.sh` (it writes `dist/SpaceAnimalsRecomp-<version>-macos-arm64.zip`).
+
 **Signing and status:** the Setup app is ad-hoc signed and not notarized, so macOS may show a security warning. One
 local Apple Silicon build has been tested through shader preparation, launch to the title screen, and reopening after
 restarting Setup. A full play-through and direct Quiver Launcher installation have not been verified. See
