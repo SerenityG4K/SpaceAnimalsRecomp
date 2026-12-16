@@ -14,9 +14,9 @@ Vulkan through **MoltenVK → Metal** — no Rosetta and no x86 build.
 
 ![The macOS Setup app, ready to check prerequisites and select a game dump](docs/screenshots/starfox-macos.png)
 
-**What you get:** the [v1.2.0-macos.1 release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.1)
+**What you get:** the [v1.2.0-macos.2 release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.2)
 is an experimental, source-only Apple Silicon setup from the
-[`port/macos-arm64`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/port/macos-arm64) branch: a native Setup app and
+[`main`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/main) branch: a native Setup app and
 source tooling only. It contains no game, game assets, game-derived code, or compiled game shaders. You must supply
 your own supported **Star Fox for Nintendo Switch 2, update 2.0.0 (v131072)** `.nup`; the game is built locally from
 your copy and must not be redistributed.
@@ -28,7 +28,7 @@ your copy and must not be redistributed.
 - **Controller and graphics fixes:** the macOS port includes work on game-driven rumble intensity and stopping vibration on exit, along with Apple GPU rendering fixes and measures to reduce shader and loading stutter.
 - **Your own local build:** the native Setup app builds from your copy and keeps each build attempt and its saves separate. It does not include or distribute the game.
 
-The macOS port and these features are included in this repository's `main` branch and the [macOS release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.1). They remain experimental: wider-screen edge cases, controller combinations and complete gameplay have not all been verified. The port builds on the upstream project; see its feature and platform notes below.
+The macOS port and these features are included in this repository's `main` branch and the [macOS release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.2). They remain experimental: wider-screen edge cases, controller combinations and complete gameplay have not all been verified. The port builds on the upstream project; see its feature and platform notes below.
 
 **Prerequisites and build:** macOS 13 or later on Apple Silicon, Xcode or Command Line Tools, arm64 Python 3.13+ with
 `capstone`, `lz4` and `zstandard`, plus SDL3, MoltenVK and glslang. The Setup app shows manual prerequisite instructions
@@ -196,11 +196,11 @@ What's different on Linux:
 
 ### macOS (experimental, Apple Silicon)
 
-A native Apple Silicon port lives on the [`port/macos-arm64`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/port/macos-arm64)
+A native Apple Silicon port lives on the [`main`](https://github.com/fabzter/SpaceAnimalsRecomp/tree/main)
 branch of this fork. It keeps the ARM64 → C++ recompilation and runs NVN on Vulkan through **MoltenVK → Metal** — no
 Rosetta and no x86 build.
 
-The fork's experimental [v1.2.0-macos.1 release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.1)
+The fork's experimental [v1.2.0-macos.2 release](https://github.com/fabzter/SpaceAnimalsRecomp/releases/tag/v1.2.0-macos.2)
 contains the native Setup app and source tooling only: it is a source-only macOS setup, not a bundled game package. It
 includes no game, assets, game-derived code, or compiled game shaders. You must supply your own supported Star Fox for
 Nintendo Switch 2 **2.0.0 (v131072)** `.nup`; the game is built locally from your copy, and the locally generated game

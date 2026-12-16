@@ -15,7 +15,7 @@ import zipfile
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
-SOURCE_REV = "ef78b7d93b7daf893bffd00ab5fae265d084c6af"
+SOURCE_REV = "1c19ae148f7af843d757950043aa48f4574a7392"
 APP_NAME = "SpaceAnimalsRecomp Setup.app"
 EXECUTABLE = "SpaceAnimalsSetup"
 MIN_OS = "13.0"
