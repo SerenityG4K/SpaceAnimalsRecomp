@@ -762,8 +762,13 @@ std::wstring chemin_court(const std::wstring& p) {
 
 void page_reglages() {
     panneau(T("reg_titre"));
+#ifdef _WIN32
+    float y = PY0 + 54;
+    const float pas = 31;
+#else
     float y = PY0 + 60;
     const float pas = 33;
+#endif
     // copie
     libelle(y, "reg_copie", nullptr);
     rect(652, y, 846, y + 28, NOIR, 0.65f);
@@ -785,6 +790,11 @@ void page_reglages() {
     selecteur(y, g.reglages.canaux_audio == 2 ? T("son_stereo") : g.reglages.canaux_audio == 6 ? L"5.1" : T("son_auto"),
               Z_SON_G, Z_SON_D);
     y += pas;
+#ifdef _WIN32
+    libelle(y, "reg_hdr", "reg_hdr_aide");
+    selecteur(y, g.reglages.hd_rumble ? T("sou_oui") : T("sou_non"), Z_HDR_G, Z_HDR_D);
+    y += pas;
+#endif
     libelle(y, "reg_vib", "reg_vib_aide");
     if (g.reglages.vibration == 0) wcscpy(v, T("vib_aucune"));
     else swprintf(v, 64, L"%d %%", g.reglages.vibration);
@@ -809,10 +819,10 @@ void page_reglages() {
     const int rac = raccourci_etat();
     libelle(y, "reg_raccourci", rac == 1 ? "rac_present" : rac == 2 ? "rac_ailleurs" : "rac_absent");
     bouton_contour(652, y, 940, y + 28, T(rac == 1 ? "rac_retirer" : "rac_creer"), Z_RACCOURCI);
-    y += pas + 8;
+    y += pas + 6;
     texte(T("experts"), F_PETIT, PX0 + 24, y, VERT, 0.85f, 3.f);
     ligne(PX0 + 140, y + 8, PX1 - 24, y + 8, VERT, 0.15f);
-    y += 20;
+    y += 18;
     libelle(y, "reg_fils", nullptr);
     if (g.fils == 0) swprintf(v, 64, T("auto_fils"), fils_effectifs());
     else swprintf(v, 64, L"%d", g.fils);

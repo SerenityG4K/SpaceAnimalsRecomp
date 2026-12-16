@@ -4353,6 +4353,7 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   contrôle rapide. **Pas vérifié** : une vraie mise à jour depuis GitHub avec ce `maj.py` (la première sera celle
   d'après la 1.3.0).
 
+
 ## Reconstruction avec un mod et Python fourni ; essai en ligne (2026-12-16 ; pas publié)
 
 - Défaut trouvé par l'utilisateur dans la 1.3.0 avant sa sortie : avec un mod qui a un `hooks.txt` (SpaceAnimalsMP),
@@ -4403,3 +4404,27 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   locuteurs natifs.
 - Guide du modding : `recomp/MODDING.md`, exporté en `docs/MODDING.md` (`depot.py`), écrit par un agent d'après le
   code (ses exemples compilés avec la GCC 16.2 et le Clang 23 des outils ; commandes Linux et zig pas essayées).
+
+## Vibrations HD (RenHDrum) (Windows seulement)
+
+- Le moteur de vibrations HD (`recomp/runtime/renhdrum/renhdrum_recomp_bridge.{c,h}` et `renhdrum.h`, pont C générique
+  de RenHDrum 0.8.0, compilé uniquement sous Windows par `link.py`, avec les fonctions hôtes `hos_log`, `hos_now_ns` et
+  `hos_sdl_init` dans `recomp/runtime/os/renhdrum_hote.cpp`) charge dynamiquement `renhdrum.dll` placée à côté de
+  `recomp_main.exe` (`outils/renhdrum/renhdrum.dll` téléchargée avec contrôle SHA-256 par `outils.py`, copiée par
+  `preparer.py` à la fin de l'étape `lier`).
+- Points d'accroche dans le runtime (`recomp/runtime/os/input.cpp`, tous sous `#ifdef _WIN32`) :
+  - `init()` : `rh_set_switch_gen(2)`, `rh_load()`, `rh_set_enabled(settings().hd_rumble)` puis `suivre_pads()` (qui
+    appelle `rh_attach()` en écartant les manettes virtuelles Steam Input via `SDL_GetGamepadSteamHandle` et
+    `28DE:11FF`, et `rh_detach()` avant `SDL_CloseGamepad()`).
+  - `host_set_vibration()` : transmet les valeurs brutes (amplitudes et fréquences basse/haute par côté, sans l'échelle
+    `vibration`) à `rh_vibration()` hors verrou `g_vib_lk`.
+  - `appliquer_vibrations()` : appelle `rh_permit(actif)` lors des changements de focus ou d'ouverture du menu F1, et
+    saute `SDL_RumbleGamepad()` pour chaque manette revendiquée (`rh_pad_is_claimed()`).
+  - `input_fermer()` : appelle `rh_shutdown()`, puis sous `g_pads_lk` coupe la vibration et ferme toutes les manettes
+    SDL avant de quitter (`present.cpp` `WM_CLOSE` et sortie Linux, `kernel.cpp` SVC `0x07`, `record.cpp`
+    `RECOMP_RECORD_EXIT` ; jamais dans les gestionnaires de plantage).
+- Réglages et désactivation : interrupteur `hd_rumble = 1` dans `recomp.ini` (menu F1 › Contrôles, page dynamique
+  Réglages HD Rumble alimentée par `rh_option_*` et sauvée dans `renhdrum.ini`, et launcher › Réglages). Pour revenir
+  aux vibrations classiques : `hd_rumble = 0`, `RECOMP_HD_RUMBLE=0`, ou supprimer `renhdrum.dll` à côté de
+  `recomp_main.exe` (le jeu bascule sans erreur sur les vibrations SDL normales). Sous Linux, la voie SDL d'origine
+  reste inchangée.

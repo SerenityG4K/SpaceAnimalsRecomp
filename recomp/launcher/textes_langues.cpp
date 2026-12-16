@@ -178,6 +178,11 @@ const TexteL ES[] = {
     {"reg_vib", L"Vibración"},
     {"reg_vib_aide", L"mandos Xbox, PS4, PS5, Pro"},
     {"vib_aucune", L"Ninguna"},
+#ifdef _WIN32
+    {"reg_hdr", L"HD Rumble"},
+    {"reg_hdr_aide",
+     L"Vibración precisa para DualSense, Switch Pro, Xbox y Steam Controller, por RenHDrum. Desactivado: vibración normal del juego."},
+#endif
     {"reg_fond", L"Fondo"},
     {"fond_extraits", L"Clips del juego"},
     {"fond_sobre", L"Simple"},
@@ -498,6 +503,11 @@ const TexteL DE[] = {
     {"reg_vib", L"Vibration"},
     {"reg_vib_aide", L"Xbox-, PS4-, PS5-, Pro-Controller"},
     {"vib_aucune", L"Aus"},
+#ifdef _WIN32
+    {"reg_hdr", L"HD Rumble"},
+    {"reg_hdr_aide",
+     L"Präzise Vibration für DualSense, Switch Pro, Xbox und Steam Controller via RenHDrum. Aus: normale Spielvibration."},
+#endif
     {"reg_fond", L"Hintergrund"},
     {"fond_extraits", L"Spielszenen"},
     {"fond_sobre", L"Schlicht"},
@@ -818,6 +828,11 @@ const TexteL IT[] = {
     {"reg_vib", L"Vibrazione"},
     {"reg_vib_aide", L"controller Xbox, PS4, PS5, Pro"},
     {"vib_aucune", L"Nessuna"},
+#ifdef _WIN32
+    {"reg_hdr", L"HD Rumble"},
+    {"reg_hdr_aide",
+     L"Vibrazione precisa per DualSense, Switch Pro, Xbox e Steam Controller, con RenHDrum. Disattivato: vibrazione normale del gioco."},
+#endif
     {"reg_fond", L"Sfondo"},
     {"fond_extraits", L"Scene del gioco"},
     {"fond_sobre", L"Sobrio"},
@@ -1138,6 +1153,11 @@ const TexteL PT_BR[] = {
     {"reg_vib", L"Vibração"},
     {"reg_vib_aide", L"controles Xbox, PS4, PS5, Pro"},
     {"vib_aucune", L"Desligada"},
+#ifdef _WIN32
+    {"reg_hdr", L"HD Rumble"},
+    {"reg_hdr_aide",
+     L"Vibração precisa para DualSense, Switch Pro, Xbox e Steam Controller, por RenHDrum. Desligado: vibração normal do jogo."},
+#endif
     {"reg_fond", L"Fundo"},
     {"fond_extraits", L"Cenas do jogo"},
     {"fond_sobre", L"Simples"},

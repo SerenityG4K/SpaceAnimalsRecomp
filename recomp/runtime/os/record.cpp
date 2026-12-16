@@ -198,6 +198,7 @@ void writer_thread() {
                 HLOG("rec", "last clips written: game exit (RECOMP_RECORD_EXIT)");
                 fflush(nullptr);
                 kbm_release();
+                input_fermer();
                 TerminateProcess(GetCurrentProcess(), 0);
             }
         }

@@ -729,6 +729,7 @@ static void svc_dispatch_impl(CPUState* ctx, uint32_t imm, uint64_t pc) {
         plugin_fin();   // on_exit des greffons (2 s au plus)
         fflush(nullptr);
         kbm_release();
+        input_fermer();
 #ifdef _WIN32
         ExitProcess(0);
 #else

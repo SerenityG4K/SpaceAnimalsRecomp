@@ -229,6 +229,12 @@ const Texte TEXTES[] = {
     {"reg_vib", L"Vibrations", L"Rumble"},
     {"reg_vib_aide", L"manettes Xbox, PS4, PS5, Pro", L"Xbox, PS4, PS5, Pro controllers"},
     {"vib_aucune", L"Aucune", L"Off"},
+#ifdef _WIN32
+    {"reg_hdr", L"Vibrations HD", L"HD Rumble"},
+    {"reg_hdr_aide",
+     L"Vibrations précises pour DualSense, Switch Pro, Xbox et Steam Controller, par RenHDrum. Désactivé : vibrations normales du jeu.",
+     L"Precise rumble for DualSense, Switch Pro, Xbox and Steam Controller, by RenHDrum. Off: the game's normal rumble."},
+#endif
     {"reg_fond", L"Fond animé", L"Background"},
     {"fond_extraits", L"Extraits du jeu", L"Game footage"},
     {"fond_sobre", L"Sobre", L"Plain"},

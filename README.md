@@ -190,7 +190,7 @@ SpaceAnimalsRecomp so far.
 | 🔧 | Frame rate | 90% | A steady 60 fps; 90 and 120 fps are not stable yet (55 to 118 fps in Corneria at 120 for now) |
 | 🔧 | Horizon OS services | 90% | Threads, files, controllers, applets, time and audio: everything the game has used so far |
 | 🔧 | Graphics (NVN on Vulkan) | 90% | The whole game draws correctly on NVIDIA; AMD support improved in 1.0.3; Intel is untested |
-| 🔧 | Controls | 90% | Keyboard and controllers (Xbox, PlayStation, Switch Pro, Joy-Con), all remappable in the launcher or in game |
+| 🔧 | Controls | 90% | Keyboard and controllers (Xbox, PlayStation, Switch Pro, Joy-Con), all remappable in the launcher or in game; Windows HD Rumble via RenHDrum |
 | 🔧 | Mouse controls | 60% | Experimental since 1.2.0, Windows only: the game's own mouse mode, with the PC mouse |
 | 🔧 | In-game menu | 70% | Since 1.2.0: F1, Insert, or Guide on a controller; settings without going back to the launcher |
 | 🔧 | Linux | 60% | Experimental since 1.2.0: AppImage and `.deb`, Steam Deck included; DLSS on NVIDIA RTX, FSR 4 only with a library you provide |
@@ -229,6 +229,8 @@ cursor; **F9** (or Alt+Tab) frees it.
 
 **The launcher with a controller** (since 1.2.0): D-pad or left stick to move, A to click, B to go back, Start to
 play, LB and RB to switch tabs.
+
+**HD Rumble** (Windows only, via [RenHDrum](https://github.com/trzz1214/RenHDrum)): detailed HD Rumble and DualSense HD Haptics+ for Switch Pro, DualSense, Xbox, DualShock 4 and Steam Controller (experimental), enabled by default and configurable in **SETTINGS** and in game (**F1 › Controls › HD Rumble settings**).
 
 | Switch | Keyboard | Xbox controller |
 |---|---|---|

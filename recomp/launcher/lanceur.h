@@ -119,6 +119,7 @@ enum Zone : int {
     Z_ONGLET_SOURIS, Z_SOURIS_G, Z_SOURIS_D, Z_SOURIS_VIT_G, Z_SOURIS_VIT_D,   // onglet Souris : mode souris, vitesse
     Z_SOURIS_B0, Z_SOURIS_B_FIN = Z_SOURIS_B0 + 2 * NB_BOUTONS_SOURIS - 1,  // ‹ › du bouton de chaque bouton de la souris
     Z_SON_G, Z_SON_D,   // page Réglages : sortie audio (auto, stéréo, 5.1)
+    Z_HDR_G, Z_HDR_D,   // page Réglages (Windows) : vibrations HD (RenHDrum)
     Z_MENU_MODS, Z_MOD_INSTALLER, Z_MOD_DOSSIER,              // page Mods (2026-12-07) : installer un zip, ouvrir mods/
     Z_MOD0, Z_MOD_FIN = Z_MOD0 + 15,                          // page Mods : activer / désactiver le mod de la ligne
     Z_MODRET0, Z_MODRET_FIN = Z_MODRET0 + 15,                 // page Mods : retirer le mod de la ligne
@@ -156,6 +157,7 @@ struct ReglagesJeu {   // recomp.ini du jeu
     bool sans_bordure = true;   // plein écran sans bordure, sinon fenêtré
     std::string langue = "auto";   // langue du jeu (code de la console), auto = celle de Windows
     int vibration = 100;        // vibrations de la manette, en % (0 : aucune)
+    bool hd_rumble = true;      // vibrations HD par RenHDrum (Windows seulement ; clé hd_rumble)
     int canaux_audio = 0;       // sortie audio (audio_channels) : 0 auto, 2 stéréo, 6 5.1
     // brouillard volumétrique du moteur (volumetric_fog, page Graphismes sous Linux) : coupé, la cinématique du prologue
     // passe de 13-22 à 55-60 img/s sur le Steam Deck
