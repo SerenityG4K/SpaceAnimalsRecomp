@@ -69,7 +69,7 @@ ETAPES = ["verifier", "extraire", "images", "recompiler", "lier", "shaders", "pi
 DEPENDANCES = {
     "extraire": ([], ["tools/nup.py"]),
     "images": (["extraire"], ["tools/nso.py"]),
-    "recompiler": (["images"], ["recomp/recomp.py", "recomp/build.py", "recomp/plateforme.py", "recomp/fullbuild.py", "recomp/hooks.txt",
+    "recompiler": (["images"], ["recomp/recomp.py", "recomp/build.py", "recomp/plateforme.py", "recomp/fullbuild.py", "recomp/hooks.txt", "recomp/correctifs.txt",
                                 "recomp/lots.txt",
                                 "recomp/a64/*.py", "recomp/runtime/*.h"]),
     "lier": (["recompiler"], ["recomp/link.py", "recomp/plateforme.py", "recomp/runtime/*.cpp", "recomp/runtime/os/*.cpp",

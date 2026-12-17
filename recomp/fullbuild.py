@@ -160,11 +160,33 @@ def hooked_addrs(m):
             out.add(m.base + m.exports[line[1]])
     return out
 
+def correctifs(m):
+    """Correctifs par adresse pour ce module (correctifs.txt) : pc absolu -> corps C++ de remplacement
+    ('' = instruction supprimée). Même principe que hooks.txt : une donnée, pas un code — le changer ne
+    refait que les lots dont le texte change vraiment. Chaque ligne : <module> <décalage hex dans le
+    module> drop|remplace [corps C++]."""
+    out = {}
+    path = os.path.join(HERE, "correctifs.txt")
+    if not os.path.exists(path):
+        return out
+    for line in open(path, encoding="utf-8"):
+        line = line.split("#")[0].split(None, 3)
+        if len(line) >= 3 and line[0] == m.name:
+            pc = m.base + int(line[1], 16)
+            if line[2] == "drop":
+                out[pc] = ""
+            elif line[2] == "remplace" and len(line) == 4:
+                out[pc] = line[3].strip()
+            else:
+                raise RuntimeError(f"correctifs.txt: action inconnue dans « {line} »")
+    return out
+
+
 
 def _init(name):
     global _rc
     m = Module.from_work(name)
-    _rc = RC(m, comments=False, trace=False, log=lambda *a: None, hooked=hooked_addrs(m))
+    _rc = RC(m, comments=False, trace=False, log=lambda *a: None, hooked=hooked_addrs(m), patches=correctifs(m))
 
 
 def _apply(additions):
@@ -312,7 +334,11 @@ def build_module(name, jobs, opt, keep, insns_per_file, log=print, figer=False):
     hk = hooked_addrs(m)
     if hk:
         log(f"{name}: {len(hk)} hooked function(s) (hooks.txt)")
-    rc0 = RC(m, comments=False, trace=False, log=lambda *a: None, hooked=hk)
+    cf = correctifs(m)
+    if cf:
+        log(f"{name}: {len(cf)} correctness patch(es) (correctifs.txt): "
+            + ", ".join(f"{p - m.base:x}" for p in sorted(cf)))
+    rc0 = RC(m, comments=False, trace=False, log=lambda *a: None, hooked=hk, patches=cf)
     known = set(rc0.funcs)
     additions = {}
     pending = sorted(known)

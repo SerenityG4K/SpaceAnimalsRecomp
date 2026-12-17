@@ -45,12 +45,16 @@ class Function:
 
 
 class Recompiler:
-    def __init__(self, module, comments=True, seed_pointers=True, log=print, trace=True, hooked=()):
+    def __init__(self, module, comments=True, seed_pointers=True, log=print, trace=True, hooked=(), patches=None):
         self.m = module
         self.base = module.base
         # fonctions « accrochées » : même les appels directs passent par le dispatch, pour qu'un
         # remplacement natif (HLE) s'applique aussi aux appels internes au module
         self.hooked = set(hooked)
+        # correctifs par adresse absolue (correctifs.txt) : corps C++ de remplacement pour l'instruction,
+        # chaîne vide = instruction supprimée. Pour les correctifs de bugs du jeu original décidés par le port,
+        # jamais pour altérer le binaire (l'image reste intacte : le correctif n'existe que dans le code émis).
+        self.patches = dict(patches or {})
         self.comments = comments
         self.trace = trace          # False : pas de TRACE(pc) (build réel, code plus compact)
         self.log = log
@@ -256,6 +260,9 @@ class Recompiler:
         return "\n".join(out)
 
     def _emit_insn(self, f, i):
+        if i.pc in self.patches:
+            self.stats["patches_applied"] = self.stats.get("patches_applied", 0) + 1
+            return self.patches[i.pc]
         k = i.kind
         if k == SEQ:
             return f"{{ {i.code} }}" if i.code else ""

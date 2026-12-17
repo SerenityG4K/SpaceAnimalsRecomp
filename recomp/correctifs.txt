@@ -1,0 +1,15 @@
+# Correctifs de bugs du jeu original décidés par le port, appliqués à la GÉNÉRATION du C++
+# (jamais au binaire : work/*.bin reste intact). Même principe que hooks.txt : une donnée —
+# changer ce fichier ne recompile que les lots dont le texte change vraiment.
+#
+# Format : <module> <décalage hex dans le module> drop|remplace [corps C++]
+#   drop     : l'instruction n'est pas émise (le corps généré est vide)
+#   remplace : le reste de la ligne est émis à la place du corps traduit (sans « # »)
+# L'adresse est le décalage depuis la base du module (main : base 0x7104000000 — soustraire
+# la base de l'adresse absolu). Chaque correctif DOIT renvoyer à une analyse versionnée.
+#
+# Exemple (clôture BUG-004 — death_reload écrit true au démarrage de chaque mission ;
+# sturb w25,[x29,#-0xb0] = octet de valeur booléenne du payload, précédemment mis à zéro :
+# le supprimer laisse la payload à false). À ACTIVER quand l'audit des consommateurs
+# (analysis/FENCE-BUG004-DESIGN.md) aura tranché la forme — inconditionnel ou conditionnel :
+# main 0x90be14 drop
