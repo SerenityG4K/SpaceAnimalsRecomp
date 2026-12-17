@@ -16,14 +16,19 @@
 #include "menu_ui.h"
 #include "settings.h"
 #include "dlss_modele.h"
+#include "ui_mods.h"
 
+#include <algorithm>
 #include <atomic>
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <set>
 #include <string>
+#include <iterator>
 #include <unordered_map>
 #include <vector>
 
@@ -35,7 +40,7 @@ namespace {
 enum : unsigned {
     TV_RETOUR = 0x08, TV_TAB = 0x09, TV_ENTREE = 0x0D, TV_ECHAP = 0x1B, TV_ESPACE = 0x20, TV_PAGE_HAUT = 0x21,
     TV_PAGE_BAS = 0x22, TV_GAUCHE = 0x25, TV_HAUT = 0x26, TV_DROITE = 0x27, TV_BAS = 0x28, TV_INSER = 0x2D,
-    TV_SUPPR = 0x2E, TV_E = 0x45, TV_Q = 0x51, TV_F1 = 0x70,
+    TV_SUPPR = 0x2E, TV_E = 0x45, TV_Q = 0x51, TV_F1 = 0x70, TV_F2 = 0x71,
 };
 constexpr unsigned SC_INSER = 0xE052;   // scancode de la touche Inser
 
@@ -108,10 +113,12 @@ const Texte TEXTES[] = {
     {"q_perf", "Performances (50 %)", "Performance (50%)"},
     {"q_ultra", "Ultra perf. (33 %)", "Ultra Perf. (33%)"},
     {"dlss_modele", "Modèle DLSS", "DLSS model"},
+    {"dlss_j", "DLSS 4 (modèle J)", "DLSS 4 (model J)"},
     {"dlss_4", "DLSS 4 (modèle K)", "DLSS 4 (model K)"},
+    {"dlss_l", "DLSS 4.5 (modèle L)", "DLSS 4.5 (model L)"},
     {"dlss_45", "DLSS 4.5 (modèle M)", "DLSS 4.5 (model M)"},
     {"dlss_5", "DLSS 5 (expérimental)", "DLSS 5 (Experimental)"},
-    {"dlss_modele_aide", "DLSS 5 ajoute le rendu neuronal au DLSS 4.5 (Windows).",
+    {"dlss_modele_aide4", "DLSS 5 ajoute le rendu neuronal au DLSS 4.5 (Windows).",
      "DLSS 5 adds neural rendering to DLSS 4.5 (Windows)."},
     {"nr_not_requested", "Activez le DLSS pour utiliser le rendu neuronal.", "Enable DLSS to use neural rendering."},
     {"nr_unsupported", "Rendu neuronal indisponible sur cette configuration.", "Neural rendering is unavailable on this setup."},
@@ -121,6 +128,19 @@ const Texte TEXTES[] = {
     {"nr_ready", "Rendu neuronal prêt pour la scène 3D.", "Neural rendering is ready for the 3D scene."},
     {"nr_active", "Rendu neuronal actif.", "Neural rendering is active."},
     {"nr_off", "Rendu neuronal désactivé pour cette session.", "Neural rendering is off for this session."},
+    {"dlss_modele_aide", "Réseau du DLSS. 4.5 : plus fin, plus coûteux.", "The DLSS network. 4.5: sharper, costlier."},
+    // une aide par modèle (ordre de la ligne : J, K, L, M ; descriptions de NVIDIA, guide du SDK 310)
+    {"dlss_modele_aide0",
+     "DLSS 4, variante du modèle K : un peu moins de traînées derrière ce qui bouge, un peu plus de scintillement.",
+     "DLSS 4, a variant of model K: slightly less ghosting behind moving things, slightly more flickering."},
+    {"dlss_modele_aide1", "DLSS 4, le modèle conseillé : image stable, le moins coûteux. Par défaut.",
+     "DLSS 4, the recommended model: stable picture, the cheapest. The default."},
+    {"dlss_modele_aide2", "DLSS 4.5 : le plus net et le plus stable, le plus coûteux ; pensé pour Ultra perf. Lourd "
+                          "sur les RTX 20 et 30.",
+     "DLSS 4.5: the sharpest and most stable, the costliest; meant for Ultra Perf. Heavy on RTX 20 and 30 cards."},
+    {"dlss_modele_aide3", "DLSS 4.5 : presque aussi net que L, moins coûteux ; pensé pour Performances. Lourd sur "
+                          "les RTX 20 et 30.",
+     "DLSS 4.5: nearly as sharp as L, cheaper; meant for Performance. Heavy on RTX 20 and 30 cards."},
     {"fsr", "FSR (AMD)", "FSR (AMD)"},
     {"fsr_natif", "Natif (100 %)", "Native (100%)"},
     {"fsr_equilibre", "Équilibré (59 %)", "Balanced (59%)"},
@@ -180,6 +200,12 @@ const Texte TEXTES[] = {
     {"volume_partie", "Gardé pour cette partie seulement : le jeu n'a pas été lancé par le launcher.",
      "Kept for this session only: the game was not started by the launcher."},
     {"muet", "Muet", "Mute"},
+    // sortie audio (audio_channels) : même nom que la page Réglages du launcher
+    {"son", "Sortie audio", "Audio output"},
+    {"son_aide",
+     "Auto : 5.1 quand le périphérique de sortie de Windows a 6 canaux ou plus. Le jeu mixe lui-même en 5.1.",
+     "Auto: 5.1 when Windows' output device has 6 channels or more. The game mixes in 5.1 itself."},
+    {"son_stereo", "Stéréo", "Stereo"},
     {"langue", "Langue du jeu", "Game language"},
     {"langue_auto", "Auto (Windows)", "Auto (Windows)"},
     {"langue_aide", "Textes et voix du jeu. Auto : la langue de Windows.", "The game's text and voices. Auto: the Windows language."},
@@ -285,7 +311,7 @@ struct Choix {
     int hz = 0;            // kCadences
     int echelle = 0;       // kEchelles
     int dlss = 0;          // Settings::dlss
-    int dlss_modele = 0;   // 0 DLSS 4, 1 DLSS 4.5, 2 DLSS 5
+    int dlss_modele = 1;   // indice dans dlss::modeles
     int dlss_actif = 0;    // état NVIDIA pour cette session
     int dlss_nr_force = 100;
     int fsr = 0;           // Settings::fsr
@@ -300,6 +326,7 @@ struct Choix {
     int cadence = 1;       // cadence régulière (frame_pacing)
     int brouillard = 1;    // brouillard volumétrique (volumetric_fog ; ligne montrée sous Linux, comme dans le launcher)
     int souris_vitesse = 100;   // mode souris : vitesse en % (mouse_speed)
+    int son = 0;                // sortie audio : 0 auto, 1 stéréo, 2 5.1 (audio_channels)
 };
 constexpr int kResolutions[] = {0, 720, 1080, 1440, 2160};
 constexpr int kCadences[] = {60, 90, 120, 144, 165};
@@ -326,7 +353,8 @@ Choix choix_de(const Settings& s) {
     c.hz = plus_proche(kCadences, s.refresh_rate);
     c.echelle = plus_proche(kEchelles, s.render_scale);
     c.dlss = std::clamp(s.dlss, 0, 5);
-    c.dlss_modele = s.dlss_modele - 1;
+    const auto it = std::find(dlss::modeles.begin(), dlss::modeles.end(), s.dlss_modele);
+    c.dlss_modele = it == dlss::modeles.end() ? 3 : (int)(it - dlss::modeles.begin());   // Linux : DLSS 5 utilise M
     c.fsr = std::clamp(s.fsr, 0, 5);
     c.fsr_version = s.fsr_version == 3 ? 1 : s.fsr_version == 4 ? 2 : 0;
     c.nettete = std::clamp(s.fsr_sharpness, 0, 100);
@@ -341,6 +369,7 @@ Choix choix_de(const Settings& s) {
     c.cadence = s.frame_pacing;
     c.brouillard = s.volumetric_fog;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
+    c.son = s.audio_channels == 2 ? 1 : s.audio_channels == 6 ? 2 : 0;
     return c;
 }
 void vers(const Choix& c, Settings& s) {
@@ -349,7 +378,7 @@ void vers(const Choix& c, Settings& s) {
     s.refresh_rate = kCadences[c.hz];
     s.render_scale = kEchelles[c.echelle];
     s.dlss = c.dlss;
-    s.dlss_modele = c.dlss_modele + 1;
+    s.dlss_modele = dlss::modeles.begin()[std::clamp(c.dlss_modele, 0, (int)dlss::modeles.size() - 1)];
     s.fsr = c.fsr;
     s.fsr_version = c.fsr_version == 1 ? 3 : c.fsr_version == 2 ? 4 : 0;
     s.fsr_sharpness = c.nettete;
@@ -361,6 +390,7 @@ void vers(const Choix& c, Settings& s) {
     s.frame_pacing = c.cadence != 0;
     s.volumetric_fog = c.brouillard != 0;
     s.mouse_speed = c.souris_vitesse;
+    s.audio_channels = c.son == 1 ? 2 : c.son == 2 ? 6 : 0;
 }
 
 // ---- textes des valeurs ----
@@ -375,7 +405,10 @@ std::string tx_dlss(int v) {
     static const char* const t[] = {"non", "dlss_dlaa", "q_qualite", "dlss_equilibre", "q_perf", "q_ultra"};
     return T(t[std::clamp(v, 0, 5)]);
 }
-std::string tx_dlss_modele(int v) { return T(v == 2 ? "dlss_5" : v == 1 ? "dlss_45" : "dlss_4"); }
+std::string tx_dlss_modele(int v) {
+    static const char* const t[] = {"dlss_j", "dlss_4", "dlss_l", "dlss_45", "dlss_5"};
+    return T(t[std::clamp(v, 0, 4)]);
+}
 std::string tx_fsr(int v) {
     static const char* const t[] = {"non", "fsr_natif", "q_qualite", "fsr_equilibre", "q_perf", "q_ultra"};
     return T(t[std::clamp(v, 0, 5)]);
@@ -394,6 +427,7 @@ std::string tx_langue(int v) {
     return T((std::string("l_") + kLanguages[v - 1]).c_str());
 }
 std::string tx_oui_non(int v) { return T(v ? "oui" : "non"); }
+std::string tx_son(int v) { return v == 1 ? T("son_stereo") : v == 2 ? "5.1" : T("auto"); }
 std::string tx_taille(int v) { return T(v == 0 ? "taille_1" : v == 2 ? "taille_3" : "taille_2"); }
 
 // ---- réglages qui valent tout de suite ----
@@ -409,7 +443,8 @@ void ap_dlss_nr_force(int v) { hote::dlss_nr_force(v); }
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 
 // ---------------------------------------------------------------- lignes
-enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_NB };
+// V_MOD : l'onglet Mods ou un onglet d'un greffon (ui_mods.cpp, g_onglet_mod), après les trois du runtime
+enum Vue { V_GRAPHISMES, V_CONTROLES, V_JEU, V_NB_ONGLETS, V_MANETTE = V_NB_ONGLETS, V_CLAVIER, V_MOD, V_NB };
 enum Genre { G_CHOIX, G_CURSEUR, G_PAGE, G_ACTION };
 enum Action { AC_AUCUNE, AC_QUITTER };
 struct Ligne {
@@ -447,7 +482,7 @@ void lignes_init() {
     choix(V_GRAPHISMES, "dlss_actif", &Choix::dlss_actif, 1, tx_oui_non, false, nullptr, ap_dlss_actif);
     g_lignes.back().apercu_dlss = true;
     choix(V_GRAPHISMES, "dlss", &Choix::dlss, 5, tx_dlss, true, "dlss");
-    choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, dlss::dernier_modele - 1, tx_dlss_modele, true, "dlss_model");
+    choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, (int)dlss::modeles.size() - 1, tx_dlss_modele, true, "dlss_model");
     g_lignes.push_back({V_GRAPHISMES, G_CURSEUR, "dlss_nr_force", &Choix::dlss_nr_force,
                         0, 200, 5, pourcent, false, nullptr, ap_dlss_nr_force});
     g_lignes.back().apercu_dlss = true;
@@ -471,6 +506,7 @@ void lignes_init() {
     clavier.ouvre = V_CLAVIER;
     g_lignes.push_back(clavier);
     curseur(V_JEU, "volume", &Choix::volume, 5, tx_volume, nullptr, ap_volume);
+    choix(V_JEU, "son", &Choix::son, 2, tx_son, true, "audio_channels");
     choix(V_JEU, "langue", &Choix::langue, kNbLanguages, tx_langue, true, "language");
     choix(V_JEU, "fps", &Choix::fps, 1, tx_oui_non, false, "show_fps", ap_fps);
     choix(V_JEU, "taille", &Choix::taille, 2, tx_taille, false, "menu_size", ap_taille);
@@ -500,7 +536,7 @@ int nb_lignes(int vue, bool compact = false) {
 
 // ---------------------------------------------------------------- état
 struct Ev {
-    enum { TOUCHE, BASCULE, MOLETTE, CLIC } type;
+    enum { TOUCHE, BASCULE, MOLETTE, CLIC, CARACTERE } type;
     unsigned tv = 0, sc = 0;
     bool repetee = false;
     int n = 0;
@@ -510,7 +546,7 @@ std::vector<Ev> g_evs;   // évènements de la fenêtre, en attente du fil qui p
 std::atomic<bool> g_ouvert{false};
 std::atomic<bool> g_relache{false};   // menu juste fermé : le jeu ne reçoit rien tant qu'un bouton reste appuyé
 std::atomic<uint32_t> g_pad{0};
-std::atomic<int32_t> g_pad_lx{0}, g_pad_ly{0};
+std::atomic<int32_t> g_pad_lx{0}, g_pad_ly{0}, g_pad_ry{0};
 
 bool g_pret = false;
 int g_vue = V_GRAPHISMES;
@@ -520,6 +556,8 @@ int g_sel_compact = 0;
 std::atomic<int> g_attente{0};   // 0 non, 1 le prochain bouton de la manette, 2 la prochaine touche : pour la ligne choisie
 bool g_confirme = false;   // « Quitter le jeu » attend son deuxième appui
 bool g_pad_dernier = false;   // la dernière entrée venait d'une manette
+int g_onglet_mod = -1;        // V_MOD : -1 l'onglet Mods, k l'onglet k des greffons
+bool g_seule = false;         // ouvert pour la fenêtre surgissante d'un mod seule (le panneau n'est pas montré)
 uint32_t g_pad_avant = 0, g_pad_ignore = 0;
 int g_dir = -1;            // direction tenue à la manette (0 haut, 1 bas, 2 gauche, 3 droite), -1 aucune
 std::chrono::steady_clock::time_point g_dir_t, g_t0;
@@ -594,7 +632,7 @@ void fermer_compact() {
 void rafraichir_dlss() {
     // Les indices des zones dessinées restent valables pendant le traitement des entrées.
     const bool dlss = hote::dlss_disponible();
-    const bool force = g_c.dlss_modele == 2 && hote::dlss_nr_disponible();
+    const bool force = g_c.dlss_modele == 4 && hote::dlss_nr_disponible();
     if (dlss != g_dlss_visible || force != g_force_visible) g_zones.clear();
     g_dlss_visible = dlss;
     g_force_visible = force;
@@ -603,6 +641,7 @@ void rafraichir_dlss() {
 }
 
 void fermer() {
+    g_seule = false;
     g_attente = 0;
     g_confirme = false;
     enregistrer();
@@ -671,11 +710,27 @@ std::string nom_combinaison(unsigned t) {
 // ---------------------------------------------------------------- actions
 enum Act { A_HAUT, A_BAS, A_GAUCHE, A_DROITE, A_VALIDER, A_RETOUR, A_ONGLET_G, A_ONGLET_D };
 
+// onglets : les trois du runtime, puis Mods et ceux des greffons quand un mod est activé
+int nb_onglets_mods() { return plugin_nombre() > 0 ? 1 + mods::nb_onglets() : 0; }
+int nb_onglets() { return V_NB_ONGLETS + nb_onglets_mods(); }
+int onglet_courant() {
+    if (g_vue == V_MOD) return V_NB_ONGLETS + 1 + g_onglet_mod;
+    return g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
+}
 void aller_onglet(int o) {
-    g_vue = (o % V_NB_ONGLETS + V_NB_ONGLETS) % V_NB_ONGLETS;
+    const int n = nb_onglets();
+    o = (o % n + n) % n;
     g_confirme = false;
     g_attente = 0;
+    if (o < V_NB_ONGLETS) {
+        g_vue = o;
+        return;
+    }
+    g_vue = V_MOD;
+    g_onglet_mod = o - V_NB_ONGLETS - 1;
+    mods::ouvrir_onglet(g_onglet_mod);
 }
+mods::Act act_mods(int a);
 void pas_de_valeur(const Ligne& l, int sens) {
     if (!l.v) return;
     int v = g_c.*l.v + sens * l.pas;
@@ -685,6 +740,23 @@ void pas_de_valeur(const Ligne& l, int sens) {
     changer(l, v);
 }
 void agir(Act a) {
+    if (mods::modal()) {   // une question ou la fenêtre surgissante d'un mod tient les entrées
+        if (a <= A_RETOUR) mods::agir_modal(act_mods(a));
+        if (g_seule && !mods::modal()) fermer();
+        return;
+    }
+    if (g_seule) {   // la fenêtre surgissante s'est fermée d'elle-même
+        fermer();
+        return;
+    }
+    if (g_vue == V_MOD && a <= A_RETOUR) {
+        if (!mods::agir(act_mods(a))) fermer();   // Retour à la racine de l'onglet : le menu se ferme
+        return;
+    }
+    if (a == A_ONGLET_G || a == A_ONGLET_D) {
+        if (!g_compact) aller_onglet(onglet_courant() + (a == A_ONGLET_D ? 1 : -1));
+        return;
+    }
     const int n = nb_lignes(g_vue, g_compact);
     if (n == 0) return;
     int& sel = g_compact ? g_sel_compact : g_sel[g_vue];
@@ -693,13 +765,6 @@ void agir(Act a) {
     switch (a) {
     case A_HAUT: sel = (sel + n - 1) % n; return;
     case A_BAS: sel = (sel + 1) % n; return;
-    case A_ONGLET_G:
-    case A_ONGLET_D: {
-        if (g_compact) return;
-        const int o = g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
-        aller_onglet(o + (a == A_ONGLET_D ? 1 : -1));
-        return;
-    }
     case A_RETOUR:
         if (g_compact) fermer_compact();
         else if (g_vue >= V_NB_ONGLETS) g_vue = V_CONTROLES;   // d'une page à son onglet
@@ -739,6 +804,16 @@ void agir(Act a) {
         pas_de_valeur(l, a == A_GAUCHE ? -1 : 1);
     }
 }
+mods::Act act_mods(int a) {
+    switch (a) {
+    case A_HAUT: return mods::HAUT;
+    case A_BAS: return mods::BAS;
+    case A_GAUCHE: return mods::GAUCHE;
+    case A_DROITE: return mods::DROITE;
+    case A_VALIDER: return mods::VALIDER;
+    default: return mods::RETOUR;
+    }
+}
 
 // ---------------------------------------------------------------- entrées
 void touche_menu(const Ev& e) {
@@ -754,6 +829,15 @@ void touche_menu(const Ev& e) {
             else return;
             g_attente = 0;
         }
+        return;
+    }
+    if (mods::saisie()) {   // une ligne de texte d'un mod : les caractères viennent de WM_CHAR (retour arrière compris)
+        if (e.tv == TV_ENTREE && !e.repetee) mods::saisie_valider();   // (pas la touche choisie du clavier à l'écran)
+        else if (e.tv == TV_ECHAP && !e.repetee) agir(A_RETOUR);
+        return;
+    }
+    if (e.tv == TV_F2 && !e.repetee) {   // la notification d'un mod la plus récente
+        mods::presser_notification();
         return;
     }
     switch (e.tv) {
@@ -799,6 +883,13 @@ void clic_menu(int bouton) {
     }
     float x, y;
     if (!hote::souris(&x, &y)) return;
+    if (mods::clic_notification(x, y)) return;
+    if (mods::modal()) {
+        mods::clic_modal(x, y);
+        if (g_seule && !mods::modal()) fermer();
+        return;
+    }
+    if (g_vue == V_MOD && mods::clic(x, y)) return;
     const Zone* z = zone_sous(x, y, Z_LIGNE);
     if (!z) return;
     if (z->genre == Z_ONGLET) {
@@ -868,6 +959,19 @@ void manette_menu() {
         g_dir_t = t + milliseconds(dir < 2 ? 90 : 70);
         agir((Act)dir);
     }
+    // stick droit : fait défiler la page d'un mod (onglet Mods, ou une fenêtre d'un mod par-dessus), plus vite à fond
+    // (jusqu'à 1400 px/s) ; le focus ne bouge pas
+    {
+        static steady_clock::time_point t_prec = t;
+        const float dt = std::min(0.05f, duration<float>(t - t_prec).count());
+        t_prec = t;
+        const float ry = g_pad_ry.load() / 32767.0f;
+        if (std::fabs(ry) > 0.2f && (g_vue == V_MOD || mods::modal())) {
+            const float k = (std::fabs(ry) - 0.2f) / 0.8f;
+            mods::defiler((ry > 0 ? -1.0f : 1.0f) * k * k * 1400.0f * dt);   // vers le haut : y positif (Switch)
+        }
+    }
+    if ((nouveaux & bit(Settings::P_BACK)) && !(e & bit(Settings::P_START))) mods::presser_notification();
     if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
     else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
     else if (nouveaux & bit(Settings::P_EPAULE_G)) agir(A_ONGLET_G);
@@ -944,8 +1048,8 @@ Vu voir(int vue, int i, bool compact = false) {
         v.valeur = l.texte(val);
         v.part = l.hi > l.lo ? (float)(val - l.lo) / (float)(l.hi - l.lo) : 0;
         v.relance = l.relance && val != g_depart.*l.v;
-        if (l.v == &Choix::dlss_modele && val == 2 && !v.relance)
-            v.aide = T(hote::dlss_nr_raison());
+        if (l.v == &Choix::dlss_modele)
+            v.aide = val == 4 && !v.relance ? T(hote::dlss_nr_raison()) : T(("dlss_modele_aide" + std::to_string(val)).c_str());
     }
     if (l.genre == G_PAGE) v.valeur = l.ouvre == V_MANETTE ? T(defaut_manette() ? "defaut" : "perso_m") : T(defaut_clavier() ? "defaut" : "perso_f");
     if (l.genre == G_ACTION && g_confirme && g_sel[vue] == i) v.valeur = T("confirmer"), v.alerte = true;
@@ -1042,30 +1146,56 @@ void dessiner_menu(ui::Ctx& c) {
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
     // ---- onglets (et le titre de la page ouverte, à droite)
-    const int onglet = g_vue < V_NB_ONGLETS ? g_vue : V_CONTROLES;
+    const int onglet = onglet_courant();
     static const char* const noms_onglets[V_NB_ONGLETS] = {"o_graphismes", "o_controles", "o_jeu"};
-    float x = a.x + bord;
-    for (int i = 0; i < V_NB_ONGLETS; i++) {
-        const char* nom = T(noms_onglets[i]);
-        const float tw = taille_de(c.f.titre, 18 * s, nom).x;
-        texte_milieu(c, c.f.titre, 18 * s, x, y + h_onglets * 0.5f, i == onglet ? kVert : kGris, nom);
-        if (i == onglet) c.d->AddRectFilled(ImVec2(x, y + h_onglets - 3 * s), ImVec2(x + tw, y + h_onglets), kVert);
-        g_zones.push_back({ImVec2(x - 12 * s, y), ImVec2(x + tw + 12 * s, y + h_onglets), Z_ONGLET, i});
-        x += tw + 34 * s;
+    {
+        // les trois du runtime, puis Mods et ceux des greffons ; plus petits s'ils ne tiennent pas
+        const int no = nb_onglets();
+        std::vector<std::string> noms;
+        std::vector<int> badges;
+        for (int i = 0; i < no; i++) {
+            noms.push_back(i < V_NB_ONGLETS ? T(noms_onglets[i]) : mods::titre_onglet(i - V_NB_ONGLETS - 1));
+            badges.push_back(i > V_NB_ONGLETS ? mods::badge_onglet(i - V_NB_ONGLETS - 1) : 0);
+        }
+        float opx = 18 * s, ecart = 34 * s;
+        auto largeur = [&] {
+            float l = 0;
+            for (auto& nm : noms) l += taille_de(c.f.titre, opx, nm.c_str()).x + ecart;
+            return l;
+        };
+        while (opx > 12 * s && largeur() > pw - 2 * bord - 160 * s) opx -= s, ecart = std::max(18 * s, ecart - 2 * s);
+        float x = a.x + bord;
+        for (int i = 0; i < no; i++) {
+            const char* nom = noms[i].c_str();
+            const float tw = taille_de(c.f.titre, opx, nom).x;
+            texte_milieu(c, c.f.titre, opx, x, y + h_onglets * 0.5f, i == onglet ? kVert : kGris, nom);
+            if (i == onglet) c.d->AddRectFilled(ImVec2(x, y + h_onglets - 3 * s), ImVec2(x + tw, y + h_onglets), kVert);
+            if (badges[i]) c.d->AddCircleFilled(ImVec2(x + tw + 5 * s, y + h_onglets * 0.3f), 3.5f * s, kVert);
+            g_zones.push_back({ImVec2(x - 12 * s, y), ImVec2(x + tw + 12 * s, y + h_onglets), Z_ONGLET, i});
+            x += tw + ecart;
+        }
     }
-    if (g_vue >= V_NB_ONGLETS)
+    const float y_onglets = y;
+    if (g_vue == V_MANETTE || g_vue == V_CLAVIER)
         texte_milieu_droite(c, c.f.titre, 15 * s, b.x - bord, y + h_onglets * 0.5f, kVertPale, T(g_vue == V_MANETTE ? "p_manette" : "p_clavier"));
     y += h_onglets;
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
-    // ---- lignes
+    // ---- lignes ; un onglet de mod : son contenu (ui_mods.cpp), la description de l'élément choisi en aide
+    Vu choisie;
+    if (g_vue == V_MOD) {
+        std::string titre_page;
+        mods::dessiner_contenu(c, ImVec2(a.x, y), ImVec2(b.x, y + visibles * h_ligne), &choisie.aide, &titre_page);
+        if (!titre_page.empty())
+            texte_milieu_droite(c, c.f.titre, 15 * s, b.x - bord, y_onglets + h_onglets * 0.5f, kVertPale, titre_page.c_str());
+        choisie.genre = mods::a_valeur(mods::GAUCHE) ? G_CHOIX : G_PAGE;
+    } else {
     int& sel = g_sel[g_vue];
     int& defil = g_defil[g_vue];
     sel = std::clamp(sel, 0, n - 1);
     if (sel < defil) defil = sel;
     if (sel >= defil + visibles) defil = sel - visibles + 1;
     defil = std::clamp(defil, 0, std::max(0, n - visibles));
-    Vu choisie;
     for (int k = 0; k < visibles && defil + k < n; k++) {
         const int i = defil + k;
         const Vu v = voir(g_vue, i);
@@ -1078,6 +1208,7 @@ void dessiner_menu(ui::Ctx& c) {
         const float piste = visibles * h_ligne, hb = piste * visibles / n, yb0 = y + piste * defil / n;
         c.d->AddRectFilled(ImVec2(b.x - 5 * s, yb0 + 2 * s), ImVec2(b.x - 2 * s, yb0 + hb - 2 * s), alpha(kVert, 0.55f), 2 * s);
     }
+    }   // (pas un onglet de mod)
     y += visibles * h_ligne;
     c.d->AddLine(ImVec2(a.x, y), ImVec2(b.x, y), kTrait, trait);
 
@@ -1114,10 +1245,19 @@ void dessiner_menu(ui::Ctx& c) {
     {
         const char* entree = T("t_entree");
         const char* echap = T("t_echap");
-        const bool page = g_vue >= V_NB_ONGLETS;
+        const bool page = g_vue == V_MANETTE || g_vue == V_CLAVIER;
         std::vector<Invite> v;
         if (g_attente) {
             v.push_back({kTouche_, T("i_retour"), echap});
+        } else if (g_vue == V_MOD && mods::saisie()) {
+            v.push_back({kValider, T("i_valider"), entree});
+            v.push_back({kRetour, T("i_retour"), echap});
+        } else if (g_vue == V_MOD) {
+            v.push_back({kHautBas, T("i_choisir")});
+            if (choisie.genre == G_CHOIX) v.push_back({kGaucheDroite, T("i_changer")});
+            v.push_back({kValider, T("i_valider"), entree});
+            v.push_back({kOnglets, T("i_onglet")});
+            v.push_back({kRetour, T("i_retour"), echap});
         } else {
             v.push_back({kHautBas, T("i_choisir")});
             if (choisie.genre == G_CHOIX || choisie.genre == G_CURSEUR) v.push_back({kGaucheDroite, T("i_changer")});
@@ -1137,10 +1277,11 @@ void dessiner_menu(ui::Ctx& c) {
     if (hote::souris(&mx, &my) && (std::fabs(mx - g_souris_x) > 1 || std::fabs(my - g_souris_y) > 1)) {
         const bool premier = g_souris_x < 0;
         g_souris_x = mx, g_souris_y = my;
-        if (!premier && !g_attente) {
+        if (!premier && !g_attente && g_vue == V_MOD) mods::survol(mx, my);
+        if (!premier && !g_attente && g_vue != V_MOD) {
             for (const Zone& z : g_zones)
-                if (z.genre == Z_LIGNE && mx >= z.a.x && mx < z.b.x && my >= z.a.y && my < z.b.y && sel != z.i) {
-                    sel = z.i;
+                if (z.genre == Z_LIGNE && mx >= z.a.x && mx < z.b.x && my >= z.a.y && my < z.b.y && g_sel[g_vue] != z.i) {
+                    g_sel[g_vue] = z.i;
                     g_confirme = false;
                     g_pad_dernier = false;
                 }
@@ -1172,9 +1313,54 @@ void dessiner_rappel(ui::Ctx& c) {
     invites(c2, ImVec2(a.x + pad_x, a.y + 6 * s), &in, 1, px, true);
 }
 
+// avis des greffons (menu.h, avis) : texte et durée sous verrou ; le décompte part de la première image qui le montre
+std::mutex g_avis_mx;
+std::string g_avis;
+int g_avis_secondes = 0;
+std::chrono::steady_clock::time_point g_avis_debut{};
+bool g_avis_montre = false;
+
+bool avis_visible() {
+    std::lock_guard<std::mutex> lk(g_avis_mx);
+    if (g_avis.empty()) return false;
+    const auto t = std::chrono::steady_clock::now();
+    if (!g_avis_montre) {
+        g_avis_montre = true;
+        g_avis_debut = t;
+    }
+    if (std::chrono::duration<double>(t - g_avis_debut).count() < g_avis_secondes) return true;
+    g_avis.clear();
+    return false;
+}
+
+void dessiner_avis(ui::Ctx& c) {
+    using namespace ui;
+    std::string t;
+    {
+        std::lock_guard<std::mutex> lk(g_avis_mx);
+        t = g_avis;
+    }
+    if (t.empty()) return;
+    const float s = c.s, px = 16 * s, hh = px + 14 * s, m = 14 * s, pad_x = 14 * s;
+    const ImVec2 tt = taille_de(c.f.gras, px, t.c_str());
+    const float w = std::min(tt.x + 2 * pad_x, c.w - 2 * m);
+    const ImVec2 a((c.w - w) * 0.5f, m), b((c.w + w) * 0.5f, m + hh);
+    c.d->AddRectFilled(a, b, rvb(0x030604, 215), 5 * s);
+    c.d->PushClipRect(a, b, true);
+    texte_milieu(c, c.f.gras, px, a.x + pad_x, (a.y + b.y) * 0.5f, kBlanc, t.c_str());
+    c.d->PopClipRect();
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- interface (menu.h)
+void avis(const std::string& texte, int secondes) {
+    std::lock_guard<std::mutex> lk(g_avis_mx);
+    g_avis = texte;
+    g_avis_secondes = std::max(1, std::min(secondes, 600));
+    g_avis_montre = false;
+}
+
 bool touche(unsigned tv, unsigned scancode, bool repetee) {
     // F1 ouvre et ferme toujours ; Inser aussi, sauf si le joueur l'a donnée à une action du jeu
     bool bascule = tv == TV_F1;
@@ -1213,8 +1399,17 @@ void clic(int bouton) {
     g_evs.push_back(e);
 }
 
-void manette(uint32_t entrees, int32_t lx, int32_t ly) {
+void caractere(uint32_t cp) {
+    if (!g_ouvert.load()) return;
+    std::lock_guard<std::mutex> lk(g_ev_mx);
+    Ev e{Ev::CARACTERE};
+    e.n = (int)cp;
+    g_evs.push_back(e);
+}
+
+void manette(uint32_t entrees, int32_t lx, int32_t ly, int32_t ry) {
     g_pad.store(entrees, std::memory_order_relaxed);
+    g_pad_ry.store(ry, std::memory_order_relaxed);
     g_pad_lx.store(lx, std::memory_order_relaxed);
     g_pad_ly.store(ly, std::memory_order_relaxed);
 }
@@ -1227,9 +1422,14 @@ bool masquer(bool neutre) {
     return false;
 }
 bool ouvert() { return g_ouvert.load(std::memory_order_relaxed); }
+namespace {
+std::atomic<bool> g_saisie_texte{false};   // mods::saisie(), relu à chaque image par a_dessiner
+}
+bool saisie_texte() { return g_saisie_texte.load(std::memory_order_relaxed); }
 
 bool a_dessiner() {
     if (!g_pret) init();
+    g_saisie_texte.store(mods::saisie(), std::memory_order_relaxed);
     {   // Alt+Entrée et F11 pendant que le menu est ouvert : la ligne Affichage suit (elle n'était relue qu'à l'ouverture)
         static bool vu = false;
         const bool pe = hote::plein_ecran();
@@ -1258,6 +1458,10 @@ bool a_dessiner() {
             touche_menu(e);
         } else if (e.type == Ev::CLIC) {
             clic_menu(e.n);
+        } else if (e.type == Ev::CARACTERE) {
+            mods::caractere((uint32_t)e.n);
+        } else if (e.type == Ev::MOLETTE && (g_vue == V_MOD || mods::modal())) {
+            mods::molette(e.n);
         } else if (e.type == Ev::MOLETTE && !g_attente) {   // la molette fait défiler les lignes
             const int n = nb_lignes(g_vue, g_compact);
             int& sel = g_compact ? g_sel_compact : g_sel[g_vue];
@@ -1274,8 +1478,19 @@ bool a_dessiner() {
     } else if (g_ouvert) {
         manette_menu();
     }
+    // la fenêtre surgissante d'un mod, demandée menu fermé : le menu s'ouvre pour elle seule (le jeu n'a plus les entrées)
+    const bool dessus = mods::a_dessiner();
+    if (!g_ouvert && mods::surgissante_seule()) {
+        ouvrir();
+        g_seule = true;
+    } else if (g_ouvert && g_seule && !mods::modal()) {
+        fermer();
+    }
+    if (g_ouvert && g_vue == V_MOD && nb_onglets_mods() == 0) g_vue = V_JEU;   // plus de mod (refusé)
+    if (g_vue == V_MOD) g_onglet_mod = mods::onglet_ouvert();   // un onglet de mod retiré (ou en panne) : sa place change
     if (g_ouvert) rafraichir_dlss();
-    return g_ouvert || settings().show_fps || rappel_visible();
+    const bool av = avis_visible();
+    return g_ouvert || settings().show_fps || rappel_visible() || av || dessus;
 }
 
 void dessiner(float w, float h) {
@@ -1286,8 +1501,10 @@ void dessiner(float w, float h) {
     c.point_retour = point(entree_retour());
     if (settings().show_fps) dessiner_compteur(c);
     if (g_compact) dessiner_compact(c);
-    else if (g_ouvert) dessiner_menu(c);
-    else if (rappel_visible()) dessiner_rappel(c);
+    else if (g_ouvert && !g_seule) dessiner_menu(c);
+    else if (!g_ouvert && rappel_visible()) dessiner_rappel(c);
+    mods::dessiner_dessus(c, g_ouvert && !g_seule);   // fenêtre surgissante, question, notifications des mods
+    dessiner_avis(c);
 }
 
 }  // namespace menu

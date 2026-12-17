@@ -33,7 +33,7 @@ struct Settings {
     // l'échelle du rendu 3D suit le mode au lieu de render_scale. Cartes NVIDIA RTX seulement, avec nvngx_dlss.dll à
     // côté de l'exécutable ; sinon le jeu garde son anticrénelage (à render_scale).
     int dlss = 0;
-    int dlss_modele = 1;   // 1 : DLSS 4, 2 : DLSS 4.5, 3 : DLSS 4.5 + rendu neuronal
+    int dlss_modele = 1;   // 1 : DLSS 4 (modèle K), 2 : DLSS 4.5 (modèle M), 3 : DLSS 4 (J), 4 : DLSS 4.5 (L), 5 : DLSS 5
     // FSR d'AMD à la place de l'anticrénelage temporel du jeu (fsr.cpp), sur toute carte : 0 non, 1 natif, 2 qualité
     // (67 %), 3 équilibré (59 %), 4 performances (50 %), 5 ultra performances (33 %). Le DLSS passe devant s'il est
     // demandé aussi et que la carte est une NVIDIA RTX. fsr_version : 0 auto (la plus récente que la carte accepte :
@@ -52,6 +52,10 @@ struct Settings {
     bool borderless = true;         // plein écran sans bordure (image pixel pour pixel) ; sinon fenêtré (Alt+Entrée bascule)
     std::string language = "auto";  // langue du jeu (code Switch : fr, en-US, ja…), auto = celle de Windows
     int vibration = 100;             // intensité des vibrations de la manette, en % (0 : aucune)
+    // Sortie audio (audio_out.cpp, canaux) : 0 auto (5.1 quand le périphérique de sortie a 6 canaux ou plus), 2 stéréo,
+    // 6 5.1 ; le jeu mixe lui-même en 5.1 quand on le lui dit (issue n° 28). Clé audio_channels, comme le recomp de
+    // Mario Kart World (AUDIO_CHANNELS).
+    int audio_channels = 0;
     // Touches du clavier, une par action de la manette (recomp.ini, clés key_a, key_ls_up… écrites par la page
     // Contrôles du launcher) : scancodes, c'est-à-dire la position physique de la touche (0xE0xx : touche étendue, les
     // flèches par exemple) ; 0 = aucune touche. Valeurs par défaut : celles du jeu depuis la 1.0.0, par position
@@ -130,6 +134,9 @@ struct Settings {
     // 2 moyen, 3 grand : sur un téléviseur, de loin).
     bool show_fps = false;
     int menu_size = 2;
+    // Mods à greffon natif activés (plugin.cpp, docs/PLUGIN-ABI.md) : noms de dossiers de mods/, séparés par des
+    // virgules ; RECOMP_MODS et --mod <nom> s'y ajoutent. Vide : aucun greffon chargé.
+    std::string mods;
     std::string file;                // fichier de réglages utilisé
 };
 

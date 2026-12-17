@@ -15,10 +15,12 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -28,6 +30,41 @@ TELECHARGEMENTS = f"https://github.com/{DEPOT}/releases/download/"
 AGENT = "SpaceAnimalsRecomp-launcher"
 SUFFIXE = "-update.zip"
 RACINE_DEFAUT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+# Essais : SAR_MAJ_ESSAI=http://127.0.0.1:<port> permet cette adresse locale en plus (et seulement celle-là)
+ESSAI = os.environ.get("SAR_MAJ_ESSAI", "")
+if ESSAI and not re.match(r"^http://127\.0\.0\.1:\d+$", ESSAI):
+    ESSAI = ""
+
+
+def adresse_permise(url):
+    """https vers GitHub seulement : api.github.com, github.com, et ses fichiers de release (*.githubusercontent.com)."""
+    if ESSAI and url.startswith(ESSAI + "/"):
+        return True
+    u = urllib.parse.urlparse(url)
+    h = u.hostname or ""
+    return u.scheme == "https" and (h in ("api.github.com", "github.com") or h.endswith(".githubusercontent.com"))
+
+
+class Redirections(urllib.request.HTTPRedirectHandler):
+    """Une redirection n'est suivie que vers une adresse permise (github.com → *.githubusercontent.com pour les
+    fichiers d'une release) ; sinon refusée avant toute connexion. L'empreinte SHA-256 reste vérifiée ensuite."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not adresse_permise(newurl):
+            raise Echec(f"redirected to an address that is not GitHub's: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def ouvrir(req, delai):
+    """urllib.request.urlopen avec l'ouvreur de ce module (redirections contrôlées), adresse finale contrôlée."""
+    url = req.full_url if hasattr(req, "full_url") else req
+    if not adresse_permise(url):
+        raise Echec(f"address refused: {url}")
+    r = urllib.request.urlopen(req, timeout=delai)
+    finale = r.geturl() if hasattr(r, "geturl") else url
+    if finale and not adresse_permise(finale):
+        r.close()
+        raise Echec(f"redirected to an address that is not GitHub's: {finale}")
+    return r
 
 
 def dire(ligne):
@@ -36,6 +73,9 @@ def dire(ligne):
 
 class Echec(Exception):
     pass
+
+
+urllib.request.install_opener(urllib.request.build_opener(Redirections))
 
 
 def version_locale(racine):
@@ -55,7 +95,7 @@ def numeros(v):
 
 def lire_json(url, delai):
     req = urllib.request.Request(url, headers={"User-Agent": AGENT, "Accept": "application/vnd.github+json"})
-    with urllib.request.urlopen(req, timeout=delai) as r:
+    with ouvrir(req, delai) as r:
         return json.loads(r.read().decode("utf-8"))
 
 
@@ -83,7 +123,7 @@ def empreinte_attendue(rel, a):
     for b in rel.get("assets", []):
         if b.get("name") == "SHA256SUMS.txt" and b.get("browser_download_url", "").startswith(TELECHARGEMENTS):
             req = urllib.request.Request(b["browser_download_url"], headers={"User-Agent": AGENT})
-            with urllib.request.urlopen(req, timeout=30) as r:
+            with ouvrir(req, 30) as r:
                 for ligne in r.read().decode("utf-8", "replace").splitlines():
                     parts = ligne.split()
                     if len(parts) == 2 and parts[1].lstrip("*") == a["name"]:
@@ -94,7 +134,7 @@ def empreinte_attendue(rel, a):
 def telecharger(url, chemin, debut, fin):
     req = urllib.request.Request(url, headers={"User-Agent": AGENT})
     h = hashlib.sha256()
-    with urllib.request.urlopen(req, timeout=60) as r, open(chemin + ".part", "wb") as f:
+    with ouvrir(req, 60) as r, open(chemin + ".part", "wb") as f:
         total = int(r.headers.get("Content-Length") or 0)
         lu, dernier = 0, -1
         while True:

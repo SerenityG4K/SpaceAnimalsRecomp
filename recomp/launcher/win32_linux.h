@@ -171,6 +171,10 @@ struct WNDCLASSEXW {
 #define MAPVK_VK_TO_VSC 0u
 #define LOAD_WITH_ALTERED_SEARCH_PATH 0x8ul
 #define LANG_FRENCH 0x0c
+#define LANG_GERMAN 0x07
+#define LANG_SPANISH 0x0a
+#define LANG_ITALIAN 0x10
+#define LANG_PORTUGUESE 0x16
 #define PRIMARYLANGID(l) ((WORD)(l) & 0x3ff)
 #define IDC_ARROW ((const wchar_t*)32512)
 #define IDC_HAND ((const wchar_t*)32649)
@@ -197,6 +201,10 @@ struct WNDCLASSEXW {
 #define WM_LBUTTONDOWN 0x0201u
 #define WM_LBUTTONUP 0x0202u
 #define WM_MOUSELEAVE 0x02A3u
+#define WM_CHAR 0x0102u        // un caractère tapé (SDL_EVENT_TEXT_INPUT) : wParam, le point de code entier
+#define WM_MOUSEWHEEL 0x020Au  // molette : HIWORD(wParam), crans × WHEEL_DELTA
+#define WHEEL_DELTA 120
+#define GET_WHEEL_DELTA_WPARAM(w) ((short)HIWORD(w))
 #define WM_DPICHANGED 0x02E0u
 #define WM_APP 0x8000u
 
@@ -207,6 +215,7 @@ struct WNDCLASSEXW {
 #define VK_CONTROL 0x11
 #define VK_MENU 0x12
 #define VK_ESCAPE 0x1B
+#define VK_F2 0x4000003Bu   // SDLK_F2 : sous Linux, wParam est le code de touche SDL (0x71 y est « q »)
 #define VK_LCONTROL 0xA2
 #define VK_RCONTROL 0xA3
 #define VK_LMENU 0xA4
@@ -343,4 +352,7 @@ std::wstring plat_choisir_fichier(HWND h, const wchar_t* titre, const wchar_t* f
                                   const std::wstring& dossier);   // vide : annulé
 std::wstring plat_choisir_dossier(HWND h, const wchar_t* titre);
 std::wstring plat_bureau();   // dossier du bureau (XDG_DESKTOP_DIR), vide si inconnu
+// saisie de texte de SDL (WM_CHAR) active seulement quand voulue() est vrai (une ligne de texte d'un mod, greffons.cpp) ;
+// relu à chaque PeekMessageW. Sans appel : jamais active.
+void plat_saisie_texte(bool (*voulue)());
 std::wstring plat_exe_lanceur();   // ce qui lance le launcher : l'AppImage ($APPIMAGE) ou l'exécutable

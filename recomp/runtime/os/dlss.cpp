@@ -6,7 +6,8 @@
 //  * nvngx_dlss.dll : cherché par NGX dans les dossiers donnés ici (RECOMP_DLSS_DIR, dossier de l'exécutable, son
 //    sous-dossier dlss, puis les outils du paquet, <racine>\outils\dlss, et des sources, <racine>\recomp\outils\dlss),
 //    avant son propre cache ; fourni dans le paquet depuis la 1.1.0 (launcher/outils.py), sous la licence de NVIDIA ;
-//  * modèle : préréglage NGX K (DLSS 4, transformeur) ou M (DLSS 4.5, transformeur de 2e génération), recomp.ini dlss ;
+//  * modèle : préréglage NGX J ou K (DLSS 4, transformeur) ou L ou M (DLSS 4.5, transformeur de 2e génération),
+//    recomp.ini dlss_model (J et L choisis par le joueur depuis le 2026-12-05) ;
 //    RECOMP_DLSS_PRESET=<lettre> (essais) en impose un autre ;
 //  * branchement : vk_render.cpp (dlss_taa) remplace la passe taa_resolve du moteur par une évaluation du DLSS.
 // Le DLSS ne sert que sur une carte NVIDIA RTX (GeForce 20 et suivantes) ; partout ailleurs, ou si quelque chose
@@ -188,7 +189,7 @@ struct Etat {
 Etat g;
 const char* const PROJET = "4959de5f-0d41-49b2-ac9d-49c3c65aa74f";   // identifiant de projet de SpaceAnimalsRecomp
 
-bool nr_demande_au_demarrage() { return settings().dlss != 0 && settings().dlss_modele == 3; }
+bool nr_demande_au_demarrage() { return settings().dlss != 0 && settings().dlss_modele == 5; }
 
 #ifdef _WIN32
 constexpr int FONCTION_RENDU_NEURONAL = 18;
@@ -610,7 +611,13 @@ char modele_demande() {
             const char c = (char)toupper((unsigned char)e[0]);
             if (c >= 'J' && c <= 'O') return c;
         }
-        return settings().dlss_modele >= 2 ? 'M' : 'K';
+        switch (settings().dlss_modele) {
+        case 2:
+        case 5: return 'M';
+        case 3: return 'J';
+        case 4: return 'L';
+        default: return 'K';
+        }
     }();
     return m;
 }

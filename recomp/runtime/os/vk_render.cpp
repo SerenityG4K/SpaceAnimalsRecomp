@@ -210,6 +210,7 @@ struct ShaderMod {
     int c0[7] = {-1, -1, -1, 0, 0, 0, 0};
     uint32_t local[3] = {1, 1, 1};
     bool glob = false;                          // accès à la mémoire globale (ligne « glob » des métadonnées)
+    bool sans_optim = false;   // compilé sans optimisation : le compilateur du pilote plante sinon (shaders_exclus.txt)
 };
 
 struct Vk {
@@ -4610,6 +4611,7 @@ int spirv_model(const std::vector<char>& code) {
 
 }  // namespace
 bool shader_exclu(const std::string& hash);   // shaders_exclus.txt (plus bas, avec warm_up, hors de l'espace anonyme)
+bool shader_sans_optim(const std::string& hash);   // (idem) compilé sans optimisation pour ce pilote
 // Retire d'un module SPIR-V ce qui tient à SPV_KHR_quad_control : la capacité QuadControlKHR (5087), la déclaration de
 // l'extension et les modes d'exécution QuadDerivativesKHR (5088) et RequireFullQuadsKHR (5089). Le module restant est
 // celui que glslang aurait produit sans ces marques : pour les cartes où l'extension n'est pas activée.
@@ -4677,6 +4679,8 @@ ShaderMod* get_shader(const std::string& hash) {
         HLOG("vk", "shader %s excluded for this driver: its draws are skipped", hash.c_str());
         return nullptr;
     }
+    sm.sans_optim = shader_sans_optim(hash);   // le compilateur du pilote ne plante pas sur lui sans optimisation
+    if (sm.sans_optim) HLOG("vk", "shader %s compiled without optimization for this driver", hash.c_str());
     std::string base = cache_dir() + hash;
     std::ifstream f(base + ".spv", std::ios::binary);
     std::ifstream mf(base + ".meta");
@@ -5151,7 +5155,9 @@ VkPipeline make_library(VkGraphicsPipelineCreateInfo& gp, VkGraphicsPipelineLibr
     return p;
 }
 // avant rastérisation : shader de sommets, fenêtre (contrôle de la profondeur [-1, 1]), mode des polygones
-VkPipeline create_vs_library(VkShaderModule m, VkPolygonMode mode, bool neg_one) {
+// sans_optim (ici et plus bas) : VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT, pour un shader dont la compilation
+// optimisée fait planter le compilateur du pilote (shaders_exclus.txt, « ~nom »)
+VkPipeline create_vs_library(VkShaderModule m, VkPolygonMode mode, bool neg_one, bool sans_optim = false) {
     VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     st.stage = VK_SHADER_STAGE_VERTEX_BIT;
     st.module = m;
@@ -5174,11 +5180,12 @@ VkPipeline create_vs_library(VkShaderModule m, VkPolygonMode mode, bool neg_one)
     gp.pViewportState = &vps;
     gp.pRasterizationState = &rs;
     gp.pDynamicState = &dy;
+    if (sans_optim) gp.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     return make_library(gp, VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT);
 }
 // fragments : shader de fragments ; profondeur et stencil dynamiques. Sans état multi-échantillon, la bibliothèque
 // se lie à toute sortie (alpha → couverture compris).
-VkPipeline create_fs_library(VkShaderModule m) {
+VkPipeline create_fs_library(VkShaderModule m, bool sans_optim = false) {
     VkPipelineShaderStageCreateInfo st{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     st.stage = VK_SHADER_STAGE_FRAGMENT_BIT;
     st.module = m;
@@ -5193,10 +5200,12 @@ VkPipeline create_fs_library(VkShaderModule m) {
     gp.pStages = &st;
     gp.pDepthStencilState = &dss;
     gp.pDynamicState = &dy;
+    if (sans_optim) gp.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     return make_library(gp, VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT);
 }
-VkPipeline create_compute_pipeline(VkShaderModule m) {
+VkPipeline create_compute_pipeline(VkShaderModule m, bool sans_optim = false) {
     VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    if (sans_optim) ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
     ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
     ci.stage.module = m;
@@ -5231,7 +5240,7 @@ VkPipeline vs_library(ShaderMod* vs, VkPolygonMode mode) {
     auto it = g.lib_vs.find(key);
     if (it != g.lib_vs.end()) return it->second;
     const auto t_creation = std::chrono::steady_clock::now();
-    VkPipeline p = create_vs_library(vs->mod, mode, neg_one);
+    VkPipeline p = create_vs_library(vs->mod, mode, neg_one, vs->sans_optim);
     g.lib_vs[key] = p;
     lent_au_premier_usage("vertex", vs->hash, t_creation);
     if (g.libs_on_demand++ < 20 && !g.libs_sur_demande)
@@ -5242,7 +5251,7 @@ VkPipeline fs_library(ShaderMod* fs) {
     auto it = g.lib_fs.find((uint64_t)fs->mod);
     if (it != g.lib_fs.end()) return it->second;
     const auto t_creation = std::chrono::steady_clock::now();
-    VkPipeline p = create_fs_library(fs->mod);
+    VkPipeline p = create_fs_library(fs->mod, fs->sans_optim);
     g.lib_fs[(uint64_t)fs->mod] = p;
     lent_au_premier_usage("fragment", fs->hash, t_creation);
     if (g.libs_on_demand++ < 20 && !g.libs_sur_demande) HLOG("vk", "fragment shader %s compiled in game", fs->hash.c_str());
@@ -5334,7 +5343,9 @@ VkPipeline gpl_pipeline(ShaderMod* vs, ShaderMod* fs, const VkPipelineVertexInpu
     // un fil du pilote NVIDIA recompile le pipeline en arrière-plan (nvgpucomp64.dll) et prend ≈ 2 Go pendant quelques
     // secondes pour les gros shaders (mesuré le 2026-11-11 : c'est le pic de mémoire des changements de scène).
     static const bool sans_opt = getenv("RECOMP_PIPE_NO_OPT") != nullptr;
-    if (sans_opt) gp.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
+    // un shader compilé sans optimisation (shaders_exclus.txt) le reste une fois lié : sans ce drapeau, le pilote
+    // recompilerait le pipeline lié en arrière-plan, optimisé, et son compilateur planterait en pleine partie
+    if (sans_opt || vs->sans_optim || fs->sans_optim) gp.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     VkPipeline p = VK_NULL_HANDLE;
     {
         Blocage bl;
@@ -5349,6 +5360,13 @@ VkPipeline gpl_pipeline(ShaderMod* vs, ShaderMod* fs, const VkPipelineVertexInpu
 // --precompile. precompile() isole alors le shader fautif et l'inscrit dans build/full/shaders_exclus.txt, sous le nom du
 // pilote : pour ce pilote seulement, il n'est ni précompilé ni dessiné (dessins ignorés au lieu d'un plantage). Après une
 // mise à jour du pilote, la liste ne vaut plus et le shader est réessayé.
+// Depuis le 2026-12-05 (issue GitHub n° 35 : RTX 5070 Ti et 5090, pilote 617.42, le shader d95d3a34b48813e1 écarté,
+// couleurs « argentées » dans la première mission), un shader fautif est d'abord recompilé seul, toujours dans un
+// processus enfant, avec VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT : si le compilateur du pilote ne plante plus, le
+// shader est gardé et compilé ainsi. Lignes de la section du pilote :
+//   ~nom   compilé sans optimisation
+//   =nom   écarté : plante aussi sans optimisation
+//   nom    écarté avant cet essai (versions précédentes) : réessayé sans optimisation à la précompilation suivante
 std::string exclus_path() { return exe_dir() + "shaders_exclus.txt"; }
 std::string suivi_path() { return exe_dir() + "precompile_en_cours.txt"; }
 std::string pilote_id() {
@@ -5356,22 +5374,55 @@ std::string pilote_id() {
     snprintf(b, sizeof b, "pilote %04x:%04x %u", g.props.vendorID, g.props.deviceID, g.props.driverVersion);
     return b;
 }
-bool shader_exclu(const std::string& hash) {
-    static const std::set<std::string> exclus = [] {   // lu au premier shader (Vulkan initialisé : pilote connu)
-        std::set<std::string> s;
-        std::ifstream f(exclus_path());
-        const std::string moi = pilote_id();
-        bool ce_pilote = false;
-        for (std::string l; std::getline(f, l);) {
-            if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l.empty() || l[0] == '#') continue;
-            if (l.rfind("pilote ", 0) == 0) ce_pilote = l == moi;
-            else if (ce_pilote) s.insert(l);
+struct ListeExclus {
+    std::set<std::string> exclus;       // ni précompilés ni dessinés
+    std::set<std::string> essayes;      // dont ceux déjà essayés sans optimisation (« =nom »)
+    std::set<std::string> sans_optim;   // compilés sans optimisation (« ~nom »)
+};
+ListeExclus lire_exclus(const std::string& moi) {
+    ListeExclus r;
+    std::ifstream f(exclus_path());
+    bool ce_pilote = false;
+    for (std::string l; std::getline(f, l);) {
+        if (!l.empty() && l.back() == '\r') l.pop_back();
+        if (l.empty() || l[0] == '#') continue;
+        if (l.rfind("pilote ", 0) == 0) ce_pilote = l == moi;
+        else if (!ce_pilote) continue;
+        else if (l[0] == '~') r.sans_optim.insert(l.substr(1));
+        else if (l[0] == '=') r.exclus.insert(l.substr(1)), r.essayes.insert(l.substr(1));
+        else r.exclus.insert(l);
+    }
+    return r;
+}
+// RECOMP_PRECOMPILE_SANS_OPTIM=a,b,… (enfant de --precompile) : ces shaders sont essayés sans optimisation, même écartés
+const std::set<std::string>& essais_sans_optim() {
+    static const std::set<std::string> s = [] {
+        std::set<std::string> r;
+        if (const char* e = getenv("RECOMP_PRECOMPILE_SANS_OPTIM")) {
+            std::stringstream ss(e);
+            for (std::string h; std::getline(ss, h, ',');)
+                if (!h.empty()) r.insert(h);
         }
-        if (!s.empty()) HLOG("vk", "%zu shader(s) excluded for this driver (shaders_exclus.txt)", s.size());
-        return s;
+        return r;
     }();
-    return exclus.count(hash) != 0;
+    return s;
+}
+const ListeExclus& exclus_du_pilote() {
+    static const ListeExclus l = [] {   // lu au premier shader (Vulkan initialisé : pilote connu)
+        ListeExclus r = lire_exclus(pilote_id());
+        if (!r.exclus.empty()) HLOG("vk", "%zu shader(s) excluded for this driver (shaders_exclus.txt)", r.exclus.size());
+        if (!r.sans_optim.empty())
+            HLOG("vk", "%zu shader(s) compiled without optimization for this driver (shaders_exclus.txt)", r.sans_optim.size());
+        return r;
+    }();
+    return l;
+}
+bool shader_exclu(const std::string& hash) {
+    if (essais_sans_optim().count(hash)) return false;
+    return exclus_du_pilote().exclus.count(hash) != 0;
+}
+bool shader_sans_optim(const std::string& hash) {
+    return essais_sans_optim().count(hash) != 0 || exclus_du_pilote().sans_optim.count(hash) != 0;
 }
 // --precompile (processus enfant) : « +nom » avant de compiler un shader, « -nom » après. Après un plantage, les shaders
 // ouverts sont ceux qui étaient en cours (un par fil de compilation).
@@ -5388,7 +5439,9 @@ void suivre(char c, const std::string& hash) {
 // quelques dizaines de millisecondes ; sinon (premier lancement sans le launcher), la compilation complète.
 // avance(k, n) : progression, appelée sur ce thread. Rend le nombre de shaders prêts.
 // RECOMP_PRECOMPILE_SEULS=a,b,… : ces shaders seulement (isolement d'un plantage) ; RECOMP_PRECOMPILE_FILS=n : n fils ;
-// RECOMP_PRECOMPILE_PLANTE=nom : plantage simulé sur ce shader (essai de l'isolement).
+// RECOMP_PRECOMPILE_PLANTE=nom : plantage simulé sur ce shader (essai de l'isolement) ;
+// RECOMP_PRECOMPILE_PLANTE_OPTIM=nom : plantage simulé seulement quand ce shader est compilé avec optimisation (essai
+// du réessai sans optimisation, issue n° 35).
 size_t warm_up(const std::function<void(size_t, size_t)>& avance) {
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<ShaderMod*> mods;   // chargés ici : get_shader n'est pas réentrant
@@ -5409,6 +5462,7 @@ size_t warm_up(const std::function<void(size_t, size_t)>& avance) {
             if (!h.empty()) seuls.insert(h);
     }
     const char* plante = getenv("RECOMP_PRECOMPILE_PLANTE");
+    const char* plante_optim = getenv("RECOMP_PRECOMPILE_PLANTE_OPTIM");
     struct Job { ShaderMod* sm; uint64_t key; VkPipeline out; };
     std::vector<Job> jobs;
     for (ShaderMod* sm : mods) {
@@ -5427,14 +5481,16 @@ size_t warm_up(const std::function<void(size_t, size_t)>& avance) {
         for (size_t i; (i = next++) < jobs.size();) {
             Job& j = jobs[i];
             suivre('+', j.sm->hash);
+            const bool simule = (plante && j.sm->hash == plante) ||
+                                (plante_optim && j.sm->hash == plante_optim && !j.sm->sans_optim);
 #ifdef _WIN32
-            if (plante && j.sm->hash == plante) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
+            if (simule) RaiseException(EXCEPTION_ACCESS_VIOLATION, 0, 0, nullptr);
 #else
-            if (plante && j.sm->hash == plante) raise(SIGSEGV);
+            if (simule) raise(SIGSEGV);
 #endif
-            if (j.sm->model == 0) j.out = create_vs_library(j.sm->mod, VK_POLYGON_MODE_FILL, neg_one);
-            else if (j.sm->model == 4) j.out = create_fs_library(j.sm->mod);
-            else j.out = create_compute_pipeline(j.sm->mod);
+            if (j.sm->model == 0) j.out = create_vs_library(j.sm->mod, VK_POLYGON_MODE_FILL, neg_one, j.sm->sans_optim);
+            else if (j.sm->model == 4) j.out = create_fs_library(j.sm->mod, j.sm->sans_optim);
+            else j.out = create_compute_pipeline(j.sm->mod, j.sm->sans_optim);
             suivre('-', j.sm->hash);
             const size_t d = ++done;
             if (rapporte) avance(d, jobs.size());
@@ -5781,8 +5837,9 @@ std::vector<std::string> precompile_en_cours() {
     return ouverts;
 }
 
-// Ajoute `hash` aux shaders écartés de ce pilote (une seule section : celle du pilote actuel)
-void ecarter_shader(const std::string& pilote, const std::string& hash) {
+// Note `hash` pour ce pilote (une seule section : celle du pilote actuel), avec sa marque : '~' compilé sans
+// optimisation, '=' écarté (plante aussi sans optimisation). Une ligne déjà là pour ce shader est remplacée.
+void noter_shader(const std::string& pilote, const std::string& hash, char marque) {
     std::vector<std::string> lignes;
     {
         std::ifstream f(exclus_path());
@@ -5793,9 +5850,13 @@ void ecarter_shader(const std::string& pilote, const std::string& hash) {
     }
     if (std::find(lignes.begin(), lignes.end(), pilote) == lignes.end())
         lignes = {"# shaders qui font planter le compilateur du pilote ci-dessous, ou lui font épuiser la mémoire : ni "
-                  "précompilés ni dessinés",
+                  "précompilés ni dessinés ; « ~nom » : compilés sans optimisation (ils ne le font planter qu'optimisés)",
                   pilote};
-    if (std::find(lignes.begin(), lignes.end(), hash) == lignes.end()) lignes.push_back(hash);
+    lignes.erase(std::remove_if(lignes.begin(), lignes.end(), [&](const std::string& l) {
+                     return l == hash || l == std::string(1, '~') + hash || l == std::string(1, '=') + hash;
+                 }),
+                 lignes.end());
+    lignes.push_back(std::string(1, marque) + hash);
     std::ofstream o(exclus_path(), std::ios::trunc);
     for (auto& l : lignes) o << l << "\n";
 }
@@ -5815,11 +5876,58 @@ int precompile_superviseur() {
     };
     const std::string journal = exe_dir() + "precompile.log", journal_isole = exe_dir() + "precompile_isolement.log";
     std::vector<std::pair<std::string, std::string>> envs;   // compilation (sur un seul fil après un plantage non isolé)
+    // Shader fautif recompilé seul, sans optimisation, dans un enfant : true si le compilateur du pilote ne plante plus
+    // (*manque_r : comme precompile_enfant ; 2 = mémoire du PC presque épuisée)
+    auto passe_sans_optim = [&](const std::string& h, int* manque_r) {
+        std::string pilote3;
+        const DWORD c3 = precompile_enfant({{"RECOMP_PRECOMPILE_SEULS", h}, {"RECOMP_PRECOMPILE_FILS", "1"},
+                                            {"RECOMP_PRECOMPILE_SANS_OPTIM", h}},
+                                           false, journal_isole, pilote3, plafond_precompile(true), manque_r);
+        return !*manque_r && c3 == 0 && precompile_en_cours().empty();
+    };
+    bool conseil_donne = false;   // conseil de mise à jour du pilote, une fois
+    auto conseiller = [&] {
+        if (conseil_donne) return;
+        conseil_donne = true;
+        dire("this graphics driver's shader compiler crashes on the game: updating the graphics driver usually fixes it "
+             "(the shaders set aside are tried again with a new driver)\n");
+    };
+    bool anciens_essayes = false;
     for (int tour = 0; tour < 12; tour++) {
         std::string pilote;
         int manque = 0;
         const DWORD code = precompile_enfant(envs, true, journal, pilote, plafond_precompile(!envs.empty()), &manque);
-        if (!manque && (code == 0 || code == 1)) return (int)code;
+        if (!manque && (code == 0 || code == 1)) {
+            // Shaders écartés par une version précédente (sans marque) : réessayés une fois sans optimisation. Ceux qui
+            // passent sont compilés au tour suivant (pipelines.ok retiré), les autres restent écartés (« =nom »).
+            if (code == 0 && !anciens_essayes && !pilote.empty()) {
+                anciens_essayes = true;
+                const ListeExclus l = lire_exclus(pilote);
+                int repris = 0;
+                for (const std::string& h : l.exclus) {
+                    if (l.essayes.count(h)) continue;
+                    int m3 = 0;
+                    dire("@info shader %s set aside earlier: trying it without optimization\n", h.c_str());
+                    if (passe_sans_optim(h, &m3)) {
+                        noter_shader(pilote, h, '~');
+                        repris++;
+                        dire("shader %s compiled without optimization for this driver (%s): it crashes its compiler "
+                             "otherwise\n", h.c_str(), pilote.c_str());
+                        HLOG("vk", "--precompile: shader %s set aside earlier, now compiled without optimization", h.c_str());
+                    } else if (m3 != 2) {
+                        noter_shader(pilote, h, '=');
+                        dire("shader %s still crashes this driver's compiler without optimization: kept aside\n", h.c_str());
+                        HLOG("vk", "--precompile: shader %s set aside earlier, crashes without optimization too", h.c_str());
+                    }
+                    conseiller();
+                }
+                if (repris) {
+                    DeleteFileA(pipelines_marque().c_str());
+                    continue;
+                }
+            }
+            return (int)code;
+        }
         // plantage du pilote, ou mémoire épuisée par son compilateur : les shaders qui étaient en cours, recompilés un
         // par un, désignent le fautif
         const std::vector<std::string> suspects = precompile_en_cours();
@@ -5852,11 +5960,27 @@ int precompile_superviseur() {
         }
         const std::vector<std::string> fautif = !manque2 && (c2 == 0 || c2 == 1) ? std::vector<std::string>{} : precompile_en_cours();
         if (fautif.size() == 1) {
-            ecarter_shader(pilote, fautif[0]);
-            dire("shader %s excluded for this driver (%s): %s; its draws will be skipped\n", fautif[0].c_str(), pilote.c_str(),
-                 manque2 ? "its compiler needs too much memory" : "it crashes its compiler");
-            HLOG("vk", "--precompile: shader %s excluded for this %s (%s)", fautif[0].c_str(), pilote.c_str(),
-                 manque2 ? "too much memory" : "crash");
+            int m3 = 0;
+            if (passe_sans_optim(fautif[0], &m3)) {   // le compilateur ne plante (ou ne déborde) qu'en optimisant
+                noter_shader(pilote, fautif[0], '~');
+                dire("shader %s compiled without optimization for this driver (%s): %s otherwise\n", fautif[0].c_str(),
+                     pilote.c_str(), manque2 ? "its compiler needs too much memory" : "it crashes its compiler");
+                HLOG("vk", "--precompile: shader %s compiled without optimization for this %s (%s otherwise)",
+                     fautif[0].c_str(), pilote.c_str(), manque2 ? "too much memory" : "crash");
+            } else {
+                if (m3 == 2) {
+                    dire("@erreur not enough free memory to compile the shaders (%.1f GB available): close other programs "
+                         "and try again\n", memoire_validable_libre_go());
+                    return 2;
+                }
+                noter_shader(pilote, fautif[0], '=');
+                dire("shader %s excluded for this driver (%s): %s, even without optimization; its draws will be "
+                     "skipped\n", fautif[0].c_str(), pilote.c_str(),
+                     manque2 ? "its compiler needs too much memory" : "it crashes its compiler");
+                HLOG("vk", "--precompile: shader %s excluded for this %s (%s)", fautif[0].c_str(), pilote.c_str(),
+                     manque2 ? "too much memory" : "crash");
+            }
+            conseiller();
             continue;
         }
         if (envs.empty()) {   // pas reproduit shader par shader : la compilation en parallèle elle-même ?
@@ -7723,6 +7847,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         gp.pColorBlendState = &cbs;
         gp.pDynamicState = &dy;
         gp.layout = g.layout;
+        if ((vs && vs->sans_optim) || (fs && fs->sans_optim)) gp.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
         // bibliothèques précompilées + liaison rapide ; sinon (pas de shader de fragments, GPU sans bibliothèques)
         // pipeline complet, compilé ici une fois (puis gardé dans pipelines.cache)
         const auto t_pipe = std::chrono::steady_clock::now();
@@ -8259,7 +8384,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
         pipe = pit->second;
     } else {   // précompilé d'habitude (warm_up) : shader absent du cache au démarrage
         const auto t_creation = std::chrono::steady_clock::now();
-        pipe = create_compute_pipeline(cs->mod);
+        pipe = create_compute_pipeline(cs->mod, cs->sans_optim);
         lent_au_premier_usage("compute", cs->hash, t_creation);
         if (!pipe) HLOG("vk", "compute pipeline creation failed ('%s')", prog.label.c_str());
         g.cpipelines[(uint64_t)cs->mod] = pipe;

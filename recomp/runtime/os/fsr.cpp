@@ -157,6 +157,13 @@ bool charger() {
         return false;
     }
     g.dll = m;
+    // bibliothèque d'une provenance que le jeu ne connaît pas : sa taille dans le journal, pour reconnaître dans un
+    // rapport de bug quel fichier le joueur a fourni
+    if (FILE* fl = fopen(chemin_so.c_str(), "rb")) {
+        fseek(fl, 0, SEEK_END);
+        HLOG("fsr", "player's FSR 4 library loaded: %s (%ld bytes)", chemin_so.c_str(), ftell(fl));
+        fclose(fl);
+    }
     return true;
 }
 #else

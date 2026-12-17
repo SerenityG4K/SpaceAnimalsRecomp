@@ -26,6 +26,9 @@ Contenu :
   recomp/launcher/sauvegardes.py   copies de secours des sauvegardes avant construction et mise à jour
   recomp/launcher/desinstaller.py  nettoyage et désinstallation (bouton « DÉSINSTALLER » du launcher)
   recomp/launcher/deplacer.py      déplacement de l'installation (page Réglages, « Emplacement du jeu »)
+  recomp/launcher/mods.py          installation d'un mod depuis un zip (page Mods)
+  recomp/launcher/crochets_mods.py crochets des mods installés, ajoutés à la recompilation (preparer.py)
+  recomp/launcher/mods_en_ligne.py SpaceAnimalsMP installé ou mis à jour depuis GitHub (page Mods)
   uninstall.bat                 la même désinstallation sans le launcher (double-clic)
   recomp/launcher/extraits/*.mp4   extraits vidéo du fond du launcher (gameplay de SerenityG4K, fournis à sa demande)
   tools/nup.py, tools/nso.py       lecture de la copie .nup et des exécutables NSO
@@ -77,7 +80,7 @@ Il vous faut :
   - Windows 10 ou 11, 64 bits, processeur avec AVX2, carte graphique Vulkan 1.3 (pilote à jour) ;
   - 32 Go de RAM conseillés ; avant de jouer, fermez les programmes lourds et laissez Windows gérer la taille du
     fichier d'échange (c'est son réglage par défaut) ;
-  - votre copie de Star Fox (Nintendo Switch 2) au format .nup, avec la mise à jour 2.0.0 (v131072) ;
+  - votre copie de Star Fox (Nintendo Switch 2) au format .nup, avec la mise à jour 1.2.0 (v131072) ;
   - environ 6 Go libres pendant la construction ;
   - un dossier dont le chemin n'a que des caractères latins (par exemple C:\\Jeux\\StarFox) : le compilateur
     ne gère pas les autres. Les espaces sont acceptés : dans ce cas, le compilateur est copié une fois dans
@@ -163,7 +166,7 @@ You need:
   - Windows 10 or 11, 64-bit, a processor with AVX2, a Vulkan 1.3 graphics card (up-to-date driver);
   - 32 GB of RAM recommended; before playing, close heavy programs and let Windows manage the page file size
     (its default setting);
-  - your copy of Star Fox (Nintendo Switch 2) in .nup format, with update 2.0.0 (v131072);
+  - your copy of Star Fox (Nintendo Switch 2) in .nup format, with update 1.2.0 (v131072);
   - about 6 GB free during the build;
   - a folder whose path only has Latin characters (for example C:\\Games\\StarFox): the compiler does not handle
     others. Spaces are accepted: in that case the compiler is copied once to C:\\ProgramData\\StarFoxRecomp
@@ -281,6 +284,8 @@ def main():
     if os.path.exists(out):
         sys.exit(f"{out} existe déjà")
     exe = os.path.join(PROJET, "lanceur.exe")   # à la racine du projet depuis la 1.0.1 (construire.py)
+    # SAR_LANCEUR_EXE : un launcher compilé ailleurs (construire.py --out …), quand celui de la racine tourne
+    exe = os.environ.get("SAR_LANCEUR_EXE") or exe
     if not os.path.exists(exe):
         sys.exit("lanceur.exe absent de la racine du projet : python construire.py")
     copier(exe, os.path.join(out, "lanceur.exe"))
@@ -299,7 +304,8 @@ def main():
     for f in os.listdir(os.path.join(RECOMP, "shaders")):
         if f.endswith(".py"):
             copier(os.path.join(RECOMP, "shaders", f), os.path.join(r, "shaders", f))
-    for f in ("preparer.py", "maj.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller.py", "deplacer.py"):
+    for f in ("preparer.py", "maj.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller.py", "deplacer.py", "mods.py",
+              "crochets_mods.py", "mods_en_ligne.py"):
         copier(os.path.join(LANCEUR, f), os.path.join(r, "launcher", f))
     # extraits du fond du launcher : gameplay enregistré par SerenityG4K, distribué à sa demande (1.0.2)
     extraits = sorted(f for f in os.listdir(os.path.join(LANCEUR, "extraits")) if f.startswith("extrait_") and f.endswith(".mp4"))

@@ -5,8 +5,8 @@
 
 Étapes (chacune est sautée si elle est déjà faite pour cette copie ET pour la version actuelle de son code : après une
 mise à jour, seules les étapes dont le code a changé sont refaites) :
-  verifier    la copie est bien Star Fox 2.0.0 (empreintes SHA-256 de l'index du .nup, sans relire les 30 Go)
-  extraire    exécutables du patch 2.0.0 → <racine>/extracted/patch_v131072/exefs (empreintes vérifiées)
+  verifier    la copie est bien Star Fox 1.2.0 (empreintes SHA-256 de l'index du .nup, sans relire les 30 Go)
+  extraire    exécutables du patch 1.2.0 → <racine>/extracted/patch_v131072/exefs (empreintes vérifiées)
   images      images mémoire à plat des modules → <racine>/work/*.bin
   recompiler  code ARM64 → C++ → objets x86-64 (fullbuild.py, ≈ 35 min sur 16 fils ; objets inchangés réutilisés)
   lier        exécutable recomp/build/full/recomp_main.exe (link.py)
@@ -52,10 +52,10 @@ JEU = os.path.join(FULL, "recomp_main" + plateforme.EXE)
 RELAIS_NR = os.path.join(FULL, "sar_nvngx.dll_nr.dll")
 
 TITRE = 0x0400E88025B1A000
-VERSION = 131072                                 # patch 2.0.0
+VERSION = 131072                                 # patch 1.2.0 (« 2.0.0 » avant le 2026-12-05 : issues n° 50 et 99)
 CONTENU = "patch_v131072"
 MODULES = ["main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk"]
-# empreintes SHA-256 (données décompressées) des exécutables du patch 2.0.0, telles que l'index du .nup les donne
+# empreintes SHA-256 (données décompressées) des exécutables du patch 1.2.0, telles que l'index du .nup les donne
 EXEFS = {
     "main": "37466c29a0ce6261656b98670e6977fd7a6cfffe3ba4b411022313d694802716",
     "sdk": "f306d21b0507dce55bd5c8c9a9fa48ffbf11f3cdc246c9fe78079895241546c9",
@@ -72,9 +72,14 @@ DEPENDANCES = {
     "images": (["extraire"], ["tools/nso.py"]),
     "recompiler": (["images"], ["recomp/recomp.py", "recomp/build.py", "recomp/plateforme.py", "recomp/fullbuild.py", "recomp/hooks.txt",
                                 "recomp/lots.txt",
+                                # fonctions accrochées par les mods installés (docs/PLUGIN-ABI.md, crochets_mods.py) :
+                                # un hooks.txt ajouté, changé ou retiré fait recompiler les lots de leurs appelants ;
+                                # sans mod, le motif ne trouve rien et la signature ne change pas
+                                "mods/*/hooks.txt",
                                 "recomp/a64/*.py", "recomp/runtime/*.h"]),
     "lier": (["recompiler"], ["recomp/link.py", "recomp/plateforme.py", "recomp/runtime/*.cpp", "recomp/runtime/os/*.cpp",
                               "recomp/runtime/os/*.h", "recomp/runtime/os/dlss_nr_forwarder.c",
+                              "recomp/runtime/plugin/*.h",   # API des greffons (plugin.cpp)
                               # Dear ImGui (menu en jeu), compilée avec le runtime par link.py
                               "recomp/runtime/third_party/imgui/*.cpp", "recomp/runtime/third_party/imgui/*.h",
                               "recomp/runtime/third_party/imgui/backends/*"]),
@@ -311,10 +316,35 @@ def lancer(cmd, cwd, analyse=None, env=None):
         raise e
 
 
+# Type d'un contenu du .nup : 0 jeu de base, 1 mise à jour. Des copies portent en plus le bit 0x100 (issue n° 115 :
+# 0x101 pour la mise à jour, même titre, même version, mêmes fichiers et empreintes) ; ce bit n'est documenté nulle part
+# (format du programme de dump, sans spécification publique). Seul l'octet bas est donc lu comme le type. Le module nup
+# chargé est corrigé ici plutôt que tools/nup.py ou fullbuild.py (manifeste de la romfs) : ils font partie des signatures
+# des étapes « extraire » et « recompiler », que tous les joueurs referaient pour rien. fullbuild.py, lancé par
+# construction_surveillee, reprend le même module (import nup) déjà corrigé.
+def type_contenu(t):
+    return t & 0xFF
+
+
+def normaliser_nup(nup):
+    if getattr(nup.Nup, "_types_normalises", False):
+        return
+    init = nup.Nup.__init__
+
+    def __init__(self, *a, **k):
+        init(self, *a, **k)
+        for c in self.contents:
+            c["type_brut"] = c["type"]
+            c["type"] = type_contenu(c["type"])
+    nup.Nup.__init__ = __init__
+    nup.Nup._types_normalises = True
+
+
 class Copie:
     def __init__(self, chemin):
         sys.path.insert(0, OUTILS)
         import nup  # noqa: E402
+        normaliser_nup(nup)
         self.chemin = chemin
         try:
             self.n = nup.Nup(chemin)
@@ -324,20 +354,32 @@ class Copie:
         for i, c in enumerate(self.n.contents):
             if c["type"] == 1 and (c["title_id"] & ~0xFFF) == TITRE and c.get("version") == VERSION:
                 self.index = i
+                if c["type_brut"] != c["type"]:
+                    dire(f"game copy: update content of type 0x{c['type_brut']:x}, read as {c['type']} (only the low "
+                         "byte is the content type: issue #115)")
         if self.index is None:
-            titres = ", ".join(f"{c['title_id']:016X} v{c.get('version')}" for c in self.n.contents)
-            raise Echec(f"game copy not recognized: Star Fox (0400E88025B1A000) with update 2.0.0 is required "
+            titres = ", ".join(f"{c['title_id']:016X} v{c.get('version')} type 0x{c['type_brut']:x}"
+                               for c in self.n.contents)
+            raise Echec(f"game copy not recognized: Star Fox (0400E88025B1A000) with update 1.2.0 is required "
                         f"(v131072); found: {titres or 'no content'}")
         self.fichiers = {p: fi for p, fi in self.n.walk(self.index)}
 
     def verifier(self):
+        # Copie tronquée (téléchargement, extraction d'archive ou copie interrompus) : son index est intact, ses
+        # empreintes aussi, mais la fin de data.zip manque. La construction échouait bien plus tard, à la traduction des
+        # shaders, sur une erreur illisible (issue n° 37 : « unpack_from requires a buffer of at least 56 bytes »).
+        reelle = os.path.getsize(self.chemin)
+        attendue = max([self.n.total_size] + [f["offset"] + f["stored"] for f in self.n.files])
+        if reelle < attendue:
+            raise Echec(f"the game copy is incomplete: {reelle / 2**30:.1f} GB instead of {attendue / 2**30:.1f} GB "
+                        "(download, extraction or copy interrupted?): copy or dump it again")
         for m, attendu in EXEFS.items():
             fi = self.fichiers.get(f"exefs/{m}")
             if fi is None:
                 raise Echec(f"exefs/{m} missing from the game copy")
             h = fi["sha256"].hex() if isinstance(fi["sha256"], (bytes, bytearray)) else str(fi["sha256"])
             if h != attendu:
-                raise Echec(f"exefs/{m} does not match version 2.0.0 (modified game copy or other version)")
+                raise Echec(f"exefs/{m} does not match version 1.2.0 (modified game copy or other version)")
         dz = self.fichiers.get("romfs/data.zip")
         if dz is None or dz["compressed"]:
             raise Echec("romfs/data.zip missing from the game copy, or in an unexpected format")
@@ -622,8 +664,17 @@ def compilations_surveillees(fullbuild):
 def construction_surveillee(arguments):
     """« preparer.py --fullbuild <arguments de fullbuild.py> » : fullbuild.py avec les compilations surveillées."""
     sys.path.insert(0, RECOMP)
+    sys.path.insert(0, OUTILS)
+    # (le Python fourni sous Windows, embarqué avec python313._pth, n'ajoute pas le dossier du script : crochets_mods
+    # échouait à l'import chez le joueur le 2026-12-16 ; les processus de fullbuild.py reprennent ce sys.path)
+    sys.path.insert(0, LANCEUR)
+    import nup  # noqa: E402
+    normaliser_nup(nup)   # (manifeste de la romfs écrit par fullbuild.py : type 0x101 lu comme 1, issue n° 115)
     import fullbuild
+    import crochets_mods
     fullbuild.Compilations = compilations_surveillees(fullbuild)
+    # crochets des mods installés (mods/*/hooks.txt) et build/full/<module>/hooks_built.txt, sans changer fullbuild.py
+    crochets_mods.installer(fullbuild)
     if plateforme.LINUX:   # (fullbuild.go_libres ne lit que la mémoire de Windows)
         fullbuild.go_libres = lambda: min(memoire_libre())
     sys.argv = [os.path.join(RECOMP, "fullbuild.py")] + list(arguments)
@@ -832,11 +883,52 @@ def extraire_icone(copie):
         os.remove(chemin_jpg)
 
 
+# Messages de l'éditeur de liens pour un objet illisible : ld de GCC (Windows), ld.lld de zig (Linux)
+OBJET_ABIME = re.compile(r"^\s*(?:.*?(?:ld(?:\.lld)?(?:\.exe)?|error): (?:error: )?)?(.+?\.o)(?:\(.*?\))?: (?:file not recognized|"
+                         r"file truncated|"
+                         r"unknown file type|file is too short|invalid data encountered|malformed object)")
+
+
+def objets_abimes(sortie):
+    """Objets du jeu (dans build/full) que l'éditeur de liens n'a pas pu lire, d'après ses dernières lignes."""
+    full = os.path.normcase(os.path.abspath(FULL)) + os.sep
+    vus = []
+    for l in sortie:
+        m = OBJET_ABIME.match(l)
+        if not m:
+            continue
+        o = os.path.abspath(os.path.join(RECOMP, m.group(1).strip()))
+        if os.path.normcase(o).startswith(full) and os.path.isfile(o) and o not in vus:
+            vus.append(o)
+    return vus
+
+
 def e_lier(copie, a):
     dire("@progres 0.1")
     extraire_icone(copie)
     dire("@progres 0.2")
-    lancer([sys.executable, "-X", "utf8", os.path.join(RECOMP, "link.py")], RECOMP)
+    lien = [sys.executable, "-X", "utf8", os.path.join(RECOMP, "link.py")]
+    try:
+        lancer(lien, RECOMP)
+    except Echec as e:
+        # Objet du jeu abîmé (fichier tronqué : construction interrompue, dossier déplacé pendant une copie…) alors que
+        # l'étape « recompiler » est notée faite : l'édition de liens échouait à chaque construction (issue n° 90,
+        # « main_00101.o: file not recognized »). L'objet et son empreinte sont retirés, la recompilation ne refait que
+        # lui (les autres sont à jour), puis on relie.
+        abimes = objets_abimes(getattr(e, "sortie", []))
+        if not abimes:
+            raise
+        for o in abimes:
+            for f in (o, o + ".key"):
+                try:
+                    os.remove(f)
+                except OSError:
+                    pass
+        dire(f"damaged object file(s) removed, compiled again: {', '.join(os.path.basename(o) for o in abimes)}")
+        dire("@info recompiling damaged files")
+        e_recompiler(copie, a)
+        dire("@info " + "linking")
+        lancer(lien, RECOMP)
     if not os.path.exists(JEU):
         raise Echec("the executable was not produced")
     if not plateforme.LINUX and not os.path.isfile(RELAIS_NR):

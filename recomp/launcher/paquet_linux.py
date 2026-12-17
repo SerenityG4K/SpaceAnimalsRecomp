@@ -290,7 +290,8 @@ def sources(app):
             paquet.copier(os.path.join(RECOMP, "shaders", f), os.path.join(r, "shaders", f))
     # (pas de maj.py ni deplacer.py : l'AppImage se remplace et se déplace d'un bloc ; désinstallation :
     # desinstaller_linux.py, bouton DÉSINSTALLER du launcher)
-    for f in ("preparer.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller_linux.py"):
+    for f in ("preparer.py", "outils.py", "rapport.py", "sauvegardes.py", "desinstaller_linux.py", "mods.py", "crochets_mods.py",
+              "mods_en_ligne.py"):
         paquet.copier(os.path.join(LANCEUR, f), os.path.join(r, "launcher", f))
     for f in ("nup.py", "nso.py"):
         paquet.copier(os.path.join(PROJET, "tools", f), os.path.join(app, "tools", f))
@@ -303,6 +304,13 @@ def sources(app):
 
 def outils(dest, sr, cache):
     import plateforme
+    # archives d'une AppImage précédente (cache) : outils.py les reprend après vérification de leur SHA-256, sans les
+    # retélécharger (≈ 150 Mo à chaque AppImage jusqu'ici ; verifier.py en fait une à chaque vérification)
+    gardees = os.path.join(cache, "archives")
+    if os.path.isdir(gardees):
+        os.makedirs(os.path.join(dest, "_archives"), exist_ok=True)
+        for f in os.listdir(gardees):
+            shutil.copy2(os.path.join(gardees, f), os.path.join(dest, "_archives", f))
     # (avec SDL3 de la racine système : en-têtes et bibliothèque, outils.poser_sdl3)
     subprocess.run([sys.executable, os.path.join(LANCEUR, "outils.py"), "--dest", dest, "--garder-archives",
                     "--sysroot", sr], check=True)

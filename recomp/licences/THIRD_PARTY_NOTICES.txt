@@ -206,6 +206,12 @@ recomp/runtime/os/menu.cpp, menu_ui.h and menu_vk.cpp (the in-game menu) are ada
 MagicBeanDev (https://git.magicbean.dev/MagicBeanDev/Longshot: gpu/vk/vk_menu.cpp, vk_ui.h, vk_imgui.cpp), GNU GPL v3,
 the same license as SpaceAnimalsRecomp.
 
+recomp/runtime/plugin/sar_plugin.h and sar_ui.h (the API of native plugins): modeled on mkw-recomp's
+runtime/plugin/mkw_plugin.h (version 7) and mkw_ui.h by Adrià and contributors
+(https://github.com/adriadam10/mkw-recomp), whose names, shapes and rules they keep so that a mod written for mkw-recomp
+ports by renaming; sar_ui.h is mkw_ui.h with the names spelled Sar instead of Mkw. MIT license, Copyright (c) 2026 Adrià
+(mkw-recomp-LICENSE.txt); the changes for SpaceAnimalsRecomp are under the GNU GPL v3, like the rest of its source code.
+
 recomp/launcher/third_party/pl_mpeg.h: PL_MPEG by Dominic Szablewski (https://github.com/phoboslab/pl_mpeg),
 unmodified, MIT license (notice at the top of the file). Only the Linux launcher uses it, to decode its background
 clips (recomp/launcher/video.cpp).

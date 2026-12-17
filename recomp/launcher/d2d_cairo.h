@@ -698,6 +698,23 @@ public:
         cairo_paint(cr);
         cairo_restore(cr);
     }
+    // l'image entière étirée dans r (les images des mods, greffons.h) ; source partielle non prise en charge
+    void DrawBitmap(ID2D1Bitmap* b, const D2D1_RECT_F& r, float opacite = 1.f,
+                    D2D1_BITMAP_INTERPOLATION_MODE mode = D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, const D2D1_RECT_F* = nullptr) {
+        if (!b || !b->s) return;
+        const int w = cairo_image_surface_get_width(b->s), h = cairo_image_surface_get_height(b->s);
+        if (w <= 0 || h <= 0 || r.right <= r.left || r.bottom <= r.top) return;
+        cairo_save(cr);
+        cairo_rectangle(cr, r.left, r.top, r.right - r.left, r.bottom - r.top);
+        cairo_clip(cr);
+        cairo_translate(cr, r.left, r.top);
+        cairo_scale(cr, (r.right - r.left) / w, (r.bottom - r.top) / h);
+        cairo_set_source_surface(cr, b->s, 0, 0);
+        cairo_pattern_set_filter(cairo_get_source(cr),
+                                 mode == D2D1_BITMAP_INTERPOLATION_MODE_LINEAR ? CAIRO_FILTER_BILINEAR : CAIRO_FILTER_NEAREST);
+        cairo_paint_with_alpha(cr, opacite);
+        cairo_restore(cr);
+    }
     void PushLayer(const D2D1_LAYER_PARAMETERS1* p, void*) {
         cairo_save(cr);
         if (p->geometricMask) {

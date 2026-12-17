@@ -163,7 +163,9 @@ std::shared_ptr<Service> make_application_functions() {
         case 22: case 30: case 31: case 32: case 33: case 60: case 67: case 90: case 100:
         case 101: case 102: case 124: case 131: case 170:
             return true;
-        case 23: { char v[16] = "2.0.0"; r.push(v); return true; }   // GetDisplayVersion
+        // GetDisplayVersion : celle de la mise à jour v131072 sur la console, « 1.2.0 » (« 2.0.0 » jusqu'à la 1.2.0
+        // du recomp, qui était notre propre lecture du numéro interne ; issues n° 50 et 99)
+        case 23: { char v[16] = "1.2.0"; r.push(v); return true; }
         case 25: r.push<uint64_t>(0); return true;             // ExtendSaveData
         case 26: r.push<int64_t>(0x10000000); r.push<int64_t>(0x10000000); return true;
         case 28: r.push<int64_t>(0x10000000); r.push<int64_t>(0x10000000); return true;

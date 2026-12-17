@@ -18,5 +18,7 @@ maj/
 dist/
 # racine système de construction Linux (docs/LINUX.md : sysroot_linux.py build/sysroot)
 /build/
+# rapports de verifier.py (privés : chemins de la machine)
+recomp/verif/rapports/
 __pycache__/
 *.pyc

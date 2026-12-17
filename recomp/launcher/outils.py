@@ -349,7 +349,7 @@ def poser_sdl3(dest, sr):
     lib = next((os.path.realpath(p) for p in (os.path.join(sr, d, "libSDL3.so.0") for d in
                 ("usr/local/lib", "usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu")) if os.path.exists(p)), None)
     if not os.path.isdir(inc) or not lib:
-        sys.exit(f"SDL3 absente de {sr} (en-têtes usr/local/include/SDL3, libSDL3.so.0) : voir sysroot_linux.py")
+        sys.exit(f"SDL3 missing from {sr} (headers usr/local/include/SDL3, libSDL3.so.0): see sysroot_linux.py")
     sdl = os.path.join(dest, "sdl3")
     shutil.rmtree(sdl, ignore_errors=True)
     shutil.copytree(inc, os.path.join(sdl, "include", "SDL3"))
@@ -447,7 +447,9 @@ def main():
                         f"  licence : {o['licence']}\n  version actuelle, installée par « outils.py --niveau » :\n")
             f.write(f"{o['nom']} {o['version']}\n  source : {o['url']}\n  SHA-256 : {o['sha256']}\n  licence : {o['licence']}\n\n")
         if sdl3:
-            f.write("sdl3 : SDL 3 de la racine système de construction (Steam Runtime « sniper », sysroot_linux.py)\n"
+            f.write("sdl3 3.4.18 : compilée depuis ses sources par sysroot_linux.py, contre la racine système de\n"
+                    "  construction (Steam Runtime « sniper »)\n"
+                    "  source : https://github.com/libsdl-org/SDL/releases/download/release-3.4.18/SDL3-3.4.18.tar.gz\n"
                     "  licence : zlib\n\n")
     if not a.garder_archives:
         shutil.rmtree(archives, ignore_errors=True)

@@ -1391,7 +1391,8 @@ Command (SerenityG4K), in black and neon green. It builds the game on the player
   editable from the launcher" below).
 - **Build**: `launcher/preparer.py`, run at low priority inside a job object (the whole process
   tree is stopped on "Cancel" or on closing). Steps:
-  1. check the game dump (version 2.0.0, by the SHA-256 hashes in the `.nup` index, without re-reading 30 GB);
+  1. check the game dump (update 1.2.0, number v131072, by the SHA-256 hashes in the `.nup` index, without
+     re-reading 30 GB; file size compared with its header);
   2. extract the executables;
   3. prepare the module images;
   4. recompile (`fullbuild.py`);
@@ -4252,3 +4253,281 @@ version is described in `docs/LINUX.md`. PR #52 (HDR, ultrawide) is not part of 
   without it (the "fps" lines of the log are enough).
 - **Not tested**: the menu seen on screen with these adaptations, a controller (menu, launcher, questions), mouse
   mode with the menu open, the menu on Linux with a keyboard or a controller, the installed .deb, an AMD card, Wayland.
+
+## After 1.2.0: fixes for issues #35, #37, #90, #50 and #99 (prepared on 2026-12-05; not published)
+
+On the user's go-ahead, after the analysis of the players' bugs of 2026-12-05. Nothing was tested in game.
+
+- **A shader that crashes the driver's compiler is tried again without optimization (issue #35).** Both players with
+  "silver" colours in the first mission (RTX 5070 Ti and RTX 5090, NVIDIA driver 617.42) had the same shader set
+  aside, `d95d3a34b48813e1`: a compute shader that writes a 3D image, most likely the level's colour table. Set aside,
+  its dispatches were skipped. Driver 621.01 compiles it without crashing. Now (`vk_render.cpp`,
+  `precompile_superviseur`), an isolated faulty shader is first compiled again on its own, still in a child process,
+  with `VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT`: if the compiler no longer crashes, the shader is kept and written
+  as `~name` in `shaders_exclus.txt`; the game then always compiles it that way (libraries, linked or full pipeline,
+  compute pipeline: without the flag on the linked pipeline, the NVIDIA driver would recompile it optimized in the
+  background, during play). If it still crashes, it is set aside as before, written as `=name`. Shaders set aside by
+  an earlier version (line without a mark) are tried again that way once, at the next precompilation, without the
+  player having to update the driver. The build log (shown in the launcher) then advises a driver update. Test of the
+  path: `RECOMP_PRECOMPILE_PLANTE_OPTIM=name` simulates a crash only in an optimized compilation (`precompile` step of
+  the quick check). Not verified: that NVIDIA 617.42's compiler really passes without optimization (not this driver
+  here); if it does not, nothing is worse than before.
+- **A truncated game dump is refused at once (issue #37).** A dump whose end is missing (download, extraction or copy
+  interrupted) has an intact index: it was recognized, then the shader translation failed with an unreadable error
+  ("unpack_from requires a buffer of at least 56 bytes"). `Copie.verifier` (preparer.py) compares the file size with
+  its header and with the end of its files; the launcher compares it with the header (`verifier_copie`) and shows
+  "Incomplete copy: X GB instead of Y GB". On the user's dump, the header gives exactly the file size
+  (30,154,859,302 bytes).
+- **A damaged game object is repaired on its own (issue #90).** "main_00101.o: file not recognized": a truncated
+  object (the player had moved the folder between two builds) while the "recompiler" step was recorded as done; the
+  link failed at every build. `e_lier` (preparer.py) recognizes those messages (GCC's ld, zig's ld.lld), removes the
+  object and its hash (only inside `build/full`), runs the recompilation again, which only redoes that object, then
+  links. The recognition was tested on ld and ld.lld lines; the full repair was not run (it would relink the game of
+  the development tree).
+- **Update number: 1.2.0, no longer "2.0.0" (issues #50 and #99).** "2.0.0" was our own reading of the internal number
+  v131072; the console and Nintendo call it 1.2.0 (released on 2026-09-29). Players were looking for a 2.0.0 version
+  that does not exist. Fixed in the launcher (`textes.cpp`, `verifier_copie`), preparer.py's messages, the package's
+  readme (`paquet.py`) and the version the runtime gives the game (`GetDisplayVersion`, svc_am.cpp). The `.nup` does
+  not contain `control.nacp`: the displayed version could not be read from the dump. `shaders/romfs_shaders.py` keeps
+  "2.0.0" in a comment: changing it would make every player translate the shaders again.
+- **What the update will redo for players**: the "lier" step (runtime changed), then the shader precompilation
+  (executable changed); nothing to recompile or translate again. preparer.py is not part of any step's signature.
+- **Verified on 2026-12-05 (full quick check, 8 min)**: every step passes; `precompile` tries four cases (always
+  crashing: shader set aside, 2,387 shaders; no crash: 2,388; crash only when optimized: shader kept without
+  optimization; old line without a mark: tried again and kept); test launcher 31/31. The tree's `lanceur.exe` was
+  rebuilt (the old one is kept in the shared notes). Not verified: the Linux build (test machine unreachable), and
+  nothing in game.
+
+## After 1.2.0: eight PRs integrated, DLSS models J and L (2026-12-05; not published)
+
+The user's decision (issues session): merge everything that is ready, players will open issues if something breaks,
+to be watched; also add DLSS models J and L, with a description for each model.
+
+- **PRs integrated into the tree** (merged in a separate clone on top of 1.2.0 plus the fixes of the previous section,
+  then copied in): 86 (windowed imports on Linux even without memory_saver, issue #67), 80 (144 and 165 fps), 91
+  (input recorder `RECOMP_INPUT_RECORD`), 93 (bug report masking on Linux), 84 (SDL3 for a Linux development tree), 92
+  (Linux-aware verifier.py), 78 (FSR 4 on Linux with a player-supplied library), 87 (fast memcmp on Linux, a frame
+  counted once in `nvn_gpu.cpp`, every platform). Not integrated: 85, 79, 95 (to be fixed by their authors).
+- **Touch-ups**: 84, English error message and an exact SDL3 readme line (built from libsdl.org sources); 92, version
+  matched as a whole word (`version_dans`) and SDL3 also looked for in `lib/x86_64-linux-gnu`; 78, `fsr4_library` read
+  whole by the game (a path may contain ";" or "#"), key written by the launcher only when a file is chosen, size of
+  the player's library in the log. 92/84 conflict resolved (`paquet_linux.py`: cached archives reused, then
+  `outils.py --sysroot`).
+- **DLSS models J and L** next to K and M, in the launcher and the in-game menu, each with its description (NVIDIA's
+  DLSS 310 SDK guide, Unity's documentation): J, DLSS 4, a variant of K, slightly less ghosting and slightly more
+  flickering; K, DLSS 4, recommended, the cheapest, still the default; L, DLSS 4.5, the sharpest and costliest, meant
+  for Ultra Performance; M, DLSS 4.5, nearly as sharp, cheaper, meant for Performance. L and M are heavy on RTX 20 and
+  30 cards (no FP8). recomp.ini: `dlss_model = dlss4` (K), `dlss4_j` (J), `dlss45` (M), `dlss45_l` (L); an older game
+  or launcher reads J and L as K. The NGX preset was already chosen by letter (`dlss.cpp`, J = 10 to M = 13).
+- **Verified**: Windows dry compilation of the whole runtime and launcher (no error; two more `%zu` warnings, harmless);
+  quick check steps python, launcher (compiled; display not tried: the user's launcher was open), rapport, depot,
+  paquet. **Not verified yet**: the steps that link or run the game (runtime, precompile, deplace…), `lanceur.exe` to
+  rebuild (blocked while the launcher is open), the Graphics page seen on screen, the Linux build, and nothing in game
+  (neither J nor L tried).
+
+## Online Battle no longer hangs on "Signing in" (2026-12-07)
+
+- *Symptom.* Battle Mode › Online Battle showed "Signing in" forever; the game had to be closed.
+- *Cause.* The nifm network request is never accepted (correct: offline). The SDK then asks which console applet
+  would fix the connection (`nifm:IRequest` 21, GetAppletInfo), and waits on am's "library applet launchable" event
+  before launching it. That applet does not exist here and the event is never signaled.
+- *Fix* (svc_account.cpp). 21 fails with "no connection" (2-110-300): the SDK hands that result to the game, which
+  drops back to the Battle Mode menu. Submit / SubmitAndWait (4/6) now also signal the request's two events, as a
+  request that has finished. The first use of each nifm command is logged under `[nifm]`.
+- *Checked in game.* Online Battle → back to the Battle Mode menu at once; the menu still responds; Local Battle
+  is not affected (no network call). If online play is added one day, only these answers change.
+
+## 5.1 surround sound (issue #28)
+
+Setting as in the Mario Kart World recomp (`AUDIO_CHANNELS = auto | 2 | 6`): `audio_channels = auto | 2 | 6`, default
+auto; `RECOMP_AUDIO_CHANNELS` overrides it for tests. `audio_out::canaux()` decides once: auto is 6 when the default
+output device's mix format has 6 channels or more (WASAPI `GetMixFormat`; SDL on Linux). The game is told that count
+(`GetActiveAudioDeviceChannelCountForOutput`) and opens a 6-channel stream, FL FR FC LFE BL BR, passed through as is:
+the stream buffers and the mixer have the output's channel count, a stereo stream goes to the two front speakers.
+WASAPI gets the device's own 5.1 mask (back 0x3F or side 0x60F, the same slots in the frame), 0x3F otherwise, with
+AUTOCONVERTPCM converting when needed. `RECOMP_AUDIO_WAV` records the output's channel count.
+
+Checked on Windows 11:
+- 2-channel device (MOTU M, auto): stereo, the game opens a stereo stream, as before.
+- 5.1 forced on that device, mix recorded: the title music has its own back channels (RMS 0.0068 against 0.012 in
+  front), centre and LFE silent there; Windows folds it to stereo.
+- 5.1 receiver over HDMI (QBQ90S, NVIDIA HDMI audio, auto): "the default output device has 6 channel(s)", mask 0x60F,
+  the game opens a 6-channel stream.
+
+Launcher › Settings › Audio output and F1 › Game › Audio output, at the next launch.
+
+## After 1.2.0: PRs 109 and 106 merged (2026-12-16; not published)
+
+- On the user's "yes" (issues session), PRs 109 (Online Battle, Liam-Newell, `efe2f1a`) and 106 (5.1 sound,
+  Liam-Newell, `815d4ef`) are merged as they are; their sections are just above. Only conflict: the launcher's zones
+  (`lanceur.h`), both sides kept. The 5.1 line of the public README's table goes to `recomp/depot` (issues session).
+- For players: the "lier" step only (runtime/os), and the new `lanceur.exe` (launcher sources).
+- Probably wrong comment in 109 (from memory of switchbrew): command 6 of `nifm:IRequest` is SetRequirementPreset,
+  not SubmitAndWait. Same outcome for the game; left as is.
+- **Verified**: dry compile on Windows (no error, no new warning), runtime compiled on Linux in WSL except
+  `audio_out.cpp`, `input.cpp`, `present.cpp` (no SDL3 there); `lanceur.exe` rebuilt; quick check: all passed except
+  "versions" (the CHANGELOG starts with "Next version", expected before a release). **Not verified**: nothing in game
+  (neither Online Battle nor the sound in stereo or 5.1), 106 on Linux, the launcher seen on screen.
+
+## Native mods: anarqz's PRs 107, 110, 111 and 116, reworked (2026-12-16; not merged)
+
+- The user said yes to the stack on 2026-12-16 ("it is the base of a community project"): four PRs by anarqz
+  (InfinityMP), squashed into one commit each. 107: the plugin API (`runtime/plugin/sar_plugin.h`,
+  `runtime/os/plugin.cpp`, `PLUGIN-ABI.md`). 110: the "ui" extension (`sar_ui.h`), the Mods tab of F1. 111: the
+  launcher's MODS page (`launcher/mods.py`). 116: the mods' UI on the start screen (`launcher/greffons.cpp`,
+  `runtime/os/ui_coeur.cpp`). A plugin is native code, with no signature or check: players must not install just
+  anything (the user's choice). The runtime opens no network; online play is the SpaceAnimalsMP mod, apart.
+- Rework:
+  - `fullbuild.py` unchanged, so that players without mods do not redo "recompile": the mods' `hooks.txt` go through
+    `preparer.py --fullbuild`, which calls `launcher/crochets_mods.py`. It replaces `hooked_addrs` in the main
+    process and, through the process pool's initializer (`_init`, "spawn"), in the child processes; the main process
+    writes `build/full/<module>/hooks_built.txt`. Hidden folders (`.installation-*`) are skipped, as in the
+    signature; `RECOMP_MODS_DIR` is only for the game's loading.
+  - Honest docs and header: every library of an enabled mod is loaded (its `DllMain` runs) and stays loaded, even
+    when its plugin declines.
+  - License: `sar_plugin.h` and `sar_ui.h` follow mkw-recomp's headers (MIT, Adrià): `licences/mkw-recomp-LICENSE.txt`
+    and section 7 of `THIRD_PARTY_NOTICES.txt`.
+  - Layout in the tree: `recomp/PLUGIN-ABI.md` (public: `docs/PLUGIN-ABI.md`) and `recomp/plugin_exemples/*.c`
+    (public: `tools/plugin/`), exported by `depot.py`. Packages: `mods.py` and `crochets_mods.py`.
+  - Linux: SDL's text input is on only while a mod's text line is edited (game: `menu::saisie_texte`, `present.cpp`;
+    launcher: `plat_saisie_texte`), no longer from the window's creation.
+  - Launcher: `RECOMP_NO_MODS` honoured. Loading is noted (`mods_lanceur_en_cours.txt`, next to `lanceur.ini`): a
+    library that froze or stopped the launcher is set aside (`mods_lanceur_ecartes.txt`) until it changes (size,
+    date), with a notice; the game still loads it. A mod's settings are re-read before each write and after each game
+    (the F1 menu writes them too).
+  - `mods.py`: damaged, encrypted or unknown-compression archives → a message, nothing left behind; names Windows
+    refuses (`:`, CON, NUL..., trailing dot or space); a last check of the path; an installed mod is replaced only if
+    the player wants (`@deja`, then `--remplacer`).
+- Left as is, to decide: a mod's "required" welcome step blocks PLAY; a slow mod freezes frames (the guard only
+  catches faults); every installed mod's hooks are built in, even when disabled; which licenses plugins may use.
+- **Verified**: dry compile on Windows (no error, only `%zu` warnings); runtime compiled on Linux in WSL except
+  `audio_out.cpp`, `input.cpp`, `present.cpp` (no SDL3 there); step signatures without mods: only "lier" changes,
+  with a mod that has hooks "recompile" too; `crochets_mods.py` with a fake `fullbuild.py` and real child processes;
+  `mods.py` on 15 crafted archives (the original `mods.py` fails 13); launcher built and run with a mod that freezes
+  while loading: frozen, then set aside with the notice, then loaded again once the library changes. **Not
+  verified**: nothing in game, no real mod (SpaceAnimalsMP not downloaded), the launcher and `present.cpp` on Linux,
+  the "replace" question on screen, settings re-read after a game.
+
+## Logs and bug report with mods (2026-12-16; not published)
+
+- The user's request, right after the plugin stack was merged: "the logs will have to support mods too".
+- Game (`plugin.cpp`): every `recomp_run.log` without mods says "no mod enabled"; with mods, one line per enabled mod
+  (name and version from `mod.json`, the libraries in `plugin/` and their size, the lines of `hooks.txt`), then the
+  loader's summary. What a plugin writes (`api->log`) was already there, under `[mod] [<mod>]`.
+- Crash (`host_main.cpp`, `host_frame`): the file of the module at fault, without its path (`recomp_main.exe`, a
+  mod's DLL...), instead of "image". A fault in a mod's code shows in the call stack.
+- Launcher (`lanceur.cpp`, `mods_lister`): `lanceur.log` notes the installed mods (version, enabled, plugin, hooks)
+  when the list changes; nothing while no mod is installed.
+- Bug report (`rapport.py`): a "Mods" section in report.txt (installed mods, enabled or not, libraries, hooks, mods
+  enabled but missing, libraries set aside by the launcher, the last game's summary), and each mod's `mod.json` and
+  `hooks.txt` attached under `mods/`. Never `mod-settings` or `mod-data`: an online mod may keep an account there.
+- **Verified**: dry compile; a report made on a fake install with two mods (section, attached files, no mod setting
+  in the zip); quick check. **Not verified**: a real crash in a mod's DLL, the log of a real game with mods.
+
+## Issue #115: update of type 0x101 in the game copy (2026-12-16; not published)
+
+- A player has a valid copy (same title, v131072, same files) whose update has type 0x101 instead of 1 in the .nup's
+  index: 1.2.0 refused it ("Copy not recognized"). Bit 0x100 is documented nowhere (the dump tool's format has no
+  public specification; nothing online): probably a flag of that tool. Only the low byte is now read as the content
+  type (0 base game, 1 update).
+- `preparer.py`: `type_contenu`, and `normaliser_nup` fixes the loaded `nup` module (the raw type stays in `type_brut`,
+  quoted in the log and in the refusal message). `fullbuild.py`, run by `preparer.py --fullbuild`, reuses the same
+  module for the romfs manifest. `tools/nup.py` and `fullbuild.py` are unchanged: they are in the signatures of
+  "extraire" and "recompiler", which every player would have redone. `romfs_shaders.py` ("patch" label for any
+  non-zero type) and the extraction (index chosen by `preparer.py`) follow unchanged. Launcher: `verifier_copie`
+  also reads the low byte.
+- The checks stay: title, version v131072, SHA-256 of the files, size of the copy.
+- **Verified**: fake .nup (header and index only): types 1 and 0x101 accepted, 2 and 0x102 refused, the module seen by
+  `fullbuild.py` reads 1. **Not verified**: with the copy of the issue's player (not here).
+
+## SpaceAnimalsMP in the launcher (2026-12-16; not published)
+
+- The user's request: "I want his mod integrated into the launcher so that we can download and install it easily, and
+  update it". SpaceAnimalsMP: online play, a community mod by anarqz (InfinityMP), GPL-3.0, id `starfoxmp`, releases
+  on github.com/InfinityMP/SpaceAnimalsMP (zip and SHA256SUMS, unsigned).
+- MODS page: a "SpaceAnimalsMP: online play" card on top, always shown, with INSTALL, then UPDATE and the installed
+  version. Nothing automatic: a click asks GitHub (`launcher/mods_en_ligne.py verifier`); the player sees the version,
+  size, date and a warning (third-party mod, unsigned native code, its author's servers) before any download; "up to
+  date" otherwise. Then as for a zip chosen by hand: enabling offered, a rebuild offered if its `hooks.txt` changed.
+- `mods_en_ligne.py`: fixed https addresses (GitHub's API, the release's files); a redirect is followed only to
+  github.com or *.githubusercontent.com, refused before connecting otherwise; size capped at 64 MB; the archive must
+  match its SHA256SUMS line and the hash GitHub computed (digest); it must hold the `starfoxmp` mod; the version
+  installed is the one the player saw. Installed by `mods.py` (safe paths, staging folder, nothing written on
+  failure). Offline, or when GitHub limits requests without an account (60 per hour), a message says so (with the
+  wait) and nothing changes.
+- Update: `mods.py installer(..., garder_fichiers=True)` carries over the files the mod wrote in its folder that the
+  new version does not bring (`starfoxmp.log`, `lobby-ca.pem`...), never `plugin/`, `mod.json`, `hooks.txt`, libraries
+  or programs. Its settings (`mod-settings/starfoxmp.ini`: account, PIN) are elsewhere and never touched. Its own
+  updater (F1 › Update) stays usable; the launcher refuses while the game runs.
+- For players: a new launcher only (no game step). Packages: `mods_en_ligne.py`. Tests:
+  `SAR_MODS_EN_LIGNE_ESSAI=http://127.0.0.1:<port>`; `LANCEUR_PAGE=mods` opens the page.
+- **Verified**: against a fake release served locally (17 checks: install, an update that keeps the mod's files
+  without carrying old code, up to date, outdated version, wrong or missing SHA256SUMS and digest, refused redirect,
+  another mod, GitHub's limit, offline); screenshots of the MODS page without and with the mod. **Not verified**: the
+  real release (never downloaded: third-party native code), the click in the launcher all the way, the mod in game,
+  Linux.
+
+## Version 1.3.0; the update's redirects checked (2026-12-16; not published)
+
+- Number 1.3.0 (`recomp/VERSION`, `lanceur.h`, `lanceur.rc`), confirmed by the user. Content: native mods and logs
+  that know about them, SpaceAnimalsMP from the launcher, PRs 109 and 106, issue #115, and the fixes and PRs of
+  2026-12-05. Without the macOS port (PR 124, dropped by the user). From 1.2.0, players only redo the "lier" step
+  (quick check, maj step).
+- `maj.py` (the user's request: "Yes, harden it"): like `mods_en_ligne.py`, only https to api.github.com, github.com
+  and *.githubusercontent.com; a redirect elsewhere is refused before any connection (`Redirections`, installed as
+  `urllib`'s opener, so that `verifier.py` can still replace `urllib.request.urlopen` with a fake release), and the
+  final address is checked. The SHA-256 hash is still checked as before. Installed players move to 1.3.0 with their
+  current `maj.py` (the release's format is unchanged); the new one is used from the next version on. Tests:
+  `SAR_MAJ_ESSAI=http://127.0.0.1:<port>`.
+- **Verified**: fake local release (direct download, accepted redirect, redirect to another address refused without
+  connecting, an address outside GitHub refused) and GitHub's real addresses judged without network (12 checks); quick
+  check. **Not verified**: a real update from GitHub with this `maj.py` (the first one will be the one after 1.3.0).
+
+## Rebuilding with a mod and the provided Python; online test (2026-12-16; not published)
+
+- Defect found by the user in 1.3.0 before its release: with a mod that has a `hooks.txt` (SpaceAnimalsMP),
+  "Rebuild" failed at once (`ModuleNotFoundError: No module named 'crochets_mods'`). The Python provided on Windows is
+  embedded (`python313._pth`) and does not add the script's folder to `sys.path`; my tests ran with another Python.
+  Fix: `preparer.py` adds `recomp/launcher` to `sys.path` before importing `crochets_mods` (the processes of
+  `fullbuild.py` take this `sys.path` over). The four files of 1.3.0 were rebuilt with it. Verified with the provided
+  Python, from the tree and from `windows.zip`.
+- Online test, driven in the launcher like a player: SpaceAnimalsMP 0.3.4 installed from GitHub (INSTALL), enabled,
+  game rebuilt (about 15 min: all of `main`'s C++ is generated again, the mod's hooks in `hooks_built.txt`), game
+  started, no "rebuild with the mod's hooks.txt" left in the log. A test gamertag created on the Infinity server (the
+  server gives the PIN). **Not played online**: the server asks to tie the gamertag to a Discord account (18+, an
+  account older than 7 days, a member of their Discord) and to accept its policy; that is the user's to do.
+
+## Version 1.3.1: rebuilding on Windows (2026-12-16; to be published)
+
+- 1.3.0 was already published (about 6:20) when the `crochets_mods` defect was found: on Windows, every recompilation
+  fails in it (a fresh install, a mod that has a `hooks.txt`); the update from 1.2.0 ("lier" only) and Linux are not
+  affected. The user: "publish the fix as 1.3.1".
+- 1.3.1 = 1.3.0 + the `preparer.py` fix. Number in `VERSION`, `lanceur.h`, `lanceur.rc`. From 1.3.0, nothing to
+  rebuild (quick check, maj step).
+- Quick check, paquet step: the package's Python runs `preparer.py --fullbuild --help` (all of the recompilation's
+  imports); this is what was missing to see the defect.
+- `SAR_LANCEUR_EXE` (`paquet.py`, `verifier.py`): a launcher compiled elsewhere (`construire.py --out …`) when the one
+  at the root is running and cannot be replaced. 1.3.1 was made this way (`recomp/out/lanceur-1.3.1`); the root
+  `lanceur.exe` is to be replaced once the user's launcher is closed.
+- Files in `recomp/out/release-1.3.1`; `recomp/out/release-1.3.0-corrige-non-publie` does not match GitHub's 1.3.0
+  (files rebuilt before learning it was published).
+
+## The launcher in six languages; modding guide (2026-12-16; not published)
+
+- The user's request: "Also add other languages to the launcher, like Spanish, German, Portuguese, etc.". The
+  launcher speaks French, English, Spanish, German, Italian and Brazilian Portuguese. At the top right, the
+  language's code and a chevron open a language menu (Esc, B or a click elsewhere close it). On the first start,
+  Windows' language (or `LANG` on Linux); then the chosen one (`langue` in `lanceur.ini`: fr, en, es, de, it, pt-BR).
+  Mods get this code (`sar_ui.h` catalogs), no longer only fr or en.
+- Texts written in the code (copy not found, quitting during a task, controller button names, the notice about a mod
+  set aside) moved to `textes.cpp`. Translations are in `textes_langues.cpp`, same keys in the same place; a missing
+  key shows in English. `langues.py` lists missing keys and refuses a translation whose format specifiers or `\n`
+  differ from the English (quick check, launcher step).
+- Translations made by four agents from the French and the English (294 texts each), then checked on screen:
+  `LANCEUR_DEBORDEMENTS` writes to `lanceur.log` every text wider than its space (fixed-width boxes, buttons, settings
+  labels); `LANCEUR_LANGUE` and `LANCEUR_PAGE=langues` for captures. Every page in all six languages: no overflow
+  after fixes (mostly German; two French lines that already overflowed were shortened). The language menu used with
+  the mouse and the keyboard on a test launcher; the Linux launcher built and captured on the Linux machine. **Not
+  verified**: the controller in the language menu; a review by native speakers.
+- Modding guide: `recomp/MODDING.md`, exported as `docs/MODDING.md` (`depot.py`), written by an agent from the code
+  (its examples compiled with the tools' GCC 16.2 and Clang 23; the Linux and zig commands not tried).

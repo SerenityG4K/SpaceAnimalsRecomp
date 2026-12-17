@@ -7,6 +7,9 @@ Crée <racine>/SpaceAnimalsRecomp-bug-report.zip :
   report.txt   version, Windows, processeur, mémoire, GPU et pilote, disque, dossier d'installation, état de la
                construction, réglages, liste des journaux joints
   logs/…       journaux de la construction, des shaders, du jeu, de la mise à jour et du launcher
+  mods/…       mod.json et hooks.txt de chaque mod installé (report.txt : leur liste, activés ou non, leurs
+               bibliothèques) ; jamais leurs réglages ni leurs données (mod-settings, mod-data : un mod de jeu en
+               ligne peut y garder un compte)
 
 Rien du jeu n'y entre (ni la copie, ni le code généré, ni les shaders, ni la sauvegarde) : seulement des journaux texte.
 Les chemins sont anonymisés : le chemin de la copie du jeu devient <copy> (celui de lanceur.ini, de RECOMP_NUP, et tout
@@ -459,6 +462,76 @@ def linux():
             f"swap {mem.get('SwapTotal', 0) / go:.1f} GB")
 
 
+def dossier_mods():
+    return os.environ.get("RECOMP_MODS_DIR") or os.path.join(RACINE, "mods")   # (comme le launcher et le jeu)
+
+
+def mods_actives():
+    """Ligne « mods = » de recomp.ini (la dernière l'emporte, comme dans le jeu)."""
+    actifs = []
+    try:
+        for ligne in open(os.path.join(FULL, "recomp.ini"), encoding="utf-8-sig", errors="replace"):
+            cle, _, val = ligne.partition("=")
+            if _ and cle.strip() == "mods" and not ligne.lstrip().startswith((";", "#")):
+                actifs = [m.strip() for m in val.split(",") if m.strip()]
+    except OSError:
+        pass
+    return actifs
+
+
+def mods():
+    """(lignes de report.txt, fichiers à joindre) : les mods installés, ce qu'ils apportent, et ce que le launcher et le
+    dernier jeu en ont dit."""
+    import json
+    d = dossier_mods()
+    actifs = mods_actives()
+    lignes, joints = [], []
+    noms = sorted(n for n in os.listdir(d) if not n.startswith(".") and os.path.isdir(os.path.join(d, n))) \
+        if os.path.isdir(d) else []
+    for n in noms:
+        m = os.path.join(d, n)
+        meta = {}
+        try:
+            meta = json.loads(open(os.path.join(m, "mod.json"), encoding="utf-8-sig").read())
+            meta = meta if isinstance(meta, dict) else {}
+        except (OSError, ValueError):
+            pass
+        libs = []
+        p = os.path.join(m, "plugin")
+        for f in sorted(os.listdir(p)) if os.path.isdir(p) else ():
+            st = os.stat(os.path.join(p, f))
+            libs.append(f"{f} ({st.st_size / 1024:.0f} KB, {datetime.datetime.fromtimestamp(st.st_mtime):%Y-%m-%d})")
+        h = os.path.join(m, "hooks.txt")
+        crochets = sum(1 for l in open(h, encoding="utf-8", errors="replace") if l.split("#")[0].strip()) \
+            if os.path.isfile(h) else None
+        titre = n
+        if meta.get("name"):
+            titre += ' "' + str(meta["name"]) + '"'
+        if meta.get("version"):
+            titre += " " + str(meta["version"])
+        etat = "enabled" if n in actifs else "disabled"
+        lignes.append(f"  {titre}: {etat}; plugin/: {', '.join(libs) or 'none'}; "
+                      f"hooks.txt: {'none' if crochets is None else str(crochets) + ' line(s)'}")
+        for f in ("mod.json", "hooks.txt"):
+            if os.path.isfile(os.path.join(m, f)):
+                joints.append((os.path.join(m, f), f"mods/{n}/{f}"))
+    absents = [a for a in actifs if a not in noms]
+    if absents:
+        lignes.append("  enabled in recomp.ini but not installed: " + ", ".join(absents))
+    ecartes = os.path.join(RACINE, "mods_lanceur_ecartes.txt")
+    if os.path.isfile(ecartes):
+        for l in open(ecartes, encoding="utf-8", errors="replace"):
+            if "\t" in l:
+                lignes.append("  set aside by the launcher (it stopped the launcher): "
+                              + os.path.basename(l.split("\t", 1)[1].strip()))
+    if not lignes:
+        lignes = ["  none installed"]
+    jeu = lignes_journal(os.path.join(FULL, "recomp_run.log"),
+                         ("no mod enabled", "plugin(s) loaded", "mod(s) enabled but not loaded", "plugin not loaded"), 6)
+    lignes += [f"  last game: {x.split('] ', 1)[-1]}" for x in jeu]
+    return lignes, joints
+
+
 def ligne_systeme():
     """Résumé d'une ligne (en tête des journaux de construction) : version, Windows, processeur, mémoire, GPU."""
     if sys.platform.startswith("linux"):
@@ -494,6 +567,7 @@ def main():
     anon = anonymiseur(chemins_copie)
     maintenant = datetime.datetime.now()
     joints = [(c, n) for c, n in JOURNAUX if os.path.exists(c)]
+    mods_joints = []
     run = os.path.join(FULL, "recomp_run.log")
     r = [f"SpaceAnimalsRecomp bug report, {maintenant:%Y-%m-%d %H:%M}", "",
          f"Version: {version()}"]
@@ -505,6 +579,12 @@ def main():
     r += [f"Install folder: {dossier_installation()}", f"Game copy: {description_copie(chemins_copie)}", ""]
     r += ["Build:"] + [f"  {x}" for x in etat_construction()]
     r += ["Tools:"] + [f"  {x}" for x in outils()]
+    try:
+        lignes_mods, mods_joints = mods()
+    except OSError as e:   # un rapport doit toujours se faire
+        lignes_mods, mods_joints = [f"  ({type(e).__name__}: {e})"], []
+    r += ["Mods:"] + lignes_mods
+    joints += mods_joints
     r += ["", "Attached files:"]
     for c, n in joints:
         st = os.stat(c)

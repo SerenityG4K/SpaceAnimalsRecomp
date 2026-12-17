@@ -53,6 +53,17 @@ def main():
     # notes de développement en anglais (recomp/DEV-NOTES.md) : traduction des précédentes, à mettre à jour avec elles
     if os.path.exists(os.path.join(RECOMP, "DEV-NOTES.md")):
         copier(os.path.join(RECOMP, "DEV-NOTES.md"), os.path.join(out, "docs", "DEV-NOTES.md"))
+    # API des greffons (mods avec du code) : sa doc (recomp/PLUGIN-ABI.md → docs/PLUGIN-ABI.md) et les greffons d'essai
+    # (recomp/plugin_exemples/*.c → tools/plugin/), tenus avec le code comme les notes de développement
+    if os.path.exists(os.path.join(RECOMP, "PLUGIN-ABI.md")):
+        copier(os.path.join(RECOMP, "PLUGIN-ABI.md"), os.path.join(out, "docs", "PLUGIN-ABI.md"))
+    # guide du modding (2026-12-16) : recomp/MODDING.md → docs/MODDING.md, à côté de la référence de l'API
+    if os.path.exists(os.path.join(RECOMP, "MODDING.md")):
+        copier(os.path.join(RECOMP, "MODDING.md"), os.path.join(out, "docs", "MODDING.md"))
+    exemples = os.path.join(RECOMP, "plugin_exemples")
+    for f in sorted(os.listdir(exemples)) if os.path.isdir(exemples) else ():
+        if f.endswith(".c"):
+            copier(os.path.join(exemples, f), os.path.join(out, "tools", "plugin", f))
     # autres pages de docs/ (LINUX.md, LINUX-fr.md de la version Linux…) : gardées dans recomp/depot/docs, comme les
     # fichiers de la racine ; sans cela l'export les effaçait du dépôt. Les notes de développement viennent de plus haut.
     pages = os.path.join(DEPOT, "docs")

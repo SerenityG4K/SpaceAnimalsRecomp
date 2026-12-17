@@ -178,7 +178,14 @@ BOOL GlobalMemoryStatusEx(MEMORYSTATUSEX* m) {
 }
 WORD GetUserDefaultUILanguage() {
     for (const char* n : {"LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"})
-        if (const char* v = getenv(n); v && *v && strcmp(v, "C") && strcmp(v, "POSIX")) return !strncmp(v, "fr", 2) ? 0x040c : 0x0409;
+        if (const char* v = getenv(n); v && *v && strcmp(v, "C") && strcmp(v, "POSIX")) {
+            // langues du launcher (textes.cpp, langue_systeme) ; les autres : anglais
+            static const struct { const char* p; WORD id; } C[] = {
+                {"fr", 0x040c}, {"de", 0x0407}, {"es", 0x0c0a}, {"it", 0x0410}, {"pt", 0x0416}};
+            for (auto& c : C)
+                if (!strncmp(v, c.p, 2)) return c.id;
+            return 0x0409;
+        }
     return 0x0409;
 }
 DWORD GetCurrentProcessId() { return (DWORD)getpid(); }
@@ -755,6 +762,24 @@ bool traduire(const SDL_Event& e, MSG* m) {
         m->message = e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? WM_LBUTTONDOWN : WM_LBUTTONUP;
         m->lParam = MAKELPARAM((int)lroundf(e.button.x * k), (int)lroundf(e.button.y * k));
         return true;
+    case SDL_EVENT_MOUSE_WHEEL: {   // comme Windows : crans × 120 en haut de wParam, positif vers le haut
+        const int d = (int)lroundf((e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y) * WHEEL_DELTA);
+        if (!d) return false;
+        m->message = WM_MOUSEWHEEL;
+        m->wParam = (WPARAM)((uint32_t)(WORD)(short)d << 16);
+        return true;
+    }
+    case SDL_EVENT_TEXT_INPUT: {   // UTF-8 → un WM_CHAR par caractère (une ligne de texte d'un mod, greffons.cpp)
+        const unsigned char* p = (const unsigned char*)e.text.text;
+        while (p && *p) {
+            uint32_t c = *p++;
+            int suite = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+            if (suite) c &= 0x3F >> suite;
+            for (; suite > 0 && (*p & 0xC0) == 0x80; suite--) c = c << 6 | (*p++ & 0x3F);
+            if (!suite) PostMessageW((HWND)g_win, WM_CHAR, (WPARAM)c, 0);
+        }
+        return false;
+    }
     case SDL_EVENT_WINDOW_MOUSE_LEAVE:
         if (!g_suivi_souris) return false;
         g_suivi_souris = false;
@@ -834,6 +859,7 @@ HWND CreateWindowExW(DWORD, const wchar_t*, const wchar_t* titre, DWORD, int x, 
         fprintf(stderr, "lanceur: SDL_CreateWindow: %s\n", SDL_GetError());
         return nullptr;
     }
+    // caractères tapés (WM_CHAR) : saisie de texte active seulement pendant une ligne de texte d'un mod (PeekMessageW)
     SDL_SetWindowPosition(g_win, x, y);
     SDL_SetWindowHitTest(g_win, test_zone, nullptr);
     // icône de la fenêtre (lanceur.png, à côté du launcher) : X11 et KDE la montrent ; GNOME prend celle de
@@ -895,7 +921,19 @@ BOOL PostMessageW(HWND h, UINT m, WPARAM w, LPARAM l) {
     return TRUE;
 }
 void PostQuitMessage(int code) { PostMessageW(nullptr, WM_QUIT, (WPARAM)code, 0); }
+namespace {
+bool (*g_texte_voulu)() = nullptr;
+}
+void plat_saisie_texte(bool (*voulue)()) { g_texte_voulu = voulue; }
 BOOL PeekMessageW(MSG* msg, HWND, UINT, UINT, UINT) {
+    if (g_win && g_texte_voulu) {   // saisie de texte de SDL : seulement pendant une ligne de texte d'un mod
+        static bool texte = false;
+        if (const bool voulue = g_texte_voulu(); voulue != texte) {
+            texte = voulue;
+            if (voulue) SDL_StartTextInput(g_win);
+            else SDL_StopTextInput(g_win);
+        }
+    }
     {
         std::lock_guard<std::mutex> lk(g_file_lk);
         if (!g_file.empty()) {

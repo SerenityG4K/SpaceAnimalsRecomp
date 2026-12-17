@@ -1,5 +1,64 @@
 # Changelog
 
+## 1.3.1 — launcher in six languages, modding guide, fix for building on Windows
+
+- **Windows:** with 1.3.0, building the game failed right away with the bundled Python ("No module named
+  'crochets_mods'"): on a new install, and when turning on a mod that changes the game's code, such as SpaceAnimalsMP.
+  It works again. Players who updated from 1.2.0 without mods were not affected, and Linux was not affected.
+- **Launcher in six languages:** English, French, Spanish, German, Italian and Brazilian Portuguese, picked from a menu
+  at the top right. Mods get the chosen language too. Tell us in the issues if a translation reads oddly.
+- **Modding guide:** [docs/MODDING.md](docs/MODDING.md) takes you from an empty folder to a published mod, with a first
+  mod in about thirty lines of C. See also "For modders" in the README.
+
+## 1.3.0 — mods, online mod from the launcher, 5.1 surround sound, 144 and 165 fps
+
+Thanks to elephantmetropolis, Liam-Newell and anarqz for most of this one!
+
+- #35: a shader that crashes the graphics driver's compiler is now tried again without optimizations instead of being
+  skipped (it gave silver colors in the first mission with NVIDIA driver 617.42). Shaders skipped before are tried
+  again at the next shader precompilation. Updating your graphics driver is still the best fix.
+- #37: an incomplete copy of the game is refused right away, with its size and the expected one, instead of failing
+  later during the build.
+- #90: a damaged file from the build is now removed and rebuilt by itself, instead of making every rebuild fail.
+- #50, #99: the launcher now says "update 1.2.0" for the game, like the console, instead of "2.0.0" (our own reading of
+  the update's internal number, v131072). It's the same update: nothing changes for your copy.
+- #115 (found by 83hugor): some dumps mark the update with type 0x101 instead of 1, and the launcher refused them as
+  "not recognized". They are accepted now, with the same checks as before (title, version, SHA-256 of the files).
+- The Linux version needs glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Linux Mint 21, Fedora 35 or newer).
+- **144 and 165 fps** (contributed by elephantmetropolis, #80): two more frame rate choices, in the launcher and in the
+  F1 menu. Like 90 and 120, they are not fully stable yet.
+- **Smoother at high refresh rates** (contributed by elephantmetropolis, #87): each frame shown is now counted once,
+  and memory compares are faster on Linux. Fewer fps dips at 120 and 165 Hz (measured on Linux).
+- **DLSS models J and L**: two more choices for **DLSS model**, next to K (still the default) and M, each with a short
+  description.
+- **FSR 4 on Linux (experimental)** (contributed by elephantmetropolis, #78): FSR 4 works on Linux if you provide the
+  library yourself (`fsr4_library` in `recomp.ini`), with FP8 on Radeon RX 9000 cards. Without it, nothing changes.
+- **Linux with AMD cards** (contributed by elephantmetropolis, #86, for #67): turning `memory_saver` off no longer
+  makes the game slow down a lot on Linux (keeping it on, the default, was already fine).
+- **Bug reports on Linux** (contributed by elephantmetropolis, #93): your user name, other accounts, other disks and old
+  copies of the game are now hidden in the report, like on Windows.
+- For developers (contributed by elephantmetropolis, #91, #84, #92): an input recorder (`RECOMP_INPUT_RECORD`,
+  replayed with `RECOMP_KEY_SCRIPT`), SDL3 for a Linux development tree, and Linux-aware checks in `verifier.py`.
+- **5.1 surround sound (experimental)** (contributed by Liam-Newell, #106, asked for in #28): the game's own 5.1 mix
+  is sent to Windows when your audio device has 6 channels or more. New **Audio output** option (auto, stereo or 5.1)
+  in the launcher's settings and in F1 › Game, applied at the next launch. Auto stays in stereo on a stereo device.
+- **Online Battle** (contributed by Liam-Newell, #109): it no longer hangs on "Signing in" forever. The game now goes
+  back to the Battle Mode menu (online play is not part of the recomp: see the community mod below).
+- **Mod support (experimental)** (contributed by anarqz, #107, #110, #111, #116, reworked before merging): mods with
+  native code ("plugins"), like in the Mario Kart World recomp. A new **MODS** page in the launcher installs a mod from
+  a zip, enables, disables or removes it, and asks before replacing one already installed. Mods can add their own
+  options to the launcher and to the F1 menu. A mod is code that runs on your PC: only install mods you trust. Without
+  mods, nothing changes. A mod that crashes or freezes the launcher while loading is set aside at the next start. This
+  is the base for community mods. For online play, see [SpaceAnimalsMP](https://github.com/InfinityMP/SpaceAnimalsMP),
+  a separate project: we don't run it or its servers.
+- **Logs and bug reports know about mods**: the game's log says whether mods were on and which ones (name, version). A
+  crash names the file at fault, for example a mod's DLL. The bug report lists your mods and includes their `mod.json`
+  and `hooks.txt`, never their settings or data.
+- **SpaceAnimalsMP from the launcher**: the community online mod by the Infinity team (InfinityMP) can be installed and updated
+  from the launcher's **MODS** page, with its version and size shown first. It is downloaded from its GitHub releases
+  and checked against its SHA-256 list; an update keeps its settings, your account and its own files. It is not made
+  by SpaceAnimalsRecomp: unsigned native code that connects to its author's servers.
+
 ## 1.2.0 — Linux, mouse mode, in-game menu, smoother loading
 
 A big one, and most of it comes from contributors: thanks to Elenedeath, sKuhLight and razzamatazm!

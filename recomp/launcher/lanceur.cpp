@@ -7,6 +7,8 @@
 #include "lanceur.h"
 #include "../runtime/os/dlss_modele.h"
 
+#include "greffons.h"
+
 #ifdef _WIN32
 #include <dwmapi.h>
 #include <shellapi.h>
@@ -209,7 +211,7 @@ bool verifier_copie(const std::wstring& chemin, std::wstring& msg) {
     msg.clear();
     HANDLE f = CreateFileW(chemin.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) {
-        msg = g.langue == Langue::Fr ? L"Copie introuvable : " + chemin : L"Copy not found: " + chemin;
+        msg = T("copie_introuvable") + chemin;
         return false;
     }
     auto lire = [&](uint64_t off, void* d, DWORD n) {
@@ -219,13 +221,17 @@ bool verifier_copie(const std::wstring& chemin, std::wstring& msg) {
         return SetFilePointerEx(f, li, nullptr, FILE_BEGIN) && ReadFile(f, d, n, &lu, nullptr) && lu == n;
     };
     bool ok = false;
+    uint64_t reelle = 0, annoncee = 0;   // taille du fichier, et celle que son en-tête annonce
     uint8_t h[0x80];
     if (lire(0, h, sizeof h) && !memcmp(h, "NUP\x01", 4)) {
         uint32_t toc_off, n_contenus;
         uint64_t toc_taille;
         memcpy(&toc_off, h + 0x08, 4);
         memcpy(&toc_taille, h + 0x10, 8);
+        memcpy(&annoncee, h + 0x40, 8);
         memcpy(&n_contenus, h + 0x48, 4);
+        LARGE_INTEGER zero{}, fin{};
+        if (SetFilePointerEx(f, zero, &fin, 2 /* FILE_END */)) reelle = (uint64_t)fin.QuadPart;
         const uint32_t n = std::min<uint32_t>(n_contenus, 16);
         std::vector<uint8_t> toc(0x30 + n * 0x40);
         if (toc_taille >= toc.size() && lire(toc_off, toc.data(), (DWORD)toc.size()) && !memcmp(toc.data(), "TOC\x01", 4)) {
@@ -236,14 +242,22 @@ bool verifier_copie(const std::wstring& chemin, std::wstring& msg) {
                 memcpy(&titre, c, 8);
                 memcpy(&version, c + 0x14, 4);
                 memcpy(&type, c + 0x18, 4);
-                if (type == 1 && (titre & ~0xFFFull) == 0x0400E88025B1A000ull && version == 131072) ok = true;
+                // octet bas : le type de contenu (1 : mise à jour) ; certaines copies ont en plus le bit 0x100
+                // (0x101, issue n° 115), au sens inconnu, comme preparer.py (type_contenu)
+                if ((type & 0xFF) == 1 && (titre & ~0xFFFull) == 0x0400E88025B1A000ull && version == 131072) ok = true;
             }
         }
     }
     CloseHandle(f);
+    if (ok && reelle && reelle < annoncee) {   // copie tronquée (issue n° 37) : refusée ici plutôt qu'en pleine construction
+        wchar_t b[200];
+        swprintf(b, 200, T("copie_incomplete"),
+                 reelle / 1073741824.0, annoncee / 1073741824.0);   // Go comme le rapport de bug (28,1 pour la copie)
+        msg = b;
+        return false;
+    }
     if (!ok)
-        msg = g.langue == Langue::Fr ? L"Copie non reconnue : il faut Star Fox avec la mise à jour 2.0.0 (v131072)."
-                                     : L"Copy not recognized: Star Fox with update 2.0.0 (v131072) is required.";
+        msg = T("copie_non_reconnue");
     return ok;
 }
 
@@ -265,10 +279,8 @@ void config_lire() {
             CloseHandle(f);
         }
     }
-    const std::wstring l = ini_lire(L"langue", L"");
-    if (l == L"fr") g.langue = Langue::Fr;
-    else if (l == L"en") g.langue = Langue::En;
-    else g.langue = PRIMARYLANGID(GetUserDefaultUILanguage()) == LANG_FRENCH ? Langue::Fr : Langue::En;
+    if (!langue_de_code(ini_lire(L"langue", L""), &g.langue)) g.langue = langue_systeme();
+    if (const wchar_t* e = _wgetenv(L"LANCEUR_LANGUE")) langue_de_code(e, &g.langue);   // vérification : captures
     g.copie = ini_lire(L"copie", L"");
     // Dossier d'installation déplacé depuis le dernier démarrage (« Emplacement du jeu » de la page Réglages, ou à la
     // main) : une copie du jeu rangée dans l'ancien dossier a suivi, son chemin est refait
@@ -289,7 +301,7 @@ void config_lire() {
 }
 
 void config_ecrire() {
-    ini_ecrire(L"langue", g.langue == Langue::Fr ? L"fr" : L"en");
+    ini_ecrire(L"langue", wide(code_langue(g.langue)));
     ini_ecrire(L"copie", g.copie);
     ini_ecrire(L"volume", std::to_wstring(g.volume));
     ini_ecrire(L"fond", g.fond_video ? L"extraits" : L"sobre");
@@ -681,6 +693,7 @@ void reglages_lire() {
         else if (k == "window_mode") g.reglages.sans_bordure = !(v == "windowed" || v == "window" || v == "fenetre");
         else if (k == "language") g.reglages.langue = v.empty() ? "auto" : v;
         else if (k == "vibration") g.reglages.vibration = std::clamp(atoi(v.c_str()), 0, 100);
+        else if (k == "audio_channels") g.reglages.canaux_audio = v == "2" ? 2 : v == "6" ? 6 : 0;
         else if (k == "fsr4_library") g.reglages.fsr4_lib = wide(v);
         else if (k == "volumetric_fog") g.reglages.brouillard = !(v == "false" || v == "0" || v == "off" || v == "non");
         else if (k == "mouse_keyboard") lire_bool(v, &g.reglages.souris);
@@ -733,11 +746,17 @@ void reglages_ecrire() {
         {"window_mode", g.reglages.sans_bordure ? "borderless" : "windowed"},
         {"language", g.reglages.langue},
         {"vibration", std::to_string(g.reglages.vibration)},
+        {"audio_channels", g.reglages.canaux_audio ? std::to_string(g.reglages.canaux_audio) : "auto"},
         {"mouse_keyboard", g.reglages.souris ? "true" : "false"},
     };
 #ifndef _WIN32
     cles.push_back({"volumetric_fog", g.reglages.brouillard ? "true" : "false"});   // page Graphismes (Linux)
-    cles.push_back({"fsr4_library", utf8(g.reglages.fsr4_lib)});                    // page Graphismes (Linux)
+    // bibliothèque FSR 4 du joueur (page Graphismes) : écrite seulement si un fichier est choisi, ou si la clé est déjà
+    // dans le fichier (pour l'effacer quand le joueur l'oublie)
+    if (!g.reglages.fsr4_lib.empty() || std::any_of(v.begin(), v.end(), [](const std::string& l) {
+            return trim(l).rfind("fsr4_library", 0) == 0;
+        }))
+        cles.push_back({"fsr4_library", utf8(g.reglages.fsr4_lib)});
 #endif
     // réglages du mode souris (vitesse, entrées) : seulement s'il est mis, ou s'ils sont déjà dans le fichier (le jeu a
     // les mêmes valeurs par défaut)
@@ -1509,6 +1528,7 @@ void lancer_jeu();
 // sinon fini en une fraction de seconde), puis le jeu
 void jouer() {
     if (g_desinstallation) return;
+    if (greffons::jouer_retenu()) return;   // une étape de bienvenue d'un mod doit être faite d'abord (sar_ui.h)
     manettes_fermer();   // les manettes sont au jeu (onglet Manette ouvert : SDL arrêté dans le launcher)
     // Le jeu engage environ 12 Go de mémoire validable (RAM + fichier d'échange ; 12,06 Go mesurés après 3 min 30 de
     // partie le 2026-11-11). S'il en reste moins de 13, il s'arrêterait
@@ -1570,6 +1590,7 @@ void lancer_jeu() {
     jlog(L"game started (pid %lu, volume %d %%, %dp, %d Hz, %ls, rumble %d %%)", pi.dwProcessId, g.volume,
             g.reglages.resolution, g.reglages.hz, g.reglages.sans_bordure ? L"fullscreen" : L"windowed", g.reglages.vibration);
     CloseHandle(pi.hThread);
+    greffons::fermer();   // l'écran de démarrage finit pour les mods (on_close) ; rouverts quand la partie est finie
     g.jeu_lance = true;
     g.statut_jeu.clear();
     video_arreter();
@@ -1788,11 +1809,262 @@ void rapport_de_bug() {
     }).detach();
 }
 
-void basculer(Page p) { g.page = g.page == p ? Page::Aucune : p; }
+// ---------------------------------------------------------------- page Mods (2026-12-07)
+// Les mods de <installation>/mods (runtime/os/plugin.cpp les y cherche) : activés par « mods = a, b » de recomp.ini,
+// que le jeu lit à son démarrage (settings.cpp), installés depuis un zip par mods.py (comme mkw-recomp). Les options
+// d'un mod sont dans le menu du jeu (F1, onglet Mods) : le launcher ne charge pas les greffons.
+std::vector<std::string> mods_actifs() {
+    std::vector<std::string> r;
+    for (const std::string& l0 : lignes_fichier(recomp_ini())) {
+        const std::string l = trim(l0);
+        const size_t eq = l.find('=');
+        if (l.empty() || l[0] == ';' || l[0] == '#' || eq == std::string::npos || trim(l.substr(0, eq)) != "mods") continue;
+        r.clear();   // la dernière ligne l'emporte, comme dans le jeu
+        const std::string v = l.substr(eq + 1);
+        for (size_t a = 0; a <= v.size();) {
+            size_t b = v.find(',', a);
+            if (b == std::string::npos) b = v.size();
+            const std::string m = trim(v.substr(a, b - a));
+            if (!m.empty() && std::find(r.begin(), r.end(), m) == r.end()) r.push_back(m);
+            a = b + 1;
+        }
+    }
+    return r;
+}
+
+void mods_actifs_ecrire(const std::vector<std::string>& actifs) {
+    std::string val;
+    for (const std::string& m : actifs) val += (val.empty() ? "" : ", ") + m;
+    std::vector<std::string> v = lignes_fichier(recomp_ini());
+    bool fait = false;
+    for (std::string& l : v) {
+        const std::string t = trim(l);
+        const size_t eq = t.find('=');
+        if (!t.empty() && t[0] != ';' && t[0] != '#' && eq != std::string::npos && trim(t.substr(0, eq)) == "mods") {
+            l = "mods = " + val;
+            fait = true;
+        }
+    }
+    if (!fait) {   // avec les réglages sans section, avant la première (le jeu ignore les sections : simple rangement)
+        const std::vector<std::string> bloc = {
+            "",
+            "; Mods activés : noms de dossiers de mods/, séparés par des virgules (page Mods du launcher).",
+            "; Enabled mods: folder names in mods/, separated by commas (the launcher's Mods page).",
+            "mods = " + val};
+        auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return !trim(l).empty() && trim(l)[0] == '['; });
+        while (pos != v.begin() && pos != v.end() && trim(*(pos - 1)).empty()) --pos;
+        v.insert(pos, bloc.begin(), bloc.end());
+    }
+    CreateDirectoryW(g.jeu.c_str(), nullptr);
+    FILE* f = _wfopen(recomp_ini().c_str(), L"wb");
+    if (!f) return;
+    for (const std::string& l : v) fprintf(f, "%s\r\n", l.c_str());
+    fclose(f);
+    jlog(L"mods enabled: %ls", wide(val.empty() ? std::string("(none)") : val).c_str());
+}
+
+void mod_basculer(int i) {
+    if (i < 0 || i >= (int)g.mods.size() || g.jeu_lance) return;
+    std::vector<std::string> a = mods_actifs();
+    const std::string& id = g.mods[i].id;
+    auto it = std::find(a.begin(), a.end(), id);
+    if (it != a.end()) a.erase(it);
+    else a.push_back(id);
+    mods_actifs_ecrire(a);   // le code du jeu ne change pas : fullbuild.py prend les crochets de tout mod installé
+    mods_lister();
+    greffons::suivre_mods();   // son interface sur l'écran de démarrage s'ouvre ou se ferme
+}
+
+// Les crochets (hooks.txt) de tout mod installé, activé ou non, entrent dans le code du jeu (fullbuild.py) : en
+// installer ou en retirer un demande de reconstruire le jeu, s'il est déjà construit.
+void mod_proposer_reconstruction() {
+    if (!g.jeu_pret || g.cons.active || g.jeu_lance) return;
+    if (demander(T("mod_reconstruire_q"), MB_YESNO)) lancer_construction(false);
+    else verifier_reconstruction();
+}
+
+void mod_retirer(int i) {
+    if (i < 0 || i >= (int)g.mods.size() || g.jeu_lance) return;
+    const Mod m = g.mods[i];
+    wchar_t q[512];
+    swprintf(q, 512, T("mod_retirer_q"), m.nom.c_str());
+    if (!demander(q, MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2)) return;
+    std::vector<std::string> a = mods_actifs();
+    a.erase(std::remove(a.begin(), a.end(), m.id), a.end());
+    mods_actifs_ecrire(a);
+    greffons::decharger(m.id);   // sa bibliothèque ouverte par le launcher tiendrait le fichier
+    const std::wstring d = mods_dossier() + ch(L"/") + wide(m.id);
+#ifdef _WIN32
+    std::wstring de = d + L'\0';   // SHFileOperation : liste terminée par deux zéros
+    SHFILEOPSTRUCTW op{};
+    op.wFunc = FO_DELETE;
+    op.pFrom = de.c_str();
+    op.fFlags = FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_ALLOWUNDO;   // à la corbeille
+    const bool ok = SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted;
+#else
+    const bool ok = d.find(L'\'') == std::wstring::npos && std::system(("rm -rf -- '" + utf8(d) + "'").c_str()) == 0;
+#endif
+    jlog(L"mod removed: %ls (%ls)", wide(m.id).c_str(), ok ? L"ok" : L"failed");
+    if (!ok) demander(T("mod_retirer_echec"), MB_OK | MB_ICONWARNING);
+    mods_lister();
+    if (ok && m.crochets) mod_proposer_reconstruction();
+}
+
+std::wstring choisir_zip() {
+#ifndef _WIN32
+    return plat_choisir_fichier(g.hwnd, T("mod_dialogue"), T("filtre_zip"), "zip", std::wstring());
+#else
+    std::wstring r;
+    IFileOpenDialog* d = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&d)))) return r;
+    COMDLG_FILTERSPEC filtre[] = {{T("filtre_zip"), L"*.zip"}};
+    d->SetFileTypes(1, filtre);
+    d->SetTitle(T("mod_dialogue"));
+    if (SUCCEEDED(d->Show(g.hwnd))) {
+        IShellItem* it = nullptr;
+        if (SUCCEEDED(d->GetResult(&it))) {
+            PWSTR p = nullptr;
+            if (SUCCEEDED(it->GetDisplayName(SIGDN_FILESYSPATH, &p))) {
+                r = p;
+                CoTaskMemFree(p);
+            }
+            it->Release();
+        }
+    }
+    d->Release();
+    return r;
+#endif
+}
+
+// INSTALLER UN MOD : un zip choisi, extrait par mods.py dans mods/<id> ; puis l'activer, et reconstruire le jeu s'il
+// apporte des crochets
+void mod_installer() {
+    if (g.jeu_lance || g.cons.active) return;
+    const std::wstring zip = choisir_zip();
+    if (zip.empty()) return;
+    const std::wstring cmd = commande_python(g.recomp + ch(L"/launcher/mods.py"));
+    if (cmd.empty()) {
+        demander(T("pas_de_python"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::wstring args = L" installer " + entre_guillemets(zip) + L" " + entre_guillemets(mods_dossier());
+    greffons::decharger("");   // une mise à jour d'un mod remplace sa bibliothèque : aucune ne reste ouverte
+    std::string s = sortie_commande(cmd + args, 120000);
+    greffons::charger();
+    if (s.find("@deja ") != std::string::npos && s.find("@erreur ") == std::string::npos) {
+        // un mod du même id est déjà installé : mods.py n'a rien écrit ; le remplacer seulement si le joueur le veut
+        const std::string nouvelle = apres_marque(s, "@version ");
+        wchar_t q[1024];
+        swprintf(q, 1024, T("mod_remplacer_q"), wide(apres_marque(s, "@nom ")).c_str(),
+                 wide(apres_marque(s, "@deja ")).c_str(), wide(nouvelle.empty() ? std::string("?") : nouvelle).c_str());
+        if (!demander(q, MB_YESNO)) return;
+        greffons::decharger("");
+        s = sortie_commande(cmd + args + L" --remplacer", 120000);
+        greffons::charger();
+    }
+    const std::string erreur = apres_marque(s, "@erreur ");
+    const std::string id = apres_marque(s, "@mod ");
+    if (id.empty() || s.find("@ok") == std::string::npos) {
+        jlog(L"mod install failed: %ls: %ls", zip.c_str(), wide(erreur.empty() ? s : erreur).c_str());
+        wchar_t q[1024];
+        swprintf(q, 1024, T("mod_echec"), wide(erreur.empty() ? std::string("?") : erreur).c_str());
+        demander(q, MB_OK | MB_ICONWARNING);
+        return;
+    }
+    const std::wstring nom = wide(apres_marque(s, "@nom "));
+    const bool crochets = apres_marque(s, "@hooks ") == "1";
+    jlog(L"mod installed: %ls (%ls) from %ls%ls", wide(id).c_str(), nom.c_str(), zip.c_str(), crochets ? L", with hooks" : L"");
+    mods_lister();
+    std::vector<std::string> a = mods_actifs();
+    const bool deja = std::find(a.begin(), a.end(), id) != a.end();
+    wchar_t q[1024];
+    swprintf(q, 1024, T(deja ? "mod_mis_a_jour" : "mod_installe_q"), nom.c_str());
+    if (deja) demander(q, MB_OK);
+    else if (demander(q, MB_YESNO)) {
+        a.push_back(id);
+        mods_actifs_ecrire(a);
+        mods_lister();
+        greffons::suivre_mods();
+    }
+    if (crochets) mod_proposer_reconstruction();
+
+}
+
+// SPACEANIMALSMP (2026-12-16, demande de l'utilisateur : « intègre son mod dans le launcher afin qu'on puisse le
+// télécharger et l'installer facilement ainsi que le mettre à jour ») : le mod de jeu en ligne de la communauté (anarqz,
+// InfinityMP), pris dans ses releases GitHub par mods_en_ligne.py. Rien d'automatique : seulement sur le bouton de sa
+// carte, et le joueur voit la version, la taille et un avertissement (releases non signées : code natif d'un tiers)
+// avant le téléchargement. Installation par mods.py, comme un zip choisi à la main ; une mise à jour garde ses fichiers
+// à lui (journal, certificat du serveur) et ses réglages (mod-settings, ailleurs).
+void mod_en_ligne() {
+    if (g.jeu_lance || g.cons.active) return;
+    const std::wstring cmd = commande_python(g.recomp + ch(L"/launcher/mods_en_ligne.py"));
+    if (cmd.empty()) {
+        demander(T("pas_de_python"), MB_OK | MB_ICONWARNING);
+        return;
+    }
+    auto echec = [&](const std::string& s, const wchar_t* quoi) {
+        const std::string e = apres_marque(s, "@erreur ");
+        jlog(L"SpaceAnimalsMP %ls failed: %ls", quoi, wide(e.empty() ? s : e).c_str());
+        wchar_t q[1024];
+        swprintf(q, 1024, T("samp_echec"), wide(e.empty() ? std::string("?") : e).c_str());
+        demander(q, MB_OK | MB_ICONWARNING);
+    };
+    const std::string s = sortie_commande(cmd + L" verifier " + entre_guillemets(mods_dossier()), 40000);
+    const std::string distante = apres_marque(s, "@distante ");
+    if (distante.empty()) return echec(s, L"check");
+    const std::string installee = apres_marque(s, "@installee "), date = apres_marque(s, "@date ");
+    const double mo = atof(apres_marque(s, "@taille ").c_str()) / 1048576.0;
+    wchar_t q[1600];
+    if (s.find("@ajour") != std::string::npos) {
+        swprintf(q, 1600, T("samp_a_jour"), wide(installee).c_str());
+        demander(q, MB_OK);
+        return;
+    }
+    if (installee.empty()) swprintf(q, 1600, T("samp_installer_q"), wide(distante).c_str(), mo, wide(date).c_str());
+    else swprintf(q, 1600, T("samp_maj_q"), wide(installee).c_str(), wide(distante).c_str(), mo, wide(date).c_str());
+    if (!demander(q, MB_YESNO)) return;
+    greffons::decharger("");   // sa bibliothèque ouverte par le launcher tiendrait le fichier
+    const std::string r = sortie_commande(cmd + L" installer " + entre_guillemets(mods_dossier()) + L" " + wide(distante),
+                                          180000);
+    greffons::charger();
+    const std::string id = apres_marque(r, "@mod ");
+    if (id.empty() || r.find("@ok") == std::string::npos) return echec(r, L"install");
+    const bool change = apres_marque(r, "@hooks_change ") == "1";
+    jlog(L"SpaceAnimalsMP %ls from GitHub: %ls%ls", installee.empty() ? L"installed" : L"updated", wide(distante).c_str(),
+         change ? L" (its hooks.txt changed)" : L"");
+    mods_lister();
+    std::vector<std::string> a = mods_actifs();
+    const bool actif = std::find(a.begin(), a.end(), id) != a.end();
+    swprintf(q, 1600, T(actif ? "mod_mis_a_jour" : "mod_installe_q"), wide(apres_marque(r, "@nom ")).c_str());
+    if (actif) demander(q, MB_OK);
+    else if (demander(q, MB_YESNO)) {
+        a.push_back(id);
+        mods_actifs_ecrire(a);
+        mods_lister();
+        greffons::suivre_mods();
+    }
+    if (change) mod_proposer_reconstruction();   // ses crochets ont changé : le jeu est à reconstruire
+}
+
+void basculer(Page p) {
+    g.page = g.page == p ? Page::Aucune : p;
+    if (g.page == Page::Mods) mods_lister();
+}
 
 void action(int z) {
+    if (z >= Z_LANGUE0 && z <= Z_LANGUE_FIN) {   // menu des langues : la langue choisie
+        g.langue = (Langue)(z - Z_LANGUE0);
+        g.menu_langues = false;
+        config_ecrire();
+        return;
+    }
     if (g.question.active) {   // question à l'écran : seuls ses boutons répondent
         if (z == Z_Q_OUI || z == Z_Q_NON) g.question.reponse = z == Z_Q_OUI;
+        return;
+    }
+    if (z >= Z_GREFFON0 && z <= Z_GREFFON_FIN) {   // ce que montrent les greffons des mods (greffons.h)
+        greffons::action(z);
         return;
     }
     if (z >= Z_SOURIS_B0 && z <= Z_SOURIS_B_FIN) {   // onglet Souris : ‹ › du bouton de la Switch d'un bouton de la souris
@@ -1826,7 +2098,22 @@ void action(int z) {
         pad_affecter(i, e);
         return;
     }
+    if (z >= Z_MOD0 && z <= Z_MOD_FIN) {   // page Mods : activer / désactiver
+        mod_basculer(z - Z_MOD0);
+        return;
+    }
+    if (z >= Z_MODRET0 && z <= Z_MODRET_FIN) {   // page Mods : retirer (à la corbeille)
+        mod_retirer(z - Z_MODRET0);
+        return;
+    }
     switch (z) {
+    case Z_MENU_MODS: basculer(Page::Mods); return;
+    case Z_MOD_INSTALLER: mod_installer(); return;
+    case Z_SAMP: mod_en_ligne(); return;
+    case Z_MOD_DOSSIER:
+        CreateDirectoryW(mods_dossier().c_str(), nullptr);
+        ShellExecuteW(g.hwnd, L"open", mods_dossier().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
     case Z_ONGLET_CLAVIER: g.onglet_controles = 0; return;
     case Z_ONGLET_MANETTE: g.onglet_controles = 1; return;
     case Z_ONGLET_SOURIS: g.onglet_controles = 2; return;
@@ -1838,6 +2125,11 @@ void action(int z) {
         reglages_ecrire();
         return;
     case Z_PAD_DEFAUT: pad_par_defaut(); return;
+    case Z_SON_G:
+    case Z_SON_D:
+        cycler(g.reglages.canaux_audio, {0, 2, 6}, z == Z_SON_D ? 1 : -1);
+        reglages_ecrire();
+        return;
     case Z_PRESET_G:
     case Z_PRESET_D: {   // deux préréglages : l'un puis l'autre ; depuis des touches personnalisées, ‹ WASD, › ZQSD
         const int p = prereglage_courant();
@@ -1879,8 +2171,7 @@ void action(int z) {
     case Z_REDUIRE: ShowWindow(g.hwnd, SW_MINIMIZE); return;
     case Z_COPIE:
     case Z_PARCOURIR: choisir_copie(); return;
-    case Z_FR: g.langue = Langue::Fr; config_ecrire(); return;
-    case Z_EN: g.langue = Langue::En; config_ecrire(); return;
+    case Z_LANGUES: g.menu_langues = !g.menu_langues; return;
     case Z_FERMER_PAGE: g.page = Page::Aucune; return;
     case Z_RES_G:
     case Z_RES_D: cycler(g.reglages.resolution, {0, 720, 1080, 1440, 2160}, z == Z_RES_D ? 1 : -1); reglages_ecrire(); return;
@@ -1891,13 +2182,10 @@ void action(int z) {
     case Z_DLSS_G:
     case Z_DLSS_D: cycler(g.reglages.dlss, {0, 1, 2, 3, 4, 5}, z == Z_DLSS_D ? 1 : -1); reglages_ecrire(); return;
     case Z_DLSSM_G:
-    case Z_DLSSM_D: {
-        const int dernier = hos::dlss::dernier_modele;
-        const int suivant = g.reglages.dlss_modele + (z == Z_DLSSM_G ? -1 : 1);
-        g.reglages.dlss_modele = suivant < 1 ? dernier : suivant > dernier ? 1 : suivant;
+    case Z_DLSSM_D:
+        cycler(g.reglages.dlss_modele, hos::dlss::modeles, z == Z_DLSSM_D ? 1 : -1);
         reglages_ecrire();
         return;
-    }
     case Z_FSR_G:
     case Z_FSR_D: cycler(g.reglages.fsr, {0, 1, 2, 3, 4, 5}, z == Z_FSR_D ? 1 : -1); reglages_ecrire(); return;
     case Z_FSRV_G:
@@ -2000,8 +2288,18 @@ void manette_naviguer() {
     }
     const uint32_t nouv = m & ~g_nav_prec;
     g_nav_prec = m;
-    if (g.capture_pad >= 0 || GetForegroundWindow() != g.hwnd) return;
+    static ULONGLONG t_prec = 0;
     const ULONGLONG t = GetTickCount64();
+    const float dt = std::min(0.05f, (t - t_prec) / 1000.f);
+    t_prec = t;
+    if (g.capture_pad >= 0 || GetForegroundWindow() != g.hwnd) return;
+    // stick droit : fait défiler la page, le tiroir ou la fenêtre ouverte d'un mod, plus vite à fond (jusqu'à
+    // 1400 px/s) ; la sélection ne bouge pas
+    const float ry = e.axes[3];
+    if (std::fabs(ry) > 0.2f && !g.question.active) {
+        const float k = (std::fabs(ry) - 0.2f) / 0.8f;
+        greffons::defiler((ry < 0 ? -1.f : 1.f) * k * k * 1400.f * dt);
+    }
     auto appui = [&](int p) { return (nouv >> p & 1) != 0; };
     // directions : au premier appui, puis répétées (0,4 s, puis toutes les 0,12 s) tant qu'elles sont tenues
     const uint32_t DIRS = 1u << P_HAUT | 1u << P_BAS | 1u << P_GAUCHE | 1u << P_DROITE;
@@ -2045,6 +2343,10 @@ void manette_naviguer() {
         g.sx = g.sy = -1;
     }
     if (appui(P_SUD) && g.pad_nav && g.zone_survol != Z_AUCUNE && zone_presente(g.zone_survol)) cliquer(g.zone_survol);
+    if (g.menu_langues) {   // menu des langues : B le ferme (A choisit la langue sélectionnée, plus haut)
+        if (appui(P_EST)) g.menu_langues = false;
+        return;
+    }
     if (g.question.active) {   // question : B comme Échap, Start comme A
         if (appui(P_EST)) g.question.reponse = g.question.oui_non ? 0 : 1;
         else if (appui(P_START)) {
@@ -2055,9 +2357,13 @@ void manette_naviguer() {
     }
     if (appui(P_EST)) {   // comme Échap
         if (g.capture >= 0) g.capture = -1;
-        else g.page = Page::Aucune;
+        else if (!greffons::retour()) g.page = Page::Aucune;   // d'abord ce qu'un mod a ouvert
     }
-    if (appui(P_START) && g.capture < 0) action(Z_PRINCIPAL);   // comme Entrée
+    if (appui(P_START) && g.capture < 0 && !greffons::modal()) action(Z_PRINCIPAL);   // comme Entrée
+    // raccourcis des mods sur l'accueil (Y, X), notification la plus récente (Vue)
+    if (appui(P_NORD)) greffons::raccourci(SAR_UI_BUTTON_Y);
+    if (appui(P_OUEST)) greffons::raccourci(SAR_UI_BUTTON_X);
+    if (appui(P_BACK)) greffons::presser_notification();
     if ((appui(P_EPAULE_G) || appui(P_EPAULE_D)) && g.capture < 0) {   // onglets dessinés sur la page ouverte
         const int o = onglet_voisin(appui(P_EPAULE_G) ? -1 : 1);
         if (o != Z_AUCUNE) action(o);
@@ -2089,6 +2395,7 @@ bool boucle_tour() {
         manettes_fermer();
         g.capture_pad = -1;
     }
+    greffons::image();   // demandes des greffons, pages des mods reconstruites
     dessin_image();   // Present attend le balayage de l'écran : ≈ 60 images par seconde
     return true;
 }
@@ -2154,6 +2461,16 @@ RECT zone_de_travail(HWND h) {
     return zt;
 }
 
+// la touche w est-elle la lettre c ? Sa touche virtuelle sous Windows (majuscule), son code de touche SDL sous Linux
+// (minuscule)
+bool lettre(WPARAM w, char c) {
+#ifdef _WIN32
+    return w == (WPARAM)c;
+#else
+    return w == (WPARAM)(c - 'A' + 'a');
+#endif
+}
+
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static bool suivi = false;
     if (m == WM_CLOSE && g.question.active) {   // fermeture (Alt+F4…) pendant une question : elle reçoit « non », comme
@@ -2204,6 +2521,10 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         g.capture = -1, g.capture_mod = 0;
         const int attente_pad = g.capture_pad;   // ou d'un appui sur la manette (onglet Manette)
         g.capture_pad = -1;
+        if (g.menu_langues && z == Z_AUCUNE) {   // clic hors du menu des langues : il se ferme
+            g.menu_langues = false;
+            return 0;
+        }
         if (z != Z_AUCUNE && z == a) {
             if (z >= Z_ENTREE0 && z <= Z_ENTREE_FIN)   // entrée du dessin : donnée au bouton qui attendait, ou attente
                 pad_entree_cliquee(z - Z_ENTREE0, attente_pad);
@@ -2226,6 +2547,11 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g.pad_nav = true;   // sélection affichée par le cadre, comme à la manette
                 g.sx = g.sy = -1;
             }
+            return 0;
+        }
+        if (g.menu_langues) {   // menu des langues : Échap le ferme, Entrée choisit la langue sélectionnée
+            if (w == VK_ESCAPE) g.menu_langues = false;
+            else if (w == VK_RETURN && g.zone_survol >= Z_LANGUE0 && g.zone_survol <= Z_LANGUE_FIN) action(g.zone_survol);
             return 0;
         }
         if (g.capture_pad >= 0) {   // onglet Manette : Échap annule l'attente d'un appui sur la manette
@@ -2257,8 +2583,42 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (m == WM_SYSKEYDOWN) break;
-        if (w == VK_RETURN) action(Z_PRINCIPAL);
-        else if (w == VK_ESCAPE) g.page = Page::Aucune;
+        if (greffons::saisie()) {   // une ligne de texte d'un mod : Entrée garde le texte, Échap l'annule (WM_CHAR tape)
+            if (w == VK_RETURN) greffons::entree();
+            else if (w == VK_ESCAPE) greffons::retour();
+#ifndef _WIN32
+            else if (w == VK_BACK) greffons::caractere(8);   // Windows le donne aussi en WM_CHAR, SDL non
+#endif
+            return 0;
+        }
+        if (w == VK_RETURN) {   // ce qu'un mod montre, choisi à la manette : pressé ; sinon JOUER
+            if (g.pad_nav && g.zone_survol >= Z_GREFFON0 && g.zone_survol <= Z_GREFFON_FIN) action(g.zone_survol);
+            else if (!greffons::modal()) action(Z_PRINCIPAL);
+        } else if (w == VK_ESCAPE) {
+            if (!greffons::retour()) g.page = Page::Aucune;
+        } else if (lettre(w, 'F')) {   // touches des boutons Y et X sur un clavier (sar_ui.h, SarUiHomeItem)
+            greffons::raccourci(SAR_UI_BUTTON_Y);
+        } else if (lettre(w, 'X')) {
+            greffons::raccourci(SAR_UI_BUTTON_X);
+        } else if (w == VK_F2) {   // la notification d'un mod qui s'ouvre, comme dans le jeu
+            greffons::presser_notification();
+        }
+        return 0;
+    case WM_CHAR: {   // une ligne de texte d'un mod (Windows : UTF-16, une paire de substitution donne un
+                      // caractère ; Linux : le point de code entier)
+        static uint32_t haut = 0;
+        const uint32_t c = (uint32_t)w;
+        if (c >= 0xD800 && c < 0xDC00) {
+            haut = c;
+            return 0;
+        }
+        uint32_t cp = c;
+        if (c >= 0xDC00 && c < 0xE000) cp = haut ? 0x10000 + ((haut - 0xD800) << 10) + (c - 0xDC00) : 0, haut = 0;
+        if (greffons::saisie() && cp && (cp >= 0x20 || cp == 8)) greffons::caractere(cp);
+        return 0;
+    }
+    case WM_MOUSEWHEEL:
+        greffons::molette(0, 0, GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA);
         return 0;
     case WM_SYSKEYUP:
     case WM_KEYUP:   // attente d'une touche : une touche modificatrice relâchée sans autre touche est donnée seule
@@ -2300,6 +2660,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         ShowWindow(h, SW_SHOW);
         SetForegroundWindow(h);
         fond_relancer();
+        greffons::charger();
         return 0;
     case WM_CONS_FINIE: {
         Tache t;
@@ -2422,8 +2783,7 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CLOSE:
         if (g_desinstallation) return 0;   // le Python de la désinstallation est dans l'image, démontée à la fermeture
         if (g.cons.active && !_wgetenv(L"LANCEUR_CAPTURE_QUITTER") && !g.quitter_sans_question) {
-            const wchar_t* q = g.langue == Langue::Fr ? L"Une tâche est en cours (construction, shaders, mise à jour ou déplacement). L'arrêter et quitter ?"
-                                                      : L"A task is running (build, shaders, update or move). Stop it and quit?";
+            const wchar_t* q = T("quitter_tache_q");
             if (!demander(q, MB_YESNO | MB_ICONWARNING)) return 0;
         }
         annuler_construction();
@@ -2439,6 +2799,74 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }  // namespace
 
 int fils_effectifs() { return g.fils ? g.fils : std::max(1, g.fils_max - 1); }
+
+std::wstring mods_dossier() {
+    if (const wchar_t* e = _wgetenv(L"RECOMP_MODS_DIR"))   // comme le jeu (plugin.cpp)
+        if (*e) return e;
+    return parent(g.recomp) + ch(L"/mods");
+}
+
+namespace {
+// valeur d'une chaîne d'un objet JSON simple (mod.json) : « "cle": "valeur" », échappements de base ; vide sinon
+std::string champ_json(const std::string& s, const char* cle) {
+    const std::string k = std::string("\"") + cle + "\"";
+    size_t i = s.find(k);
+    if (i == std::string::npos) return {};
+    i = s.find_first_not_of(" \t\r\n", i + k.size());
+    if (i == std::string::npos || s[i] != ':') return {};
+    i = s.find_first_not_of(" \t\r\n", i + 1);
+    if (i == std::string::npos || s[i] != '"') return {};
+    std::string r;
+    for (i++; i < s.size() && s[i] != '"'; i++) {
+        if (s[i] == '\\' && i + 1 < s.size()) {
+            const char e = s[++i];
+            r += e == 'n' ? '\n' : e == 't' ? '\t' : e;
+        } else {
+            r += s[i];
+        }
+    }
+    return r.size() > 300 ? r.substr(0, 300) : r;
+}
+}  // namespace
+
+void mods_lister() {
+    g.mods.clear();
+    const std::vector<std::string> actifs = mods_actifs();
+    WIN32_FIND_DATAW fd;
+    const std::wstring base = mods_dossier();
+    HANDLE h = FindFirstFileW((base + ch(L"/*")).c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE) {
+        do {
+            if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+            Mod m;
+            m.id = utf8(fd.cFileName);
+            const std::wstring d = base + ch(L"/") + fd.cFileName;
+            std::string json;
+            for (const std::string& l : lignes_fichier(d + ch(L"/mod.json"))) json += l + "\n";
+            m.nom = wide(champ_json(json, "name"));
+            if (m.nom.empty()) m.nom = fd.cFileName;
+            m.version = wide(champ_json(json, "version"));
+            m.description = wide(champ_json(json, "description"));
+            m.greffon = existe(d + ch(L"/plugin"));
+            m.crochets = existe(d + ch(L"/hooks.txt"));
+            m.actif = std::find(actifs.begin(), actifs.end(), m.id) != actifs.end();
+            g.mods.push_back(std::move(m));
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    std::sort(g.mods.begin(), g.mods.end(), [](const Mod& a, const Mod& b) { return a.nom < b.nom; });
+    // lanceur.log : les mods installés, quand la liste change (rien tant qu'aucun mod n'est installé)
+    static std::wstring dite;
+    std::wstring l;
+    for (const Mod& m : g.mods)
+        l += (l.empty() ? L"" : L", ") + wide(m.id) + (m.version.empty() ? L"" : L" " + m.version) + L" (" +
+             (m.actif ? L"enabled" : L"disabled") + (m.greffon ? L", plugin" : L"") + (m.crochets ? L", hooks" : L"") + L")";
+    if (l.empty() && !dite.empty()) l = L"none";
+    if (!l.empty() && l != dite) {
+        dite = l;
+        jlog(L"mods installed: %ls", l.c_str());
+    }
+}
 int touches_prereglage_courant() { return prereglage_courant(); }   // pour dessin.cpp (page Contrôles)
 int raccourci_etat() {   // pour dessin.cpp (page Réglages) : relu au plus une fois par seconde
     const ULONGLONG t = GetTickCount64();
@@ -2488,6 +2916,8 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (!wcscmp(p, L"souris")) g.page = Page::Controles, g.onglet_controles = 2;
         else if (!wcscmp(p, L"construction")) g.page = Page::Construction;
         else if (!wcscmp(p, L"graphismes")) g.page = Page::Graphismes;
+        else if (!wcscmp(p, L"mods")) g.page = Page::Mods;
+        else if (!wcscmp(p, L"langues")) g.menu_langues = true;
     }
 
     WNDCLASSEXW wc{};
@@ -2525,6 +2955,12 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         MessageBoxW(nullptr, T("affichage_indisponible"), NOM, MB_ICONERROR);   // l'étape en échec est dans lanceur.log
         return 1;
     }
+    // les mods activés dont la bibliothèque a une interface pour l'écran de démarrage (sar_ui_init) : greffons.cpp
+    mods_lister();
+#ifndef _WIN32
+    plat_saisie_texte(greffons::saisie);   // saisie de texte de SDL seulement pendant une ligne de texte d'un mod
+#endif
+    greffons::charger();
     ShowWindow(g.hwnd, SW_SHOW);
     UpdateWindow(g.hwnd);
     fond_relancer();
@@ -2566,6 +3002,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     while (boucle_tour()) {
     }
+    greffons::fermer();
     video_arreter();
     annuler_construction();
     dessin_liberer();
