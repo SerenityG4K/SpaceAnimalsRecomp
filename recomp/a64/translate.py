@@ -262,6 +262,8 @@ def system(w, pc):
             if op2 in (6, 7):  # ISB / SB
                 return Insn(pc, w, SEQ, "__atomic_signal_fence(__ATOMIC_SEQ_CST);", op="isb")
             raise Unimplemented("barrier")
+        if op1 == 0 and crn == 4 and crm == 0 and op2 == 0 and rt == 31:  # FEAT_FlagM CFINV
+            return Insn(pc, w, SEQ, "ctx->cf ^= 1;", op="cfinv")
         if crn == 4 and rt == 31:
             return Insn(pc, w, SEQ, f"/* msr pstate {op1},{op2},#{crm} ignoré */", op="msr_imm")
         raise Unimplemented("hint/barrier")

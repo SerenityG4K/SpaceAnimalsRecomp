@@ -14,6 +14,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 RECOMP = os.path.dirname(HERE)
 sys.path.insert(0, RECOMP)
 
+from a64.translate import translate  # noqa: E402
 import build  # noqa: E402
 import plateforme  # noqa: E402
 
@@ -270,6 +271,42 @@ int main() {
 
 @unittest.skipUnless(sys.platform == "darwin", "Darwin-only native runtime")
 class DarwinRuntimeTest(unittest.TestCase):
+    def test_cfinv_changes_only_carry_and_adc_reads_it(self):
+        cxx, _, _ = build.compilateur_genere()
+        cfinv = translate(0xD500401F, 0x10000).code
+        adc = translate(0x9A1F03E0, 0x10004).code  # ADC X0, XZR, XZR
+        probe = f'''
+#include "cpu.h"
+#include <cstdio>
+
+int main() {{
+    for (uint64_t flags = 0; flags < 16; ++flags) {{
+        CPUState state{{}};
+        CPUState* ctx = &state;
+        const uint64_t before = flags << 28;
+        rt_set_nzcv(ctx, before);
+        {cfinv}
+        {adc}
+        const uint64_t after = rt_get_nzcv(ctx);
+        if (after != (before ^ 0x20000000u) || ctx->x[0] != ((flags & 2) == 0)) {{
+            std::fprintf(stderr, "CFINV/ADC with NZCV=%llx: NZCV=%llx X0=%llu\\n",
+                         (unsigned long long)before, (unsigned long long)after,
+                         (unsigned long long)ctx->x[0]);
+            return 1;
+        }}
+    }}
+    return 0;
+}}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            exe = os.path.join(td, "cfinv")
+            r = subprocess.run([cxx, *build.BASE_FLAGS, *plateforme.cible_darwin(cxx),
+                                "-O2", "-x", "c++", "-o", exe, "-"],
+                               input=probe, capture_output=True, text=True)
+            self.assertEqual(0, r.returncode, r.stderr)
+            r = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(0, r.returncode, r.stderr)
+
     def test_fpcr_rounding_and_crc32c(self):
         cxx, nom, propres = build.compilateur_genere()
         self.assertEqual("clang", nom)
