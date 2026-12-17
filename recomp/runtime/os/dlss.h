@@ -27,6 +27,10 @@ void extensions_peripherique(VkInstance inst, VkPhysicalDevice pd, const VkPhysi
 bool init(VkInstance inst, VkPhysicalDevice pd, VkDevice dev, PFN_vkGetInstanceProcAddr gipa,
           PFN_vkGetDeviceProcAddr gdpa);
 bool pret();
+bool nvidia_disponible();
+bool nvidia_active();
+bool activer_nvidia(bool active);
+bool rendu_actif();
 void couper(const char* raison);   // DLSS abandonné pour la partie (échecs répétés)
 
 struct Image {   // vue passée à NGX
@@ -56,6 +60,15 @@ struct Evaluation {
 // fini cette soumission. Faux en cas d'échec (rien d'enregistré d'utile : le jeu garde alors son anticrénelage pour
 // cette image).
 bool evaluer(VkCommandBuffer cb, const Evaluation& e, uint64_t serie);
+// Rendu neuronal : quatre images en GENERAL à la taille de sortie, profondeur ordinaire, vecteurs en pixels, sans gigue.
+bool evaluer_nr(VkCommandBuffer cb, const Evaluation& e, uint64_t serie);
+bool nr_disponible();
+bool nr_activee();
+bool nr_activer(bool activee);
+bool nr_pret();
+bool nr_actif();
+const char* nr_raison();   // clé de texte du menu
+void nr_echec_rendu(const char* raison);
 // Libère les fonctions mises de côté dont la soumission est finie (`fini` : dernière soumission terminée par le GPU).
 void menage(uint64_t fini);
 // Vrai si la fonction DLSS de ces tailles existe déjà (sinon `evaluer` la crée : quelques centaines de ms).

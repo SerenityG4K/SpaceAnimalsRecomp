@@ -1,0 +1,30 @@
+#version 450
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Le résidu du proxy s'applique à la scène linéaire (Longshot #2503). Les hautes lumières restent dans la scène.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform texture2D scene;
+layout(binding = 1) uniform texture2D proxy;
+layout(binding = 2) uniform texture2D resultat_nr;
+layout(binding = 3, rgba16f) uniform writeonly image2D resultat;
+layout(push_constant) uniform Constantes { ivec2 taille; float force; } pc;
+
+void main() {
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.taille))) return;
+    vec4 c = texelFetch(scene, p, 0);
+    if (pc.force == 0.0) {
+        imageStore(resultat, p, c);
+        return;
+    }
+    vec3 a = texelFetch(proxy, p, 0).rgb;
+    vec3 b = clamp(texelFetch(resultat_nr, p, 0).rgb, 0.0, 1.0);
+    if (any(isnan(b)) || dot(b, b) <= 1e-10) {
+        imageStore(resultat, p, c);
+        return;
+    }
+    float echelle = 1.0 + max(c.r, max(c.g, c.b));
+    vec3 delta = (b * b - a * a) * echelle;
+    vec3 limite = 0.15 * max(c.rgb, vec3(0.05));
+    imageStore(resultat, p, vec4(clamp(c.rgb + pc.force * clamp(delta, -limite, limite), 0.0, 65504.0), c.a));
+}

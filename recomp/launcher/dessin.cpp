@@ -947,13 +947,17 @@ void page_graphismes() {
         selecteur(y, T(modes[mode]), Z_DLSS_G, Z_DLSS_D);
     }
     y += pas;
-    {   // modèle : J, K, L ou M (dlss_model), chacun avec sa courte description
-        const int m = g.reglages.dlss_modele;
-        static const char* const aides[5] = {"reg_dlss_k_aide", "reg_dlss_k_aide", "reg_dlss_m_aide", "reg_dlss_j_aide",
-                                             "reg_dlss_l_aide"};
-        libelle(y, "reg_dlss_modele", aides[std::clamp(m, 0, 4)]);
-        selecteur(y, T(m == 2 ? "dlss_45" : m == 3 ? "dlss_j" : m == 4 ? "dlss_l" : "dlss_4"), Z_DLSSM_G, Z_DLSSM_D,
-                  mode != 0);
+    {   // modèle : J, K, L, M ou DLSS 5 (dlss_model), chacun avec sa courte description
+        const int m = std::clamp(g.reglages.dlss_modele, 1, 5);
+#ifdef _WIN32
+        static constexpr auto aide_nr = "dlss_5_aide";
+#else
+        static constexpr auto aide_nr = "dlss_5_linux";
+#endif
+        static const char* const aides[] = {"reg_dlss_k_aide", "reg_dlss_m_aide", "reg_dlss_j_aide", "reg_dlss_l_aide", aide_nr};
+        static const char* const noms[] = {"dlss_4", "dlss_45", "dlss_j", "dlss_l", "dlss_5"};
+        libelle(y, "reg_dlss_modele", aides[m - 1]);
+        selecteur(y, T(noms[m - 1]), Z_DLSSM_G, Z_DLSSM_D, mode != 0);
     }
     y += pas;
     // FSR d'AMD (2026-11-12) : sur toute carte ; sans effet quand le DLSS sert (le jeu fait le même choix, fsr.cpp), ou

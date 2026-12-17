@@ -49,6 +49,7 @@ MARQUES = os.path.join(FULL, ".preparation")
 sys.path.insert(0, RECOMP)
 import plateforme  # noqa: E402   (Windows / Linux)
 JEU = os.path.join(FULL, "recomp_main" + plateforme.EXE)
+RELAIS_NR = os.path.join(FULL, "sar_nvngx.dll_nr.dll")
 
 TITRE = 0x0400E88025B1A000
 VERSION = 131072                                 # patch 1.2.0 (« 2.0.0 » avant le 2026-12-05 : issues n° 50 et 99)
@@ -77,7 +78,7 @@ DEPENDANCES = {
                                 "mods/*/hooks.txt",
                                 "recomp/a64/*.py", "recomp/runtime/*.h"]),
     "lier": (["recompiler"], ["recomp/link.py", "recomp/plateforme.py", "recomp/runtime/*.cpp", "recomp/runtime/os/*.cpp",
-                              "recomp/runtime/os/*.h",
+                              "recomp/runtime/os/*.h", "recomp/runtime/os/dlss_nr_forwarder.c",
                               "recomp/runtime/plugin/*.h",   # API des greffons (plugin.cpp)
                               # Dear ImGui (menu en jeu), compilée avec le runtime par link.py
                               "recomp/runtime/third_party/imgui/*.cpp", "recomp/runtime/third_party/imgui/*.h",
@@ -417,6 +418,8 @@ def marque(etape):
 
 
 def deja_fait(etape, sig):
+    if etape == "lier" and not plateforme.LINUX and not os.path.isfile(RELAIS_NR):
+        return False
     try:
         return open(marque(etape), encoding="utf-8").read().strip() == sig
     except OSError:
@@ -928,6 +931,8 @@ def e_lier(copie, a):
         lancer(lien, RECOMP)
     if not os.path.exists(JEU):
         raise Echec("the executable was not produced")
+    if not plateforme.LINUX and not os.path.isfile(RELAIS_NR):
+        raise Echec("the Windows DLSS 5 forwarder was not produced")
 
 
 def compter(dossier, motif):
