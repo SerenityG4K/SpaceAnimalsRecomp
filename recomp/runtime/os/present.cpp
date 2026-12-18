@@ -366,6 +366,10 @@ void gfx_present(const float rgba[4], uint64_t frame) {
     g_last = std::max(next, now);
 }
 
+// Souris USB émulée (gfx.h, svc_hid.cpp) : pas encore alimentée sous Windows — la souris du jeu y est
+// déjà prise en charge par Raw Input (hle_kbm.cpp) ; les menus de débogage restent à brancher ici.
+HostMouse host_poll_mouse() { return {}; }
+
 }  // namespace hos
 #else  // !_WIN32
 // ---------------------------------------------------------------- Linux : fenêtre SDL3
@@ -542,6 +546,8 @@ std::atomic<bool> g_borderless{false};   // écrit par le fil principal, lu auss
 std::atomic<int> g_plein_ecran_demande{-1};   // 1 plein écran sans bordure, 0 fenêtré, -1 rien
 std::atomic<bool> g_souris_dedans{false};
 std::atomic<float> g_souris_x{0}, g_souris_y{0};   // curseur dans la fenêtre, en pixels
+std::atomic<uint32_t> g_souris_boutons{0};   // bit 0 gauche, 1 droit, 2 milieu (souris USB émulée, svc_hid.cpp)
+std::atomic<float> g_souris_molette{0};      // crans accumulés pour elle, consommés par host_poll_mouse
 std::mutex g_noms_lk;
 std::vector<std::pair<unsigned, std::string>> g_noms_touches;   // scancode PC → nom sur le clavier du joueur
 
@@ -764,24 +770,49 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
             case SDL_EVENT_MOUSE_WHEEL: {   // menu en jeu : la molette fait défiler ses lignes (crans entiers)
                 static float reste = 0;
                 reste += e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                g_souris_molette.store(g_souris_molette.load() + (e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y));
                 const int crans = (int)reste;
                 reste -= (float)crans;
                 menu::molette(crans);
                 break;
             }
             case SDL_EVENT_MOUSE_BUTTON_DOWN:
-                if (e.button.button == SDL_BUTTON_LEFT) menu::clic(0);
-                else if (e.button.button == SDL_BUTTON_RIGHT) menu::clic(1);
+            case SDL_EVENT_MOUSE_BUTTON_UP: {
+                // l'état et la position (souris USB émulée) viennent aussi des clics : un clic synthétique
+                // sans mouvement préalable doit tout de même porter sa position
+                const float d = w ? SDL_GetWindowPixelDensity(w) : 1.0f;
+                g_souris_x = e.button.x * (d > 0 ? d : 1.0f);
+                g_souris_y = e.button.y * (d > 0 ? d : 1.0f);
+                g_souris_dedans = true;
+                uint32_t bit = 0;
+                if (e.button.button == SDL_BUTTON_LEFT) bit = 1u;
+                else if (e.button.button == SDL_BUTTON_RIGHT) bit = 2u;
+                else if (e.button.button == SDL_BUTTON_MIDDLE) bit = 4u;
+                if (bit) {
+                    const uint32_t v = g_souris_boutons.load();
+                    g_souris_boutons.store(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? v | bit : v & ~bit);
+                }
+                HLOG("gfx", "sdl mouse button event type=0x%x button=%d at (%.0f,%.0f)",
+                     e.type, e.button.button, e.button.x, e.button.y);
+                if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+                    if (e.button.button == SDL_BUTTON_LEFT) menu::clic(0);
+                    else if (e.button.button == SDL_BUTTON_RIGHT) menu::clic(1);
+                }
                 break;
+            }
             case SDL_EVENT_MOUSE_MOTION: {   // en points : passés en pixels de la fenêtre, ceux du menu
                 const float d = w ? SDL_GetWindowPixelDensity(w) : 1.0f;
                 g_souris_x = e.motion.x * (d > 0 ? d : 1.0f);
                 g_souris_y = e.motion.y * (d > 0 ? d : 1.0f);
                 g_souris_dedans = true;
+                {   // diagnostic souris (RECOMP-2461) : les premiers événements, puis un sur 300
+                    static int n = 0;
+                    if (n < 3 || ++n % 300 == 0) HLOG("gfx", "sdl mouse motion event (%.0f,%.0f) n=%d", e.motion.x, e.motion.y, n);
+                }
                 break;
             }
-            case SDL_EVENT_WINDOW_MOUSE_ENTER: g_souris_dedans = true; break;
-            case SDL_EVENT_WINDOW_MOUSE_LEAVE: g_souris_dedans = false; break;
+            case SDL_EVENT_WINDOW_MOUSE_ENTER: g_souris_dedans = true; HLOG("gfx", "sdl mouse enter"); break;
+            case SDL_EVENT_WINDOW_MOUSE_LEAVE: g_souris_dedans = false; HLOG("gfx", "sdl mouse leave"); break;
             default: break;
             }
         } while (SDL_PollEvent(&e));
@@ -916,6 +947,26 @@ void gfx_count_frame(uint64_t frame) {
 }
 
 bool gfx_window_focused() { return g_win.load() && g_focus.load(); }
+
+// Souris de l'hôte pour la souris USB émulée (gfx.h ; svc_hid.cpp l'alimente à 60 Hz).
+HostMouse host_poll_mouse() {
+    HostMouse r;
+    r.x = g_souris_x.load();
+    r.y = g_souris_y.load();
+    r.inside = g_souris_dedans.load() && g_win.load() != nullptr;
+    r.buttons = g_souris_boutons.load();
+    r.wheel = g_souris_molette.exchange(0.0f);
+    {   // diagnostic (RECOMP-2461) : état SDL interrogé directement contre les atomes des événements, toutes les 5 s
+        static int n = 0;
+        if (++n % 300 == 0) {
+            float mx = -1, my = -1;
+            const uint32_t mb = SDL_GetMouseState(&mx, &my);
+            HLOG("gfx", "mouse diag: atomics (%.0f,%.0f) inside=%d buttons=0x%x | SDL_GetMouseState (%.0f,%.0f) buttons=0x%x win=%p focus=%d",
+                 r.x, r.y, (int)r.inside, r.buttons, mx, my, mb, (void*)g_win.load(), (int)g_focus.load());
+        }
+    }
+    return r;
+}
 
 // ---------------------------------------------------------------- services pour le menu en jeu (menu.h)
 namespace menu {

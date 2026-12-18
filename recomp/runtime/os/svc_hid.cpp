@@ -36,6 +36,16 @@ namespace {
 constexpr uint64_t HID_SHMEM_SIZE = 0x40000;
 constexpr uint64_t NPAD_BASE = 0x9A00, NPAD_STRIDE = 0x5000, NPAD_COND = 0x3E200;
 constexpr uint64_t LIFO_FULLKEY = 0x28, LIFO_N = 17, LIFO_ENTRY = 0x30;
+// Souris USB (disposition lue dans le SDK 21, work/sdk.bin, analyse du 2026-12-16 — différente de la
+// Switch 1 : les LIFO souris et tactile ont déménagé) : LIFO à 0x3DC00, même en-tête que les Npad
+// { horodatage, capacité (17), queue, nombre }, entrées de 0x30 octets à +0x20 :
+//   +0x00 u64 séquence (impaire pendant l'écriture), +0x08 n° d'échantillon strictement croissant,
+//   +0x10 s32 x (0..1280), +0x14 s32 y (0..720), +0x18 s32 dx, +0x1c s32 dy (le consommateur du jeu
+//   ignore un déplacement à dx = dy = 0), +0x20/+0x24 s32 molettes, +0x28 u32 boutons (bit 0 gauche,
+//   1 droit, 2 milieu), +0x2c u32 attributs.
+// Le jeu ne lit cette souris que si son input.keyboard_mouse_input_on_nintendo_enabled est vrai
+// (le correctif debug_menu l'active déjà) — ses menus de débogage se pilotent alors à la souris.
+constexpr uint64_t MOUSE_LIFO = 0x3DC00;
 constexpr uint32_t STYLE_FULLKEY = 1u << 0, DEVICE_FULLKEY = 1u << 0;
 // paire de Joy-Con 2 (mode souris) : style « joycon-dual-ms » du jeu, LIFO JoyDual, Joy-Con gauche et droit (types de
 // périphérique de la Switch 1) ; attributs : connectée, Joy-Con gauche connecté, Joy-Con droit connecté
@@ -90,6 +100,7 @@ void write_static(uint8_t* m) {
     st<uint32_t>(n + 0x24, 0xe6e6e6);
     st<uint64_t>(n + LIFO_FULLKEY + 8, LIFO_N);
     if (joycon2()) st<uint64_t>(n + LIFO_JOYDUAL + 8, LIFO_N);
+    st<uint64_t>(m + MOUSE_LIFO + 8, LIFO_N);   // souris USB
     st<uint32_t>(n + 0x4188, joycon2() ? DEVICE_JOYDUAL : DEVICE_FULLKEY);
     st<uint64_t>(n + 0x4190, (1u << 13) | (1u << 14) | (1u << 15));   // utilise +, -, croix
     for (int i = 0; i < 3; i++) st<uint32_t>(n + 0x419c + 4 * i, 4);   // batteries pleines
@@ -141,6 +152,32 @@ void push_npad(uint8_t* m, uint64_t sample, const HostPad& p) {
     lifo_push(n + LIFO_FULLKEY, sample, p, ATTR_CONNECTE);
 }
 
+// un échantillon de la souris USB (même protocole de séquence que lifo_push ; entrées de 0x30 octets)
+void push_mouse(uint8_t* m, uint64_t sample, int x, int y, int dx, int dy, int wx, int wy, uint32_t boutons) {
+    uint8_t* L = m + MOUSE_LIFO;
+    uint64_t tail = ld<uint64_t>(L + 0x10), count = ld<uint64_t>(L + 0x18);
+    uint64_t nt = (tail + 1) % LIFO_N;
+    uint8_t* e = L + 0x20 + nt * LIFO_ENTRY;
+    uint64_t seq = ld<uint64_t>(e);
+    seq = (seq | 1) + 1;                  // pair suivant
+    st<uint64_t>(e, seq - 1);             // impair : écriture en cours
+    uint8_t* s = e + 8;
+    memcpy(s + 0x00, &sample, 8);
+    memcpy(s + 0x08, &x, 4);
+    memcpy(s + 0x0c, &y, 4);
+    memcpy(s + 0x10, &dx, 4);
+    memcpy(s + 0x14, &dy, 4);
+    memcpy(s + 0x18, &wx, 4);
+    memcpy(s + 0x1c, &wy, 4);
+    memcpy(s + 0x20, &boutons, 4);
+    const uint32_t attr = 0;
+    memcpy(s + 0x24, &attr, 4);
+    st<uint64_t>(e, seq);
+    st<uint64_t>(L + 0x00, sample);
+    st<uint64_t>(L + 0x10, nt);
+    st<uint64_t>(L + 0x18, std::min<uint64_t>(count + 1, LIFO_N - 1));
+}
+
 void input_thread() {
     uint64_t sample = 0, last_buttons = ~0ull;
     int last_xinput = -1;
@@ -155,6 +192,40 @@ void input_thread() {
         HostPad p = host_poll_input();
         st<uint32_t>(m + NPAD_COND + 0x8, g_hold_type.load());
         push_npad(m, ++sample, p);
+        // Souris USB émulée : la position du curseur de l'hôte, mise à l'échelle de la fenêtre vers
+        // l'écran logique 1280×720. Un échantillon seulement quand quelque chose change (une vraie
+        // souris immobile n'en produit pas) ; hors de la fenêtre, la dernière position est conservée.
+        {
+            static int sx = 640, sy = 360;             // position logique tenue, centre au départ
+            static uint32_t s_boutons = 0;
+            static bool s_pousse = false;              // un premier état est toujours poussé
+            HostMouse hm = host_poll_mouse();
+            int ww = 0, wh = 0;
+            gfx_window_pixels(&ww, &wh);
+            if (hm.inside && ww > 0 && wh > 0) {
+                int gx = (int)(hm.x * 1280.0f / ww), gy = (int)(hm.y * 720.0f / wh);
+                if (gx < 0) gx = 0; else if (gx > 1280) gx = 1280;
+                if (gy < 0) gy = 0; else if (gy > 720) gy = 720;
+                const int wx = 0, wy = (int)(hm.wheel + (hm.wheel >= 0 ? 0.5f : -0.5f));
+                if (!s_pousse || gx != sx || gy != sy || hm.buttons != s_boutons || wy != 0) {
+                    push_mouse(m, sample, gx, gy, s_pousse ? gx - sx : 0, s_pousse ? gy - sy : 0,
+                               wx, wy, hm.buttons);
+                    if (input_log) {
+                        static int n_mouvements = 0;
+                        if (!s_pousse || hm.buttons != s_boutons)
+                            HLOG("hid", "usb mouse: pos (%d,%d), buttons 0x%x", gx, gy, hm.buttons);
+                        else if (++n_mouvements % 120 == 0)
+                            HLOG("hid", "usb mouse: pos (%d,%d) (moving)", gx, gy);
+                    }
+                    sx = gx, sy = gy;
+                    s_boutons = hm.buttons;
+                    s_pousse = true;
+                }
+            } else if (!s_pousse) {
+                push_mouse(m, sample, sx, sy, 0, 0, 0, 0, 0);   // état initial (centre, rien)
+                s_pousse = true;
+            }
+        }
         if (p.buttons != last_buttons && (g_verbose >= 2 || input_log))
             HLOG("hid", "buttons 0x%llx, sticks (%d,%d) (%d,%d)", (unsigned long long)p.buttons, p.lx, p.ly,
                  p.rx, p.ry);

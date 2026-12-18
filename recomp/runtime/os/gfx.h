@@ -46,6 +46,16 @@ struct HostPad {
     bool xinput = false;   // une manette XInput est branchée
 };
 HostPad host_poll_input();
+// Souris de l'hôte pour la souris USB émulée (svc_hid.cpp ; menus de débogage du jeu, qui se
+// pilotent à la souris) : curseur dans la fenêtre en pixels, boutons (bit 0 gauche, 1 droit,
+// 2 milieu), molette en crans accumulés depuis l'appel précédent (consommés par la lecture).
+struct HostMouse {
+    float x = 0, y = 0;
+    bool inside = false;       // curseur dans la fenêtre (position significative)
+    uint32_t buttons = 0;
+    float wheel = 0;
+};
+HostMouse host_poll_mouse();
 // Vibration envoyée par le jeu (svc_hid.cpp, nn::hid::SendVibrationValue) pour un côté de la manette (0 gauche,
 // 1 droite) : amplitudes 0..1 et fréquences (Hz) des bandes basse et haute ; appliquée par input.cpp à 60 Hz.
 void host_set_vibration(int side, float amp_low, float freq_low, float amp_high, float freq_high);
