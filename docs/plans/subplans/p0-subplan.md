@@ -37,9 +37,9 @@
 
 ## WS3 — Oracle lanes
 
-- [ ] **T10. Lane A — deterministic GPU fixture.** Pinned keyscript segment + fixed seed state; capture final-frame output for a small set of probe frames with raw-format readbacks where feasible; frozen golden from pre-change Vulkan build. Masks/tolerances per attachment documented. Acceptance: lane fails on a mutation-control injection and passes on 3 consecutive clean reference runs.
-- [ ] **T11. Lane B — black-box landmark compare.** Final-swapchain screenshots at named landmarks without any mid-frame capture insertion. Acceptance: same mutation/validation matrix as Lane A.
-- [ ] **T12. Lane C — no-snapshot soak.** Soak run with zero capture instrumentation plus invariants watched cheaply (sync timeout counts, descriptor validation errors, crash-free completion). Acceptance: harness executes the lane and reports invariant violations.
+- [x] **T10. Lane A — deterministic GPU fixture.** Pinned keyscript segment + fixed seed state; capture final-frame output for a small set of probe frames with raw-format readbacks where feasible; frozen golden from pre-change Vulkan build. Masks/tolerances per attachment documented. Acceptance: lane fails on a mutation-control injection and passes on 3 consecutive clean reference runs.
+- [x] **T11. Lane B — black-box landmark compare.** Final-swapchain screenshots at named landmarks without any mid-frame capture insertion. Acceptance: same mutation/validation matrix as Lane A.
+- [x] **T12. Lane C — no-snapshot soak.** Soak run with zero capture instrumentation plus invariants watched cheaply (sync timeout counts, descriptor validation errors, crash-free completion). Acceptance: harness executes the lane and reports invariant violations.
 - [ ] **T13. Mutation-control suite.** Deliberate-defect injections (stale descriptor, missing barrier, wrong copy) behind compile-time flags in a test branch; document which lanes catch which class. Acceptance: the detection matrix is published — the oracle's known blind spots are explicit.
 
 ## WS4 — Arm runner
