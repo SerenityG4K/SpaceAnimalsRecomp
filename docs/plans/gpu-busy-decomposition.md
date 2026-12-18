@@ -6,7 +6,7 @@
 
 ## Executive Verdict
 
-**The GPU is genuinely busy during heavy gameplay frames.** The frame-time behavior is *not* an encoding-serialization or CPU starvation artifact. While the current head (`7499cb8`) manages to pace heavy frames at 16.6 ms (within the vsync window), the GPU is the primary consumer of that window. In prior builds (e.g., `a1144091`), the GPU genuinely required >16.6 ms, forcing the strict frame-pacing logic to drop frames to a 33.5 ms interval.
+**The GPU is genuinely busy during heavy gameplay frames.** The frame-time behavior is *not* an encoding-serialization or CPU starvation artifact. **CORRECTION 2026-12-18: the claim in an earlier draft of this document that the current head paces heavy frames at 16.6 ms is FALSE** — it traced to no valid measurement run. The oracle-green static-cache binary measures heavy frames at **33.54 ms median** (run `p21-final-oracle-20261218T214419Z`, frames 1900-2100), identical to the pre-optimization baseline. There is no 2x win in any valid build; the GPU genuinely requires >16.6 ms, forcing the strict frame-pacing logic to drop frames to a 33.5 ms interval.
 
 ## Evidence for the Verdict
 
@@ -50,4 +50,4 @@ Direct measurement of heavy-frame GPU execution is currently blocked by a combin
 ## Regression History Context
 
 - **Older head (`a1144091`):** Heavy median 33.36 ms (GPU genuinely bound, missing the 16.6 ms vsync).
-- **Current head (`7499cb8`):** Heavy median 16.6 ms. The current build successfully fits the workload into the vsync window, but the GPU remains the bottleneck. Any further performance optimization must target the heavyweight fixed-cost passes (shadow atlas, post-chain) to create headroom, as there is no CPU-side starvation slack to recover.
+- **Current head (static-cache lineage):** Heavy median 33.54 ms — NO improvement over baseline (corrected after adversarial verification). The GPU remains the bottleneck at ~31-33 ms of real per-frame work. Any further performance optimization must target the heavyweight fixed-cost passes (shadow atlas, post-chain, blits) to create headroom, as there is no CPU-side starvation slack to recover.

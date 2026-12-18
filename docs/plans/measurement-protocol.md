@@ -61,30 +61,21 @@ by 100-frame median-passes windows (boundaries <20 / 20–40 / 41–200 / >200).
    window screenshots as a correctness oracle. Render truth comes from `RECOMP_RT_SNAPSHOT`
    readbacks only.
 
-## 4a-revised. Calibration verdicts — CORRECTED after prefill experiment (2026-12-18)
+## 4a-final. Calibration verdicts — SUPERSEDED after adversarial review (2026-12-18, `/tmp/agy-corroborate.md`)
 
-The prefill experiment falsified verdicts 1-2 as originally written. Corrected verdicts:
-
-1. ~~The GPU-elapsed frame time is the floor~~ → **REVISED: the 33 ms heavy-frame floor was an
-   ENCODING-TIMING serialization artifact, not GPU-intrinsic.** With
-   `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` (encode at record time instead of submit time),
-   heavy intervals drop to **16.66 ms with identical workload** (454 passes, 3,753 desc_writes,
-   2 submits). Real GPU work is plausibly ≤16 ms; the GPU was starving between encode bursts.
-2. ~~CPU-side optimization cannot improve throughput~~ → **REVISED: CPU-side encode architecture
-   IS the bottleneck** — but not the part sq0 tested. Moving the same encode work to a GCD thread
-   (async submits) changed nothing because total encode work and its serialization are unchanged;
-   eliminating the deferred-encoding pattern itself (prefill) doubles throughput. The encode cost
-   is structural: 832 desc_allocs + 3,702 desc_writes + 585-966 desc_binds per frame, encoded
-   synchronously inside 2 submit calls that occupy 31-33 ms of the 33 ms frame.
-3. **Prefill output is BROKEN (G0 verdict)**: `UpdateAfterBind` + record-time encoding captures
-   stale/incomplete argument buffers. Frame-2050 RT A/B: reference 47 valid captures, prefill
-   exactly 1 black capture. The speed is real, the output is wrong — this is exactly why MoltenVK
-   force-disables prefill when UpdateAfterBind is enabled. **The descriptor architecture rework
-   (P2) is what makes the 2× prize collectible.**
-4. Resolution-independence of the floor (scale sweep) remains VALID — but it never meant
-   "GPU-bound in a fixed way"; it meant the serialization bubbles dominate at every resolution,
-   consistent with the encode-timing artifact reading.
-5. sq0 (async submits) is neither a win nor harmful — diagnostic value only: it proved the cost
-   is not where the encode executes but WHEN it executes relative to GPU hunger.
-6. Regime markers `submit>8ms` are sync-mode-specific; under async or prefill configs the
-   boundary must be re-derived or regime occupancy compared within-config only.
+1. **prefill = no-op mirage, retracted entirely.** gpu_ms 0.0000 from frame 2; 106/106 RT + 10/10
+   swapchain captures all-zero incl. depth-only passes; vkEndCommandBuffer returns unchecked at
+   vk_render.cpp:7046,11254. The 16.66 ms was virtual-vblank pacing of empty frames. This arm
+   proves nothing about achievable frame time and is excluded from all calibration tables.
+2. **submit_call_ms is backpressure, not CPU work.** Evidence: (a) 145-write and 3,753-write frames
+   hit the same ~30 ms wall; (b) rs100→rs67 moved submit_call exactly with gpu_ms (×0.93);
+   (c) adding ~2 ms cache-hashing CPU shrank submit_call by ~2-3 ms inside a flat interval.
+   draw_verrouille total CPU is 1.3 ms/frame (descriptors 0.43 ms).
+3. **gpu_ms is real per-CB GPU execution time (~31-33 ms heavy) — pass-count-independent**
+   (38-55-pass cutscene frames also cost 31-35 ms), weakly resolution-dependent (×0.93 at 0.67 scale
+   — mostly fixed cost, modest fragment component). Which passes dominate is UNKNOWN until
+   RECOMPUTE_GPU_PROFILE/sample measurements land.
+4. sq0: gpu_thread busy 1.79 ms/frame, syncs awaited 63.76 ms/frame (3 syncs/frame — pipeline FULL,
+   not starving), gpu_ms still 33.1 ms. Queue saturation is the steady state.
+5. Regime markers and all cross-config comparison rules remain as written; hazard 5 stands corrected:
+   prefill arms are not 'gpu columns void' but VOID ENTIRELY.
