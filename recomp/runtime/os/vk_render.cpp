@@ -126,6 +126,7 @@ struct FrameWork {
     uint64_t submits = 0, submits_midframe = 0, submits_present = 0;
     uint64_t desc_allocs = 0, desc_writes = 0, desc_binds = 0, fence_flushes = 0;
     uint64_t bank_cache_hits = 0, bank_cache_misses = 0, bank_cache_evicts = 0, bank_cache_bypasses = 0;
+    uint64_t bank_b2_hits = 0, bank_b2_misses = 0, bank_pilot_hits = 0, bank_pilot_misses = 0;
     // temps par image (ms, P0-T3) : submit_call = dans vkQueueSubmit même (le marqueur de régime,
     // toutes soumissions) ; gpu_wait = attentes du GPU (wait_serial) ; lock/acquire/present_call :
     // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
@@ -9433,7 +9434,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         uint32_t wh[2];
         int32_t vp[4];
     };
-    constexpr int CCH = 64;   // tables directes : l'empreinte choisit l'entrée, les collisions évincent
+    constexpr int CCH = 2048;   // tables directes : l'empreinte choisit l'entrée, les collisions évincent
     static CacheEtage cache[2][CCH];
     static CacheBlocB2 b2cache[CCH];
     static CacheBlocPilote pcache[CCH];
@@ -9528,6 +9529,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                                   !memcmp(bc.sep, s.septex[nvst], sizeof bc.sep) &&
                                   !memcmp(bc.samp, s.sepsamp[nvst], sizeof bc.samp);
                 uint64_t off = bc.off;
+                if (meme) g_fw.bank_b2_hits++;
+                else g_fw.bank_b2_misses++;
                 if (!meme) {
                     off = ring_take(SZ);
                     uint8_t* p = g.ringptr + off;
@@ -9554,6 +9557,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 const bool meme = !sans_cache && pc.gen == g_banques_gen && pc.wh[0] == wh[0] &&
                                   pc.wh[1] == wh[1] && !memcmp(pc.vp, vpl, sizeof vpl);
                 uint64_t off = pc.off;
+                if (meme) g_fw.bank_pilot_hits++;
+                else g_fw.bank_pilot_misses++;
                 if (!meme) {
                     off = ring_take(0x100);
                     float* f = (float*)(g.ringptr + off);
@@ -11226,10 +11231,12 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         if (bank_stats) {
             const uint64_t total = g_fw_last.bank_cache_hits + g_fw_last.bank_cache_misses;
             const double rate = total ? 100.0 * g_fw_last.bank_cache_hits / total : 0.0;
-            HLOG("perf", "bank cache frame %llu: hits=%llu misses=%llu evicts=%llu bypasses=%llu hit_rate=%.2f",
+            HLOG("perf", "bank cache frame %llu: hits=%llu misses=%llu evicts=%llu bypasses=%llu hit_rate=%.2f b2=%llu/%llu pilot=%llu/%llu",
                  (unsigned long long)frame, (unsigned long long)g_fw_last.bank_cache_hits,
                  (unsigned long long)g_fw_last.bank_cache_misses, (unsigned long long)g_fw_last.bank_cache_evicts,
-                 (unsigned long long)g_fw_last.bank_cache_bypasses, rate);
+                 (unsigned long long)g_fw_last.bank_cache_bypasses, rate,
+                 (unsigned long long)g_fw_last.bank_b2_hits, (unsigned long long)g_fw_last.bank_b2_misses,
+                 (unsigned long long)g_fw_last.bank_pilot_hits, (unsigned long long)g_fw_last.bank_pilot_misses);
         }
     }
     // RECOMP_FRAME_CSV=chemin : une ligne par image présentée (P0-T4, schéma v1).
