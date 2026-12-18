@@ -8918,6 +8918,15 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     const uint32_t lv0 = rts[0] ? s.rt_level[0] : s.depth_level;
     uint32_t W = rts[0] ? rts[0]->w : (ds ? ds->w : 1), H = rts[0] ? rts[0]->h : (ds ? ds->h : 1);
     W = std::max(1u, W >> lv0), H = std::max(1u, H >> lv0);
+    // RECOMP_PROBE_SKIP_BIGDEPTH=1 (diagnostic différentiel) : saute les dessins profondeur-seule des grandes
+    // cibles carrées (cascades 4096²). Les deux dimensions doivent passer le seuil : la prépasse principale
+    // 2580×1080 dépasse 2048 en largeur, mais n'est pas une cascade. Interception avant liaison/passe ; les
+    // effacements ClearDepth ne sont pas filtrés ici et continuent d'exécuter leur passe normalement.
+    static const bool probe_skip_bigdepth = getenv("RECOMP_PROBE_SKIP_BIGDEPTH") != nullptr;
+    if (probe_skip_bigdepth && !clear && nrt == 0 && ds && W >= 2048 && H >= 2048) {
+        skip("RECOMP_PROBE_SKIP_BIGDEPTH", prog.label);
+        return;
+    }
     {   // RECOMP_DRAW_WATCH=hash : liaisons des dessins de ce shader (textures séparées → image, cible en cours ?)
         static const char* watch = getenv("RECOMP_DRAW_WATCH");
         static int nlog = 0;
