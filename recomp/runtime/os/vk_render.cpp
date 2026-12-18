@@ -9517,10 +9517,10 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 // tableaux 2D, volumes 3D — et sur un échantillonneur lié, ss10-12)
                 constexpr uint32_t SZ = 0x680;
                 uint64_t h = 14695981039346656037ull;
-                h = fnv1a(s.tex[nvst], sizeof s.tex[nvst], h);
-                h = fnv1a(s.img[nvst], sizeof s.img[nvst], h);
-                h = fnv1a(s.septex[nvst], sizeof s.septex[nvst], h);
-                h = fnv1a(s.sepsamp[nvst], sizeof s.sepsamp[nvst], h);
+                h = fnv1a(s.tex[nvst], 32 * sizeof(uint64_t), h);
+                h = fnv1a(s.img[nvst], 8 * sizeof(uint64_t), h);
+                h = fnv1a(s.septex[nvst], 64 * sizeof(uint64_t), h);
+                h = fnv1a(s.sepsamp[nvst], 32 * sizeof(uint64_t), h);
                 CacheBlocB2& bc = b2cache[h & (CCH - 1)];
                 const bool meme = !sans_cache && !surveille && bc.gen == g_banques_gen &&
                                   !memcmp(bc.tex, s.tex[nvst], sizeof bc.tex) &&
