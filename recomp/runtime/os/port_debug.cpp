@@ -20,7 +20,12 @@ namespace {
 std::atomic<int> g_pulse{0};
 }
 
-uint32_t port_debug_enabled() { return hos::settings().debug_menu ? 1u : 0u; }
+uint32_t port_debug_enabled() {
+  // lu une seule fois : la porte A1 et le site A2 doivent voir la même valeur,
+  // même si le réglage devenait modifiable en cours de partie un jour.
+  static const uint32_t v = hos::settings().debug_menu ? 1u : 0u;
+  return v;
+}
 
 uint32_t port_debug_needs_close() {
   // debug_menu est figé au démarrage : « activé puis désactivé en cours de

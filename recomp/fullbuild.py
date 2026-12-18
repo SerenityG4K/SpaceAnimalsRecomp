@@ -489,6 +489,24 @@ def write_manifest(names):
     if not path:
         nups = [f for f in os.listdir(proj) if f.endswith(".nup")]
         path = os.path.join(proj, nups[0]) if nups else None
+    if os.environ.get("RECOMP_NUP") and path and not os.path.exists(path):
+        print(f"manifeste: ATTENTION — RECOMP_NUP={path} n'existe pas, le romfs sera vide", file=sys.stderr)
+        path = None
+    elif not path or not os.path.exists(path):
+        # reprise du manifeste précédent : recompiler sans RECOMP_NUP ne doit pas vider le romfs
+        # (sinon le jeu avorte dans nn::fs::OpenDirectory au démarrage — le manifeste est alors muet).
+        old = os.path.join(FULL, "manifest.txt")
+        if os.path.exists(old):
+            for l in open(old, encoding="utf-8"):
+                if l.startswith("nup ") and os.path.exists(l.split(None, 1)[1].strip()):
+                    path = l.split(None, 1)[1].strip()
+                    print(f"manifeste: nup repris du manifeste précédent ({path})")
+                    break
+            else:
+                path = None
+        if not path:
+            print("manifeste: ATTENTION — aucun .nup trouvé (RECOMP_NUP absent), le romfs sera vide "
+                  "et le jeu avortera au démarrage", file=sys.stderr)
     if path:
         sys.path.insert(0, os.path.join(proj, "tools"))
         import nup as nupmod
