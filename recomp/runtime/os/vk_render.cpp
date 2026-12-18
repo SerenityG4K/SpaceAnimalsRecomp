@@ -3015,6 +3015,16 @@ void free_done_staging() {
 // RECOMP_TEX_WRITE_BATCH=1 (essai) : les écritures sont mises de côté et faites en un seul appel juste avant la
 // soumission. Essayé le 2026-11-11 en cherchant la cause des pics de mémoire : 7 109 écritures en 148 appels sur
 // 2 minutes, sans effet sur le pic (qui vient du compilateur du pilote), donc pas activé.
+// Signature de travail de l'image en cours (P0-T2) : compteurs remis à zéro à chaque présentation,
+// l'instantané de l'image présentée est dans g_fw_last (ligne CSV). desc_writes compte les ÉLÉMENTS
+// écrits (le coût), pas les appels ; submits_midframe distingue les soumissions hors présentation.
+struct FrameWork {
+    uint64_t passes = 0, rt_begins = 0, dispatches = 0, copies = 0;
+    uint64_t submits = 0, submits_midframe = 0, submits_present = 0;
+    uint64_t desc_allocs = 0, desc_writes = 0, desc_binds = 0, fence_flushes = 0;
+};
+FrameWork g_fw, g_fw_last;
+
 void flush_tex_writes() {
     if (g.tex_pending.empty()) return;
     std::vector<VkWriteDescriptorSet> ws(g.tex_pending.size());
@@ -3029,6 +3039,7 @@ void flush_tex_writes() {
         ws[i].pImageInfo = &t.ii;
     }
     vkUpdateDescriptorSets(g.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
+    g_fw.desc_writes += (uint32_t)ws.size();
     g.tex_write_calls++;
     g.tex_pending.clear();
 }
@@ -3388,7 +3399,7 @@ bool alloc_bank_sets(uint32_t set_mask, VkDescriptorSet* out) {
         dai.descriptorSetCount = n;
         dai.pSetLayouts = lays;
         VkResult r = vkAllocateDescriptorSets(g.dev, &dai, out);
-        if (r == VK_SUCCESS) return true;
+        if (r == VK_SUCCESS) { g_fw.desc_allocs += n; return true; }
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return false;
         s.dcur++;
     }
@@ -3436,6 +3447,7 @@ void end_render() {
     if (!g.in_render) return;
     vkCmdEndRendering(g.cb);
     g.in_render = false;
+    g_fw.passes++;
 
     static const bool old_end = getenv("RECOMP_OLD_END_BARRIER") != nullptr;
     static const bool no_att = getenv("RECOMP_NO_ATT_BARRIER") != nullptr;
@@ -6913,6 +6925,8 @@ struct DrawTimer {
 // réutilisation ; les relectures de diagnostic (captures) imposent d'attendre le GPU tout de suite.
 uint64_t submit_cb(const char* where, VkSemaphore wait_bin = VK_NULL_HANDLE, VkSemaphore signal_bin = VK_NULL_HANDLE) {
     flush_tex_writes();   // RECOMP_TEX_WRITE_BATCH : écritures du jeu de textures de cet enregistrement (voir tex_write)
+    g_fw.submits++;
+    if (!strcmp(where, "presentation")) g_fw.submits_present++;
     Vk::Slot& s = g.slots[g.slot];
     const uint64_t val = ++g.submitted;
     VkSemaphore sig[2] = {g.timeline, signal_bin};
@@ -6950,6 +6964,7 @@ uint64_t submit_cb(const char* where, VkSemaphore wait_bin = VK_NULL_HANDLE, VkS
 // soumet le travail enregistré sans attendre le GPU (verrou g_vk_lk déjà pris) ; 0 si rien à soumettre
 uint64_t submit_locked(const char* where) {
     if (!g.ok || !g.recording) return 0;
+    g_fw.submits_midframe++;
     end_render();
     ft_end(false, 0);
     vkEndCommandBuffer(g.cb);
@@ -6959,6 +6974,7 @@ uint64_t submit_locked(const char* where) {
 // soumet le travail enregistré et attend que le GPU ait tout fini (verrou g_vk_lk déjà pris)
 void flush_locked(const char* where) {
     if (!g.ok) return;
+    g_fw.fence_flushes++;
     submit_locked(where);
     wait_serial(g.submitted, where);
 }
@@ -7570,6 +7586,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
         w[i].pImageInfo = &ii[i];
     }
     vkUpdateDescriptorSets(g.dev, 7, w, 0, nullptr);
+    g_fw.desc_writes += 7;
     constexpr VkImageAspectFlags COUL = VK_IMAGE_ASPECT_COLOR_BIT;
     constexpr VkPipelineStageFlags2 CALCUL = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT, TOUT = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
                                     COPIE = VK_PIPELINE_STAGE_2_TRANSFER_BIT, RIEN = VK_PIPELINE_STAGE_2_NONE;
@@ -7582,6 +7599,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     barrieres_images(b, 2, true);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[0]);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[0], 0, 1, &sets[0], 0, nullptr);
+    g_fw.desc_binds++;
     const struct {
         float echelle_mv[2];
         int32_t taille[2];
@@ -7589,6 +7607,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
              {(int32_t)rw, (int32_t)rh}};
     vkCmdPushConstants(g.cb, g_dl.pl[0], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc0, &pc0);
     vkCmdDispatch(g.cb, (rw + 7) / 8, (rh + 7) / 8, 1);
+    g_fw.dispatches++;
     // 2. DLSS : entrées en lecture, sortie en écriture (états demandés par NGX)
     b[0] = barriere_image(g_dl.rvb.img, COUL, CALCUL, ECRIT, CALCUL, LIT, VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
@@ -7648,12 +7667,14 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     barrieres_images(b, 4);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[1]);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[1], 0, 1, &sets[1], 0, nullptr);
+    g_fw.desc_binds++;
     const struct {
         int32_t taille[2];
         uint32_t reinhard, rien;
     } pc1 = {{(int32_t)sw, (int32_t)sh}, mot14 & 1u, 0};
     vkCmdPushConstants(g.cb, g_dl.pl[1], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc1, &pc1);
     vkCmdDispatch(g.cb, (sw + 7) / 8, (sh + 7) / 8, 1);
+    g_fw.dispatches++;
     if (partage) {   // écran partagé : dessin d'origine (anticrénelage du jeu) dans les deux cibles, DLSS à droite
         g_dl.dans_partage = true;
         DrawTimer dtm;
@@ -7773,18 +7794,21 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
             wr[i].pImageInfo = &ii[i];
         }
         vkUpdateDescriptorSets(g.dev, 3, wr, 0, nullptr);
+        g_fw.desc_writes += 3;
         b[0] = barriere_image(g_dl.lin.img, COUL, TOUT, MEM, VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT,
                               VK_ACCESS_2_SHADER_STORAGE_READ_BIT | VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT,
                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
         barrieres_images(b, 1, true);   // + toutes les écritures (cible du jeu, copie base) → lectures du calcul
         vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[2]);
         vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[2], 0, 1, &set, 0, nullptr);
+        g_fw.desc_binds++;
         const struct {
             int32_t taille[2];
             float echelle_uv[2];
         } pc = {{(int32_t)g_dl.lin.w, (int32_t)g_dl.lin.h}, {echelle[0], echelle[1]}};
         vkCmdPushConstants(g.cb, g_dl.pl[2], VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
         vkCmdDispatch(g.cb, (g_dl.lin.w + 7) / 8, (g_dl.lin.h + 7) / 8, 1);
+        g_fw.dispatches++;
         if (g_dl.recompositions++ == 0)
             HLOG("dlss", "what the game draws after taa_resolve (crosshair...) is taken back from its image");
     }
@@ -9076,6 +9100,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         ri.pStencilAttachment = ds && has_stencil(ds->fmt) ? &da : nullptr;
         vkCmdBeginRendering(g.cb, &ri);
         g.in_render = true;
+        g_fw.rt_begins++;
         g.att.clear();
         for (int i = 0; i < nrt; i++)
             if (rts[i]) {
@@ -9564,11 +9589,12 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         w.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
         w.pBufferInfo = &dbg_info;
     }
-    if (nw) vkUpdateDescriptorSets(g.dev, nw, writes, 0, nullptr);
+    if (nw) { vkUpdateDescriptorSets(g.dev, nw, writes, 0, nullptr); g_fw.desc_writes += nw; }
     g.banques_repris += (repris[0] ? 1 : 0) + (repris[1] ? 1 : 0);
     g.banques_faits += (repris[0] ? 0 : 1) + (repris[1] ? 0 : 1);
     VkDescriptorSet all[3] = {sets[0], sets[1], g.texset};
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all, 0, nullptr);
+    g_fw.desc_binds++;
     vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     dtm.mark();   // 4 : descripteurs
     // ---- tampons de sommets (chaque flux une fois par dessin : plusieurs attributs lisent souvent le même)
@@ -10162,6 +10188,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     note_shader(cs);
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set, 0, nullptr);
+    g_fw.desc_binds++;
     vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 2, 1, &g.texset, 0, nullptr);
     vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     std::string mk;
@@ -10174,6 +10201,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     }
     const int pq = prof_begin();
     vkCmdDispatch(g.cb, gx, gy, gz);
+    g_fw.dispatches++;
     if (pq >= 0) prof_end(pq, prog.label + " [calcul " + cs->hash + "]");
     if (g.checkpoints) mark("after " + mk);
     barrier_all();
@@ -10319,6 +10347,7 @@ void copy_buffer_to_texture(uint64_t src, uint64_t texkey, uint32_t level, uint3
     std::lock_guard<std::mutex> lk(g_vk_lk);
     ensure_init();
     if (!g.ok) return;
+    g_fw.copies++;
     begin_frame();
     Image* im = get_image(texkey);
     if (!im) return;
@@ -10454,6 +10483,7 @@ bool copy_buffer(uint64_t src, uint64_t dst, uint64_t size) {
     std::lock_guard<std::mutex> lk(g_vk_lk);
     ensure_init();
     if (!g.ok || !size) return false;
+    g_fw.copies++;
     if (src < dst + size && dst < src + size) return false;   // chevauchement : copie processeur (memmove)
     VkBuffer sb, db;
     uint64_t so, dof;
@@ -10494,6 +10524,7 @@ void copy_texture_to_texture(uint64_t skey, uint32_t slevel, uint32_t slayer, co
     std::lock_guard<std::mutex> lk(g_vk_lk);
     ensure_init();
     if (!g.ok) return;
+    g_fw.copies++;
     begin_frame();
     static const bool no_c2c = getenv("RECOMP_NO_TEX_COPY") != nullptr;   // diagnostic : ancien comportement
     if (no_c2c) return;
@@ -11079,6 +11110,10 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         }
         avant = t_pr;
     }
+    // signature de travail de l'image qui se présente : figée ici, avant la ligne CSV, pour que la
+    // ligne porte les compteurs de CETTE image (la remise à zéro a lieu tout de suite après — le peu
+    // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
+    g_fw_last = g_fw, g_fw = FrameWork();
     // RECOMP_FRAME_CSV=chemin : intervalle réel de présentation par image (ms) + temps GPU de la dernière
     // image bilan, pour les percentiles p50/p95/p99 hors profilage. Indépendant de RECOMP_PERF (qui fausse
     // la cadence). N'écrit rien tant que la variable n'est pas posée.
@@ -11087,10 +11122,14 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         static FILE* fcsv = nullptr;
         static bool csv_init = false;
         static std::chrono::steady_clock::time_point prev_pr;
-        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame\n"); }
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes\n"); }
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
-            fprintf(fcsv, "%llu,%.4f,%.4f,%llu\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame);
+            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
+                    (unsigned long long)g_fw_last.passes, (unsigned long long)g_fw_last.rt_begins, (unsigned long long)g_fw_last.dispatches,
+                    (unsigned long long)g_fw_last.copies, (unsigned long long)g_fw_last.submits, (unsigned long long)g_fw_last.submits_midframe,
+                    (unsigned long long)g_fw_last.submits_present, (unsigned long long)g_fw_last.desc_allocs, (unsigned long long)g_fw_last.desc_writes,
+                    (unsigned long long)g_fw_last.desc_binds, (unsigned long long)g_fw_last.fence_flushes);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
