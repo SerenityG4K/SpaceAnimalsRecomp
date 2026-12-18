@@ -9450,10 +9450,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         }
         return h;
     };
-    auto emplacement_cache = [&](const ShaderMod* sm, int n, const int* bq, const VkDescriptorBufferInfo* ii) {
+    auto emplacement_cache = [&](const ShaderMod*, int n, const int* bq, const VkDescriptorBufferInfo* ii) {
         uint64_t h = 14695981039346656037ull;
-        const uintptr_t sp = (uintptr_t)sm;
-        h = fnv1a(&sp, sizeof sp, h);
         if (n > 0) {
             h = fnv1a(bq, (size_t)n * sizeof(int), h);
             h = fnv1a(ii, (size_t)n * sizeof(VkDescriptorBufferInfo), h);
@@ -9636,7 +9634,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         cache_slot[si] = emplacement_cache(sm, nb[si], banques[si], infos[si]);
         CacheEtage& ce = cache[si][cache_slot[si]];
         if (!sans_cache && !(surveille && si == 1)) {
-            if (ce.gen == g_banques_gen && ce.sm == sm && ce.n == nb[si] &&
+            if (ce.gen == g_banques_gen && ce.n == nb[si] &&
                 !memcmp(ce.banques, banques[si], (size_t)nb[si] * sizeof(int)) &&
                 !memcmp(ce.infos, infos[si], (size_t)nb[si] * sizeof(VkDescriptorBufferInfo))) {
                 sets[si] = ce.set, repris[si] = true, cache_hit[si] = true;
