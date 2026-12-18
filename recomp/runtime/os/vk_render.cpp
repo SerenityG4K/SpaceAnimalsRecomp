@@ -265,8 +265,6 @@ struct ShaderMod {
     bool glob = false;                          // accès à la mémoire globale (ligne « glob » des métadonnées)
 };
 
-constexpr uint32_t BANK_UBOS = 31;
-
 struct Vk {
     bool ok = false, failed = false;
     VkInstance inst = VK_NULL_HANDLE;
@@ -371,9 +369,6 @@ struct Vk {
     struct DescBindState {
         VkDescriptorSet set[3] = {};
         VkPipelineLayout layout[3] = {};
-        // Décalages dynamiques des jeux de banques (liaison, pas contenu du descripteur).
-        uint32_t dyn[3][BANK_UBOS] = {};
-        uint8_t dyn_n[3] = {};
     } desc_gfx, desc_cmp;
     VkDescriptorSetLayout dsl_banks[2]{}, dsl_tex = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
@@ -491,6 +486,7 @@ constexpr uint32_t TEX_MAX = 16384, SAMP_MAX = 4096;
 // Emplacements du tableau d'échantillonneurs SMP : les identifiants du jeu (12 bits, 4096) ne tiennent
 // pas dans la limite d'un étage Metal (996) ; la table smt (liaison 7) traduit vers ce tableau compact.
 constexpr uint32_t SAMP_COMPACT = 512;
+constexpr uint32_t BANK_UBOS = 31;
 // Mots de taille poussés par dessin (bloc CBS de glsl.py) : vsz[31] à l'octet 0, fsz[31] à l'octet 128.
 constexpr uint32_t BANK_SIZES_VSZ_OFFSET = 0, BANK_SIZES_FSZ_OFFSET = 128, BANK_SIZES_BYTES = 252;
 constexpr VkShaderStageFlags BANK_ALL_STAGES = VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT;
@@ -871,7 +867,7 @@ bool create_layouts() {
     // de constantes (glsl.py) ; liaison 31 : tampon de stockage de débogage (RECOMP_DBG_SSBO)
     std::vector<VkDescriptorSetLayoutBinding> b(BANK_UBOS + 1);
     for (uint32_t i = 0; i < b.size(); i++)
-        b[i] = {i, i == BANK_UBOS ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 1, 0, nullptr};
+        b[i] = {i, i == BANK_UBOS ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, 0, nullptr};
     std::vector<VkDescriptorBindingFlags> bf(b.size(), VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
     VkDescriptorSetLayoutBindingFlagsCreateInfo bfi{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO};
     bfi.bindingCount = (uint32_t)b.size();
@@ -1214,7 +1210,7 @@ struct DarwinVkPreflight {
         limit("boundDescriptorSets", 3, l.maxBoundDescriptorSets);
         limit("pushConstantsSize", BANK_SIZES_BYTES, l.maxPushConstantsSize);
         limit("bankUniformBuffersPerStage", banks_per_stage * BANK_UBOS, l.maxPerStageDescriptorUniformBuffers);
-        limit("bankUniformBuffersDynamicPerPipeline", 2 * BANK_UBOS, l.maxDescriptorSetUniformBuffersDynamic);
+        limit("bankUniformBuffersPerPipeline", 2 * BANK_UBOS, l.maxDescriptorSetUniformBuffers);
         limit("bankStorageBuffersPerStage", banks_per_stage, l.maxPerStageDescriptorStorageBuffers);
         limit("storageBuffersPerPipeline", 3, l.maxDescriptorSetStorageBuffers);   // banques (2) + table smt (1)
         limit("bankResourcesPerStage", bank_total, l.maxPerStageResources);
@@ -2088,13 +2084,12 @@ bool bank_from_guest(uint64_t addr, uint64_t size, VkDescriptorBufferInfo* bi) {
     VkBuffer b;
     uint64_t o;
     if (!find_pool(addr, size, &b, &o)) return false;
-    if (o % g.ubo_align == 0 && o <= 0xffffffffull) {   // les décalages dynamiques Vulkan sont sur 32 bits
+    if (o % g.ubo_align == 0) {
         *bi = {b, o, size};
         return true;
     }
     static int nmis = 0;
-    if (nmis++ < 5) HLOG("vk", "uniform buffer %s (0x%llx): copied into the ring",
-                         o % g.ubo_align ? "misaligned" : "beyond the dynamic-offset range", (unsigned long long)addr);
+    if (nmis++ < 5) HLOG("vk", "misaligned uniform buffer (0x%llx): copied into the ring", (unsigned long long)addr);
     uint64_t off = ring_take(size);
     memcpy(g.ringptr + off, (const void*)GPTR(addr), size);
     *bi = {g.ring, off, size};
@@ -3392,7 +3387,7 @@ void begin_frame() {
 // Pools de descripteurs des banques (jeux 0 / 1) : chaîne par emplacement, allongée à l'épuisement.
 VkDescriptorPool new_bank_pool() {
     constexpr uint32_t SETS = 4096;
-    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, BANK_UBOS * SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS}};
+    VkDescriptorPoolSize ps[2] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, BANK_UBOS * SETS}, {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, SETS}};
     VkDescriptorPoolCreateInfo pci{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pci.maxSets = SETS;
     pci.poolSizeCount = 2;
@@ -3431,50 +3426,24 @@ bool alloc_bank_sets(uint32_t set_mask, VkDescriptorSet* out) {
 // Lie les seuls jeux qui ont changé dans ce tampon de commandes. Les indices sont suivis même quand
 // la disposition diffère (passes DLSS) : une même poignée sous une autre disposition est réémise.
 void bind_desc_tracked(VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t count,
-                       const VkDescriptorSet* sets, const uint32_t* dyn = nullptr, const uint32_t* dyn_counts = nullptr) {
+                       const VkDescriptorSet* sets) {
     if (!count) return;
     Vk::DescBindState& st = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? g.desc_gfx : g.desc_cmp;
-    auto ndyn = [&](uint32_t k) { return dyn_counts ? dyn_counts[k] : 0; };
-    auto base_dynamique = [&](uint32_t k) -> const uint32_t* {
-        if (!dyn) return nullptr;
-        uint32_t off = 0;
-        for (uint32_t j = 0; j < k; j++) off += ndyn(j);
-        return dyn + off;
-    };
-    auto meme = [&](uint32_t k) {
-        const uint32_t idx = first + k;
-        if (idx >= 3 || st.set[idx] != sets[k] || st.layout[idx] != layout) return false;
-        const uint32_t n = ndyn(k);
-        if (n > BANK_UBOS || st.dyn_n[idx] != n) return false;
-        return !n || !memcmp(st.dyn[idx], base_dynamique(k), (size_t)n * sizeof(uint32_t));
-    };
     uint32_t k = 0;
     while (k < count) {
-        if (meme(k)) {
+        uint32_t idx = first + k;
+        const bool deja = idx < 3 && st.set[idx] == sets[k] && st.layout[idx] == layout;
+        if (deja) {
             k++;
             continue;
         }
         const uint32_t start = k;
-        const uint32_t* pdyn = base_dynamique(start);
-        uint32_t ndyntot = 0;
         do {
-            const uint32_t idx = first + k;
-            const uint32_t n = ndyn(k);
-            if (idx < 3) {
-                st.set[idx] = sets[k], st.layout[idx] = layout;
-                if (n <= BANK_UBOS) {
-                    st.dyn_n[idx] = (uint8_t)n;
-                    memset(st.dyn[idx], 0, sizeof st.dyn[idx]);
-                    if (n) memcpy(st.dyn[idx], base_dynamique(k), (size_t)n * sizeof(uint32_t));
-                } else {
-                    st.dyn_n[idx] = 255;   // hors du suivi compact : relié à chaque fois
-                }
-            }
-            ndyntot += n;
+            idx = first + k;
+            if (idx < 3) st.set[idx] = sets[k], st.layout[idx] = layout;
             k++;
-        } while (k < count && !meme(k));
-        vkCmdBindDescriptorSets(g.cb, point, layout, first + start, k - start, sets + start, ndyntot,
-                                ndyntot ? pdyn : nullptr);
+        } while (k < count && !(first + k < 3 && st.set[first + k] == sets[k] && st.layout[first + k] == layout));
+        vkCmdBindDescriptorSets(g.cb, point, layout, first + start, k - start, sets + start, 0, nullptr);
         g_fw.desc_binds++;
     }
 }
@@ -9506,8 +9475,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         memset(g.dbgptr, 0, 65536);
     }
     VkDescriptorSet sets[2] = {};
-    VkDescriptorBufferInfo infos[2][NBQ];   // canoniques : décalage nul, le vrai décalage est lié dynamiquement
-    uint32_t dynoff[2][BANK_UBOS] = {};     // par étage et numéro de liaison, comme l'exige vkCmdBindDescriptorSets
+    VkDescriptorBufferInfo infos[2][NBQ];
     int banques[2][NBQ];
     int nb[2] = {0, 0};
     // Tailles vraies des banques (mots) poussées aux shaders, qui bornent leurs lectures de constantes
@@ -9662,10 +9630,6 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 else if (bank >= 3 && bank - 3 < 32 && s.ubo[nvst][bank - 3].addr && ubo_ok)
                     stg[bank] = (uint32_t)(std::min<uint64_t>(s.ubo[nvst][bank - 3].size, bi.range) / 4);   // plancher : l'arrondi supérieur lisait jusqu'à 3 octets après la fin du tampon
             }
-            if (bank < BANK_UBOS) {
-                dynoff[si][bank] = (uint32_t)bi.offset;
-                bi.offset = 0;
-            }
             banques[si][nb[si]] = bank;
             infos[si][nb[si]++] = bi;
         }
@@ -9683,13 +9647,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             uint64_t hc = 14695981039346656037ull;
             if (nb[si] > 0) {
                 hc = fnv1a(banques[si], (size_t)nb[si] * sizeof(int), hc);
-                for (int k = 0; k < nb[si]; k++) {   // borne exacte CONTREFACTUELLE : le cache réel ignore ce décalage
-                    const int bank = banques[si][k];
-                    const uint32_t off = bank < BANK_UBOS ? dynoff[si][bank] : 0;
-                    hc = fnv1a(&infos[si][k].buffer, sizeof infos[si][k].buffer, hc);
-                    hc = fnv1a(&off, sizeof off, hc);
-                    hc = fnv1a(&infos[si][k].range, sizeof infos[si][k].range, hc);
-                }
+                hc = fnv1a(infos[si], (size_t)nb[si] * sizeof(VkDescriptorBufferInfo), hc);
             }
             uint64_t hs = hc;
             const uintptr_t sp = (uintptr_t)sm;
@@ -9741,7 +9699,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             w.dstSet = sets[si];
             w.dstBinding = (uint32_t)banques[si][k];
             w.descriptorCount = 1;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             w.pBufferInfo = &infos[si][k];
         }
         CacheEtage& ce = cache[si][cache_slot[si]];
@@ -9770,11 +9728,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     g.banques_repris += (repris[0] ? 1 : 0) + (repris[1] ? 1 : 0);
     g.banques_faits += (repris[0] ? 0 : 1) + (repris[1] ? 0 : 1);
     VkDescriptorSet all[3] = {sets[0], sets[1], g.texset};
-    uint32_t dynflat[2 * BANK_UBOS];
-    memcpy(dynflat, dynoff[0], sizeof dynoff[0]);
-    memcpy(dynflat + BANK_UBOS, dynoff[1], sizeof dynoff[1]);
-    const uint32_t ndyn[3] = {BANK_UBOS, BANK_UBOS, 0};
-    bind_desc_tracked(VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all, dynflat, ndyn);
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all);
     vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     dtm.mark();   // 4 : descripteurs
     // ---- tampons de sommets (chaque flux une fois par dessin : plusieurs attributs lisent souvent le même)
@@ -10268,8 +10222,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
         skip("compute descriptors exhausted", prog.label);
         return;
     }
-    std::vector<VkDescriptorBufferInfo> infos(cs->banks.size());   // canoniques : vrais décalages liés dynamiquement
-    uint32_t cdyn[BANK_UBOS] = {};
+    std::vector<VkDescriptorBufferInfo> infos(cs->banks.size());
     // Tailles vraies des banques (mots), moitié vsz lue par le calcul (glsl.py) ; zéro ailleurs.
     uint32_t szs[BANK_SIZES_BYTES / 4] = {};
     std::vector<VkWriteDescriptorSet> writes;
@@ -10351,10 +10304,6 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
             auto& u = s.ubo[5][bank - 3];
             ubo_ok = bank_from_guest(u.addr, u.size, &bi);
         }
-        if (bank < BANK_UBOS) {
-            cdyn[bank] = (uint32_t)bi.offset;
-            bi.offset = 0;
-        }
         infos[k] = bi;
         if (bank < BANK_UBOS) {
             if (bank == 0) szs[bank] = 0x1000 / 4;   // banque pilote : entièrement établie par le runtime
@@ -10365,15 +10314,14 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
         w.dstSet = set;
         w.dstBinding = bank;
         w.descriptorCount = 1;
-        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+        w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         w.pBufferInfo = &infos[k];
         writes.push_back(w);
     }
     if (!writes.empty()) vkUpdateDescriptorSets(g.dev, (uint32_t)writes.size(), writes.data(), 0, nullptr);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     note_shader(cs);
-    const uint32_t ndyn0[1] = {BANK_UBOS};
-    bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set, cdyn, ndyn0);
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set);
     bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 2, 1, &g.texset);
     vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     std::string mk;
