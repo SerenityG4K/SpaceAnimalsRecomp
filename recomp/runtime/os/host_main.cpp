@@ -1030,6 +1030,10 @@ int main(int argc, char** argv) {
         if (m.name == "sdk") { g_sdk_lo = m.base; g_sdk_hi = m.base + m.size; }
     }
     if (trace_api) rt_call_hook = api_trace;
+    else if (getenv("RECOMP_DEBUG_TRACE")) {
+        extern void sonde_appel_indirect(CPUState*, uint64_t);
+        rt_call_hook = sonde_appel_indirect;
+    }
     HLOG("main", "%zu functions in the dispatch table", rt_dispatch_table().size());
     uint64_t start = find_export("_ZN2nn4init5StartEmmPFvvES2_S2_");
     if (!start || !rt_lookup(start)) panic("nn::init::Start not found");
