@@ -125,6 +125,7 @@ struct FrameWork {
     uint64_t passes = 0, rt_begins = 0, dispatches = 0, copies = 0;
     uint64_t submits = 0, submits_midframe = 0, submits_present = 0;
     uint64_t desc_allocs = 0, desc_writes = 0, desc_binds = 0, fence_flushes = 0;
+    uint64_t bank_cache_hits = 0, bank_cache_misses = 0, bank_cache_evicts = 0, bank_cache_bypasses = 0;
     // temps par image (ms, P0-T3) : submit_call = dans vkQueueSubmit même (le marqueur de régime,
     // toutes soumissions) ; gpu_wait = attentes du GPU (wait_serial) ; lock/acquire/present_call :
     // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
@@ -9390,17 +9391,44 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         int n = 0;
         int banques[NBQ];
         VkDescriptorBufferInfo infos[NBQ];
-        uint64_t b2_gen = 0, b2_off = 0;   // dernier bloc de banque 2 écrit dans l'anneau, et ses sources
-        uint64_t b2_tex[32], b2_img[8], b2_sep[64], b2_samp[32];
-        uint64_t p_gen = 0, p_off = 0;     // dernier bloc de banque 0x18
-        uint32_t p_wh[2];
-        int32_t p_vp[4];
     };
-    static CacheEtage cache[2];
+    // Les blocs de l'anneau sont réutilisés par contenu, indépendamment des jeux de descripteurs : une
+    // éviction du cache ci-dessus ne fait plus réécrire la banque 2 ni les constantes pilote.
+    struct CacheBlocB2 {
+        uint64_t gen = 0, off = 0;
+        uint64_t tex[32], img[8], sep[64], samp[32];
+    };
+    struct CacheBlocPilote {
+        uint64_t gen = 0, off = 0;
+        uint32_t wh[2];
+        int32_t vp[4];
+    };
+    constexpr int CCH = 64;   // tables directes : l'empreinte choisit l'entrée, les collisions évincent
+    static CacheEtage cache[2][CCH];
+    static CacheBlocB2 b2cache[CCH];
+    static CacheBlocPilote pcache[CCH];
     static const bool sans_cache = getenv("RECOMP_NO_BANK_CACHE") != nullptr;
     static const char* const watch = getenv("RECOMP_DRAW_WATCH");
     static const bool dbg_ssbo = getenv("RECOMP_DBG_SSBO") != nullptr;
     const bool surveille = watch && fs && fs->hash == watch;   // dessin surveillé : blocs et jeu des fragments neufs
+    auto fnv1a = [](const void* data, size_t n, uint64_t h) {
+        const uint8_t* p = (const uint8_t*)data;
+        for (size_t k = 0; k < n; k++) {
+            h ^= p[k];
+            h *= 1099511628211ull;
+        }
+        return h;
+    };
+    auto emplacement_cache = [&](const ShaderMod* sm, int n, const int* bq, const VkDescriptorBufferInfo* ii) {
+        uint64_t h = 14695981039346656037ull;
+        const uintptr_t sp = (uintptr_t)sm;
+        h = fnv1a(&sp, sizeof sp, h);
+        if (n > 0) {
+            h = fnv1a(bq, (size_t)n * sizeof(int), h);
+            h = fnv1a(ii, (size_t)n * sizeof(VkDescriptorBufferInfo), h);
+        }
+        return (uint32_t)(h & (CCH - 1));
+    };
     if (dbg_ssbo && surveille && !g.dbgbuf) {
         if (!make_buffer(65536, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                          VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
@@ -9423,13 +9451,25 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     // (zéros au-delà, comme sur la console) : vsz à l'indice 0, fsz à l'indice 32 (octet 128).
     uint32_t szs[BANK_SIZES_BYTES / 4] = {};
     bool repris[2] = {false, false};
+    uint32_t cache_slot[2] = {0, 0};
+    bool cache_hit[2] = {false, false};
     uint64_t watch_ring = ~0ull;   // RECOMP_DRAW_WATCH : banque 2 (fragments) du dessin surveillé
     const int fov = g.fov;
     for (int si = 0; si < 2; si++) {
         ShaderMod* sm = si == 0 ? vs : fs;
-        CacheEtage& ce = cache[si];
         if (!sm) {   // étage absent : n'importe quel jeu de cet enregistrement convient (aucun shader ne le lit)
-            if (!sans_cache && ce.gen == g_banques_gen && ce.set) sets[si] = ce.set, repris[si] = true;
+            cache_slot[si] = emplacement_cache(nullptr, 0, banques[si], infos[si]);
+            CacheEtage& ce = cache[si][cache_slot[si]];
+            if (!sans_cache) {
+                if (ce.gen == g_banques_gen && ce.set) {
+                    sets[si] = ce.set, repris[si] = true, cache_hit[si] = true;
+                    g_fw.bank_cache_hits++;
+                } else {
+                    g_fw.bank_cache_misses++;
+                }
+            } else {
+                g_fw.bank_cache_bypasses++;
+            }
             continue;
         }
         const int nvst = si;   // étage NVN
@@ -9446,33 +9486,44 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 // principal tombe sur une texture du bon type — carte d'ombre D16 pour la comparaison,
                 // tableaux 2D, volumes 3D — et sur un échantillonneur lié, ss10-12)
                 constexpr uint32_t SZ = 0x680;
-                const bool meme = !sans_cache && !surveille && ce.b2_gen == g_banques_gen &&
-                                  !memcmp(ce.b2_tex, s.tex[nvst], sizeof ce.b2_tex) &&
-                                  !memcmp(ce.b2_img, s.img[nvst], sizeof ce.b2_img) &&
-                                  !memcmp(ce.b2_sep, s.septex[nvst], sizeof ce.b2_sep) &&
-                                  !memcmp(ce.b2_samp, s.sepsamp[nvst], sizeof ce.b2_samp);
-                uint64_t off = ce.b2_off;
+                uint64_t h = 14695981039346656037ull;
+                h = fnv1a(s.tex[nvst], sizeof s.tex[nvst], h);
+                h = fnv1a(s.img[nvst], sizeof s.img[nvst], h);
+                h = fnv1a(s.septex[nvst], sizeof s.septex[nvst], h);
+                h = fnv1a(s.sepsamp[nvst], sizeof s.sepsamp[nvst], h);
+                CacheBlocB2& bc = b2cache[h & (CCH - 1)];
+                const bool meme = !sans_cache && !surveille && bc.gen == g_banques_gen &&
+                                  !memcmp(bc.tex, s.tex[nvst], sizeof bc.tex) &&
+                                  !memcmp(bc.img, s.img[nvst], sizeof bc.img) &&
+                                  !memcmp(bc.sep, s.septex[nvst], sizeof bc.sep) &&
+                                  !memcmp(bc.samp, s.sepsamp[nvst], sizeof bc.samp);
+                uint64_t off = bc.off;
                 if (!meme) {
                     off = ring_take(SZ);
                     uint8_t* p = g.ringptr + off;
                     memset(p, 0, SZ);
-                    memcpy(p + 0x20, s.tex[nvst], sizeof ce.b2_tex);
-                    memcpy(p + 0x120, s.img[nvst], sizeof ce.b2_img);
-                    memcpy(p + 0x168, s.septex[nvst], sizeof ce.b2_sep);
-                    memcpy(p + 0x568, s.sepsamp[nvst], sizeof ce.b2_samp);
-                    memcpy(ce.b2_tex, s.tex[nvst], sizeof ce.b2_tex);
-                    memcpy(ce.b2_img, s.img[nvst], sizeof ce.b2_img);
-                    memcpy(ce.b2_sep, s.septex[nvst], sizeof ce.b2_sep);
-                    memcpy(ce.b2_samp, s.sepsamp[nvst], sizeof ce.b2_samp);
-                    ce.b2_gen = g_banques_gen, ce.b2_off = off;
+                    memcpy(p + 0x20, s.tex[nvst], sizeof bc.tex);
+                    memcpy(p + 0x120, s.img[nvst], sizeof bc.img);
+                    memcpy(p + 0x168, s.septex[nvst], sizeof bc.sep);
+                    memcpy(p + 0x568, s.sepsamp[nvst], sizeof bc.samp);
+                    memcpy(bc.tex, s.tex[nvst], sizeof bc.tex);
+                    memcpy(bc.img, s.img[nvst], sizeof bc.img);
+                    memcpy(bc.sep, s.septex[nvst], sizeof bc.sep);
+                    memcpy(bc.samp, s.sepsamp[nvst], sizeof bc.samp);
+                    bc.gen = g_banques_gen, bc.off = off;
                 }
                 bi = {g.ring, off, SZ};
                 if (surveille && nvst == 1) watch_ring = off;   // relu après le dessin
             } else if (bank == 0x18) {   // constantes pilote : taille de cible, viewport
                 const int32_t vpl[4] = {(int32_t)s.vp[0], (int32_t)s.vp[1], (int32_t)s.vp[2], (int32_t)s.vp[3]};
-                const bool meme = !sans_cache && ce.p_gen == g_banques_gen && ce.p_wh[0] == (uint32_t)W &&
-                                  ce.p_wh[1] == (uint32_t)H && !memcmp(ce.p_vp, vpl, sizeof vpl);
-                uint64_t off = ce.p_off;
+                const uint32_t wh[2] = {(uint32_t)W, (uint32_t)H};
+                uint64_t h = 14695981039346656037ull;
+                h = fnv1a(wh, sizeof wh, h);
+                h = fnv1a(vpl, sizeof vpl, h);
+                CacheBlocPilote& pc = pcache[h & (CCH - 1)];
+                const bool meme = !sans_cache && pc.gen == g_banques_gen && pc.wh[0] == wh[0] &&
+                                  pc.wh[1] == wh[1] && !memcmp(pc.vp, vpl, sizeof vpl);
+                uint64_t off = pc.off;
                 if (!meme) {
                     off = ring_take(0x100);
                     float* f = (float*)(g.ringptr + off);
@@ -9481,9 +9532,9 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                     f[0] = 1.0f / W, f[1] = 1.0f / H, f[2] = (float)W, f[3] = (float)H;
                     i[0x50 / 4] = s.vp[0], i[0x54 / 4] = s.vp[1];
                     i[0x58 / 4] = std::max(0, s.vp[2] - 1), i[0x5c / 4] = std::max(0, s.vp[3] - 1);
-                    ce.p_wh[0] = (uint32_t)W, ce.p_wh[1] = (uint32_t)H;
-                    memcpy(ce.p_vp, vpl, sizeof vpl);
-                    ce.p_gen = g_banques_gen, ce.p_off = off;
+                    pc.wh[0] = wh[0], pc.wh[1] = wh[1];
+                    memcpy(pc.vp, vpl, sizeof vpl);
+                    pc.gen = g_banques_gen, pc.off = off;
                 }
                 bi = {g.ring, off, 0x100};
             } else if (bank >= 3 && bank - 3 < 32 && s.ubo[nvst][bank - 3].addr) {
@@ -9547,10 +9598,20 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             banques[si][nb[si]] = bank;
             infos[si][nb[si]++] = bi;
         }
-        if (!sans_cache && !(surveille && si == 1) && ce.gen == g_banques_gen && ce.sm == sm && ce.n == nb[si] &&
-            !memcmp(ce.banques, banques[si], (size_t)nb[si] * sizeof(int)) &&
-            !memcmp(ce.infos, infos[si], (size_t)nb[si] * sizeof(VkDescriptorBufferInfo)))
-            sets[si] = ce.set, repris[si] = true;
+        cache_slot[si] = emplacement_cache(sm, nb[si], banques[si], infos[si]);
+        CacheEtage& ce = cache[si][cache_slot[si]];
+        if (!sans_cache && !(surveille && si == 1)) {
+            if (ce.gen == g_banques_gen && ce.sm == sm && ce.n == nb[si] &&
+                !memcmp(ce.banques, banques[si], (size_t)nb[si] * sizeof(int)) &&
+                !memcmp(ce.infos, infos[si], (size_t)nb[si] * sizeof(VkDescriptorBufferInfo))) {
+                sets[si] = ce.set, repris[si] = true, cache_hit[si] = true;
+                g_fw.bank_cache_hits++;
+            } else {
+                g_fw.bank_cache_misses++;
+            }
+        } else {
+            g_fw.bank_cache_bypasses++;
+        }
     }
     {
         VkDescriptorSet neufs[2] = {};
@@ -9576,7 +9637,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             w.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             w.pBufferInfo = &infos[si][k];
         }
-        CacheEtage& ce = cache[si];
+        CacheEtage& ce = cache[si][cache_slot[si]];
+        if (!sans_cache && ce.gen == g_banques_gen && ce.set) g_fw.bank_cache_evicts++;
         ce.gen = surveille && si == 1 ? 0 : g_banques_gen;   // jeu du dessin surveillé : jamais repris
         ce.sm = si == 0 ? vs : fs;
         ce.set = sets[si];
@@ -11131,6 +11193,17 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     // ligne porte les compteurs de CETTE image (la remise à zéro a lieu tout de suite après — le peu
     // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
     g_fw_last = g_fw, g_fw = FrameWork();
+    {
+        static const bool bank_stats = getenv("RECOMP_BANK_CACHE_STATS") != nullptr;
+        if (bank_stats) {
+            const uint64_t total = g_fw_last.bank_cache_hits + g_fw_last.bank_cache_misses;
+            const double rate = total ? 100.0 * g_fw_last.bank_cache_hits / total : 0.0;
+            HLOG("perf", "bank cache frame %llu: hits=%llu misses=%llu evicts=%llu bypasses=%llu hit_rate=%.2f",
+                 (unsigned long long)frame, (unsigned long long)g_fw_last.bank_cache_hits,
+                 (unsigned long long)g_fw_last.bank_cache_misses, (unsigned long long)g_fw_last.bank_cache_evicts,
+                 (unsigned long long)g_fw_last.bank_cache_bypasses, rate);
+        }
+    }
     // RECOMP_FRAME_CSV=chemin : une ligne par image présentée (P0-T4, schéma v1).
     // Sémantique honnête des colonnes :
     //  - frame : numéro d'image du jeu ; gpu_frame : l'image À LAQUELLE APPARTIENT gpu_ms (jonction à
