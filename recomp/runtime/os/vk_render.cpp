@@ -118,6 +118,21 @@ struct Phase {
     Phase(const Phase&) = delete;
     Phase& operator=(const Phase&) = delete;
 };
+// Signature de travail de l'image en cours (P0-T2) : compteurs remis à zéro à chaque présentation,
+// l'instantané de l'image présentée est dans g_fw_last (ligne CSV). desc_writes compte les ÉLÉMENTS
+// écrits (le coût), pas les appels ; submits_midframe distingue les soumissions hors présentation.
+struct FrameWork {
+    uint64_t passes = 0, rt_begins = 0, dispatches = 0, copies = 0;
+    uint64_t submits = 0, submits_midframe = 0, submits_present = 0;
+    uint64_t desc_allocs = 0, desc_writes = 0, desc_binds = 0, fence_flushes = 0;
+    // temps par image (ms, P0-T3) : submit_call = dans vkQueueSubmit même (le marqueur de régime,
+    // toutes soumissions) ; gpu_wait = attentes du GPU (wait_serial) ; lock/acquire/present_call :
+    // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
+    // différence avec l'intervalle (colonne dérivée à l'analyse, honnêtement non mesurée).
+    double submit_call_ms = 0, acquire_ms = 0, present_call_ms = 0, gpu_wait_ms = 0, lock_ms = 0;
+};
+FrameWork g_fw, g_fw_last;
+
 void flush_locked(const char* where);   // soumet et attend le GPU (défini plus bas)
 void dlss_emplacement(int slot);        // jeux de descripteurs des passes du DLSS de cet emplacement, remis à zéro
 namespace {
@@ -2567,6 +2582,7 @@ void wait_serial(uint64_t val, const char* where) {
         if (val >= g.submitted) g.marks.clear();   // plus rien en vol : numéros de marqueurs libres
     }
     g_wait_us += (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+    g_fw.gpu_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
 }
 
 // ================================================================ descripteurs factices
@@ -3015,16 +3031,6 @@ void free_done_staging() {
 // RECOMP_TEX_WRITE_BATCH=1 (essai) : les écritures sont mises de côté et faites en un seul appel juste avant la
 // soumission. Essayé le 2026-11-11 en cherchant la cause des pics de mémoire : 7 109 écritures en 148 appels sur
 // 2 minutes, sans effet sur le pic (qui vient du compilateur du pilote), donc pas activé.
-// Signature de travail de l'image en cours (P0-T2) : compteurs remis à zéro à chaque présentation,
-// l'instantané de l'image présentée est dans g_fw_last (ligne CSV). desc_writes compte les ÉLÉMENTS
-// écrits (le coût), pas les appels ; submits_midframe distingue les soumissions hors présentation.
-struct FrameWork {
-    uint64_t passes = 0, rt_begins = 0, dispatches = 0, copies = 0;
-    uint64_t submits = 0, submits_midframe = 0, submits_present = 0;
-    uint64_t desc_allocs = 0, desc_writes = 0, desc_binds = 0, fence_flushes = 0;
-};
-FrameWork g_fw, g_fw_last;
-
 void flush_tex_writes() {
     if (g.tex_pending.empty()) return;
     std::vector<VkWriteDescriptorSet> ws(g.tex_pending.size());
@@ -6946,7 +6952,9 @@ uint64_t submit_cb(const char* where, VkSemaphore wait_bin = VK_NULL_HANDLE, VkS
     si.pCommandBuffers = &g.cb;
     si.signalSemaphoreCount = signal_bin ? 2 : 1;
     si.pSignalSemaphores = sig;
+    auto t_qs = std::chrono::steady_clock::now();
     check_vk(vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE), where);
+    g_fw.submit_call_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_qs).count();
     s.serial = val;
     s.staging.insert(s.staging.end(), g.staging.begin(), g.staging.end());
     g.staging.clear();
@@ -10930,6 +10938,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     auto t_in = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lk(g_vk_lk);
     double t_lock = ms_since(t_in);
+    g_fw.lock_ms += t_lock;
     ensure_init();
     if (!g.ok) return false;
     begin_frame();
@@ -10986,6 +10995,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         if (!have && nwarn++ < 5) HLOG("vk", "display image acquisition failed (%d): frame not shown", (int)ar);
     }
     double d_acq = ms_since(t_acq);
+    g_fw.acquire_ms += d_acq;
     VkImage dst = have ? g.scimgs[idx] : VK_NULL_HANDLE;
     VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -11110,6 +11120,13 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         }
         avant = t_pr;
     }
+    if (have) {
+        Phase ph("vkQueuePresentKHR (handing the frame to the display)");
+        VkResult pr = vkQueuePresentKHR(g.q, &pi);
+        if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) g.sc_stale = true;
+    }
+    double d_pr = ms_since(t_pr);
+    g_fw.present_call_ms += d_pr;
     // signature de travail de l'image qui se présente : figée ici, avant la ligne CSV, pour que la
     // ligne porte les compteurs de CETTE image (la remise à zéro a lieu tout de suite après — le peu
     // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
@@ -11122,24 +11139,20 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         static FILE* fcsv = nullptr;
         static bool csv_init = false;
         static std::chrono::steady_clock::time_point prev_pr;
-        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes\n"); }
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms\n"); }
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
-            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
+            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
                     (unsigned long long)g_fw_last.passes, (unsigned long long)g_fw_last.rt_begins, (unsigned long long)g_fw_last.dispatches,
                     (unsigned long long)g_fw_last.copies, (unsigned long long)g_fw_last.submits, (unsigned long long)g_fw_last.submits_midframe,
                     (unsigned long long)g_fw_last.submits_present, (unsigned long long)g_fw_last.desc_allocs, (unsigned long long)g_fw_last.desc_writes,
-                    (unsigned long long)g_fw_last.desc_binds, (unsigned long long)g_fw_last.fence_flushes);
+                    (unsigned long long)g_fw_last.desc_binds, (unsigned long long)g_fw_last.fence_flushes,
+                    g_fw_last.submit_call_ms, g_fw_last.acquire_ms, g_fw_last.present_call_ms, g_fw_last.gpu_wait_ms, g_fw_last.lock_ms);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
     }
-    if (have) {
-        Phase ph("vkQueuePresentKHR (handing the frame to the display)");
-        VkResult pr = vkQueuePresentKHR(g.q, &pi);
-        if (pr == VK_SUBOPTIMAL_KHR || pr == VK_ERROR_OUT_OF_DATE_KHR) g.sc_stale = true;
-    }
-    double d_pr = ms_since(t_pr);
+
     auto t_f = std::chrono::steady_clock::now();
     // soumissions asynchrones : pas d'attente, sauf pour relire l'état du GPU (profileur, tampon de débogage)
     if (!g.async || g.prof || g.dbgptr) wait_serial(serial, "presentation");
