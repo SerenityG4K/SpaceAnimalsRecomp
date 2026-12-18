@@ -38,9 +38,25 @@ sl% = fraction with interval>25 ms):
 3. **The cutscene itself is already a bad-regime scene** (96 % regime occupancy): the program
    does not need to reach gameplay to measure pathological submission cost — but the heavy
    segment is strictly worse and is the canonical optimization target.
-4. Caveat documented: the intro cutscene costs ~3.5 minutes of wallclock per run before the
-   heavy segment begins. A cutscene-skip input or a post-intro save would shorten every future
-   measurement; worth one timeboxed investigation, not a blocker.
+4. ~~Caveat: the intro cutscene costs ~3.5 minutes of wallclock per run~~ — **resolved by the
+   skip amendment below** (heavy at t≈32 s).
+
+## T7 amendment — cutscene skip CONFIRMED, canonical keyscript replaced (2026-12-18)
+
+`work/perf/canon.ks`: `9:A,9.4:-A,12:A,12.4:-A,15:A,15.4:-A,18:A,18.4:-A,24:A,90:-A`
+Measured flow (first canon trace, `work/perf/canon-trace-first.csv`): boot → title t8 s →
+cutscene t20 s → skip transition t27 s (passes drop to ~14) → **heavy gameplay t32 s** —
+vs t≈224 s without skipping. **7× harness speedup; every measurement run saves ~3 minutes.**
+Input semantics learned the hard way, now pinned:
+
+1. A press EDGE must land after the title exists (t≈7–8 s); a button held from boot never
+   retriggers. The single-press-at-t9 harness sat at the title for 7,463 frames.
+2. HOLDING A during menu flow STALLS progression (observed: title→game transition delayed
+   t22 s → t53 s when the hold began at t18 inside the menu flow). The skip hold must start
+   with a fresh edge INSIDE the cutscene — the t24 press is safely inside it (cutscene t20).
+3. The skip mechanism per input.cpp's own comment: holding A ~4 s during a cutscene skips it.
+4. After t90 the harness is input-free: the heavy segment is self-sustaining gameplay
+   (input-independent renderer cost), matching the T7 decision.
 
 ## T9 — Bad-regime reachability: PROVEN
 
