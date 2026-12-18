@@ -1,75 +1,92 @@
-# Phase P4 Spec — Direct NVN→Metal Backend (Track B)
+# Phase P4 Spec — Direct NVN→Metal Backend (v2, review-integrated)
 
-**Status:** DRAFT pending owner review · **Effort:** 6–14 weeks total (staged) · **Start:** groundwork right after P1 lands (owner decision 3) · **Pre-authorized** (owner decision 1)
+**Status:** DRAFT v2 pending owner review · **Effort:** 6–14 weeks staged · **Start:** P4a right after P1 lands (owner decision 3) · **Pre-authorized** (owner decision 1) — measurements inform stage-gate reviews, they don't veto the track
+**v2 changes:** integrates review findings 4 (hazard model), 10 (binding ABI truth), 11 (memory feasibility), 14 (RHI seam width), 21 (parity matrix), 22 (archive path conflation)
 
 ## Goal
 
-Eliminate the Vulkan/MoltenVK translation layer entirely on macOS: NVN commands translate directly to Metal 4 (`MTL4CommandBuffer`, parallel encoding, `MTL4ArgumentTable`, `MTLResidencySet`), with shaders SPIR-V→MSL via spirv-cross. This is the ceiling move — the only architecture that removes (rather than reduces) the double-translation encode cost, and the only one that unlocks parallel pass encoding across the game's 35–50 passes/frame.
+Eliminate the Vulkan/MoltenVK translation layer on macOS: NVN commands translate directly to Metal 4. The ceiling move — removes rather than reduces double-translation cost, unlocks parallel pass encoding. This version contracts the hard parts FIRST, because the review showed the naive version of every foundation is wrong.
 
-## Architecture constraints
+## Findings driving this spec (accepted)
 
-1. **RHI split first.** `vk_render.h` is only 92 lines and `nvn_exec.cpp`/`nvn_cmd.cpp`/`nvn_gpu.cpp` don't know Vulkan exists — the boundary is already clean. Step zero is making that boundary explicit and backend-neutral, so `vk_render.cpp` and the new `mtl_render.mm` are interchangeable behind it. No big-bang rewrite.
-2. **Vulkan backend stays alive** — Windows/Linux need it, and it remains the correctness oracle for A/B frame comparisons throughout P4. This is a second backend, not a replacement of shared code.
-3. **spirv-cross (CompilerMSL)** for the 2,380 cached `.spv` modules — same conversion MoltenVK does internally, but owned by us, cacheable ahead-of-time into a metallib.
-4. **Metal 4 baseline** (macOS 26+ floor already accepted in decision 2). Metal 3 fallback only if a blocker appears; the design targets MTL4 primitives from day one.
+- **F4 — ordered commits are not a hazard model.** Apple states `MTLResource.hazardTrackingMode` has NO effect on `MTL4CommandQueue` submissions. `commit:count:` ordering is not resource dependency or CPU-visibility. And `nvn_execute()` mutates shared `g_st` operation-by-operation against live renderer state — `Item::Cmds` is a `vector<Op>`, not an immutable materialized pass; snapshots don't capture mid-list splits, aliased pool/view ranges, late uploads, or retirement. A serial-looking prototype can pass until aliasing/copy-overlap/allocator-reuse is exercised.
+- **F10 — the binding ABI is bigger than documented and compilation proves nothing.** The renderer has EIGHT sampled-image arrays (7 ordinary + T2DSH at binding 9), five storage arrays, 512 compact samplers, plus the `smt` buffer (`vk_render.cpp:460-481, 863-883`). `MTL4ArgumentTable` is for root bindings — not a flat replacement for 213k texture slots; Apple snapshots direct table bindings at encode, which is not a snapshot of bytes in an indirect buffer. A compiled sample shader does not prove correct offsets, dynamic indexing, GPU-address math, texture compare, vertex types, or hazards. And pushing argument-table implementation to P4d is backwards — P4b needs a working binding path.
+- **F11 — no-copy memory needs a feasibility gate.** `makeBuffer(bytesNoCopy:)` requires a page-aligned range within ONE VM region — guest pools can straddle VM protection/mapping splits; large pools need a `maxBufferLength` budget plan; NVN pool releases overlap neighbor imports; `MTLResidencySet` membership is not a pin, not a lifetime, not a remap fence.
+- **F14 — the RHI seam is too narrow.** `vk_render.h` exposes GfxState/Op but NOT startup/selection/capabilities, surface/view/resize, pacing, completion, shader/precompile/cache, capture, menu services. `present.cpp:713` makes SDL video contingent on `SDL_Vulkan_LoadLibrary`; Vulkan init owns the ImGui/swapchain path. A 92-line swap won't boot a Metal windowed app.
+- **F21 — no parity matrix or fallback commitment.** The Vulkan "oracle" lane is itself being changed by P2/P3. macOS-only success says nothing about Windows/Linux discrete-GPU behavior for shared code. Ship/bench decisions need acceptance bars and rollback.
+- **F22 — archive conflation.** `MTLBinaryArchive` (Metal 3) and `MTL4Compiler`+archive (Metal 4) are different paths; an offline shader corpus is not the live first-seen-material PSO problem.
+
+## Architecture constraints (revised)
+
+1. **RHI split in two stages:** first a Vulkan-only, no-behavior-change adapter that makes the CURRENT seam explicit and frozen (shared invariants: startup/selection/capabilities, surface/view/resize, pacing, completion, shader/precompile/cache, capture, menu) — then the Metal backend behind it. No big-bang.
+2. **Vulkan backend stays alive and known-good** — a FROZEN golden build archived for oracle comparisons, plus a tracking current-best Vulkan for performance comparisons. P4 never leaves the program without a working Vulkan fallback artifact.
+3. **Contracts before code** — P4a's deliverables are proven contracts, not scaffolding.
 
 ## Staged scope
 
-### Stage P4a — Groundwork (~1–2 weeks, starts right after P1)
-- Extract the RHI interface above `vk_render.h` (backend-neutral types, no Vulkan leakage).
-- Inventory the exact backend surface: what `nvn_exec` actually calls, sorted by frequency (drives implementation order).
-- spirv-cross integration spike: translate a sample of real game shaders (incl. one compute BDA/GTAB shader, one depth2d shadow sampler, one integer-input vertex shader) to MSL and validate compilation. **This is the riskiest single assumption — test it first.**
-- Residency/lifetime design document: how `dead_images → dummy → dead_zombie` retirement maps to `MTLResidencySet` + `MTL4ArgumentTable` updates at commit boundaries.
-- ABI contract document: the bespoke SPIR-V binding contract (31 UBOs/set, 252-byte push constants, 7×16,384 sampled arrays, T2DSH shadow mirror, `smt` SSBO, `SMP[512]`, 5×16,384 storage arrays, GTAB at bank 0 offset 0x600) mapped to MSL argument-table layout.
-- **[HUMAN]** install the Metal toolchain component if offline metallib compilation is wanted (`xcodebuild -downloadComponent MetalToolchain`) — optional, runtime source compile works without it.
+### Stage P4a — Contracts and feasibility gates (~2–3 weeks)
+1. **Hazard/epoch execution model** (document + fixtures):
+   - Ordered semantic packet/epoch model; immutable per-packet bindings and upload references.
+   - Image subresource/buffer-range hazard analysis incl. aliasing; RAW/WAW/WAW ordering rules; explicit inter- and intra-pass synchronization; CPU-visible shared-event completions; residency/retain and allocator-reuse serials.
+   - Unknown bindless/BDA accesses stay conservative.
+   - Dependency fixtures: attachment→sample, compute→draw, copy→sample, pool remap — proven first in a conservatively synchronized SERIAL lane design.
+2. **Binding ABI contract + GPU-readback spike** (the riskiest assumption, tested properly):
+   - Reflect/define the per-stage root-slot packing and Tier-2 indirect argument-buffer layout for the TRUE inventory: 8 sampled arrays (incl. T2DSH), 5 storage arrays, 512 compact samplers, smt, 31+31 UBO banks, push-constant guards, GTAB/BDA.
+   - Define how resource IDs, sampler remaps, dummy resources, per-submission backing versions survive until completion.
+   - spirv-cross spike over a representative corpus sample, validated by **actual GPU readbacks**: UBO guard behavior, BDA read/write/atomic preservation where supported, sampled+shadow compare, storage writes, integer vertex inputs, dynamic indices. Scan and report attempted/compiled/unsupported classes across the full 2,380-shader corpus — not just "it compiles".
+3. **Memory feasibility gate** (before any boot work):
+   - Probe representative misaligned, VM-region-split, and large guest-pool windows; remap/unmap while submissions in flight.
+   - Decide per case: direct import vs explicit coherent staging/copy-back; guest→GPU address translation/invalidation; completion/visibility ownership; delayed destruction; worst-case memory budget.
+   - Native unit fixture with OBSERVED failure modes — not a no-crash soak.
+4. **RHI seam stage 1** — the Vulkan-only adapter refactor (no behavior change, oracle-verified).
+   - **[HUMAN]** optional: `xcodebuild -downloadComponent MetalToolchain` for offline metallib work.
 
-### Stage P4b — Boot prototype (~2–3 weeks)
-- `MTLDevice`/`CAMetalLayer` swapchain, `MTL4CommandQueue`, single-threaded encoding first.
-- `newBufferWithBytesNoCopy` unified-memory pool wrapping (replaces `VK_EXT_external_memory_host` — simpler on UMA, but page-alignment rounding + pinning still apply).
-- Texture creation/deswizzle reuse: the ~1,400 lines of block-linear deswizzle/hash/cache logic are pure CPU and mostly portable verbatim.
-- Title screen rendering: enough of draw_verrouille's semantics for non-compute frames.
-- Gate: boots to title, visually correct vs Vulkan-backend capture.
+### Stage P4b — Boot prototype on proven contracts (~2–3 weeks)
+- Metal SDL/window setup (explicit, replacing the SDL_Vulkan contingency), `MTL4CommandQueue`, serial single-threaded conservative-sync lane first.
+- Binding path per the P4a ABI — the argument table is born here, not in P4d.
+- Memory import per the feasibility decisions.
+- Title screen correct vs oracle. Explicitly-disabled-or-adapted backend-specific settings documented (FSR/DLSS menu items etc.).
+- Gate: boots to title, oracle-verified, on the contracts.
 
 ### Stage P4c — Gameplay parity (~3–5 weeks)
-- Compute dispatches (BDA/GTAB global memory), shadow path with correct depth2d semantics (remember `DARWIN-DEFERRED.md` §5: mixing texture2d/depth2d silently splats with zero validation errors — explicit test required), full post-fx chain, copy/clear/barrier edges, ImGui overlay (imgui_impl_metal), `pipelines.pso`-equivalent manifest backed by `MTLBinaryArchive` + parallel `MTL4Compiler` precompile.
-- Integer vertex input retyping (vk_retype equivalent or CompilerMSL input retyping).
-- CopyTextureToTexture depth↔color raw-byte copies, 3D render targets, storage-format promotion.
-- Gate: canonical-scene gameplay visually matches Vulkan backend (RT-snapshot oracle), all correctness gates green.
+- Compute (BDA/GTAB), shadow path with explicit depth2d test, full post-fx, copy/clear/barrier edges, ImGui via imgui_impl_metal, integer-input retyping, depth↔color raw copies, 3D targets, storage promotion equivalent.
+- PSO-stutter program with the two paths NOT conflated: choose `MTL4Compiler`+archive as primary (Metal 4 native), replicate `pipelines.pso` manifest replay + parallel precompile; cold first-seen-material hitch measured honestly.
+- Feature/limitations matrix maintained: what works, what doesn't, what's different.
+- Gate: canonical-scene gameplay parity per oracle lanes — including the no-snapshot soak.
 
-### Stage P4d — Metal 4-native performance (~1–3 weeks)
-- Parallel command encoding: worker threads record independent passes/submissions (s01–s10 structure) into separate `MTL4CommandBuffer`s, single ordered `commit:count:` — requires snapshotting GfxState per submission (natural fit for `nvn_exec`'s `Item::Cmds`).
-- `MTL4ArgumentTable` direct implementation of the binding model — zero per-draw descriptor allocation or texset rebind (the P2 lessons land here).
-- Batched commit, residency set updates at commit boundaries.
-- Gate: P0-protocol measurement vs Vulkan backend — the verdict document.
+### Stage P4d — Metal-4-native performance (~1–3 weeks)
+- Parallel command encoding built on the PROVEN serial lane: workload DAG analysis, dependency fixtures green, then parallel CPU recording of independent packets with ordered commit.
+- Argument-table reuse optimization (the table already exists from P4b — this is optimization, not invention).
+- Final verdict per the P0 protocol: `p4-verdict.md` — encode CPU, robustness tail metrics, oracle state — vs frozen-golden Vulkan AND current-best Vulkan AND KosmicKrisp (if it shipped).
 
 ## Requirements & acceptance criteria
 
 | # | Requirement | Acceptance |
 |---|---|---|
-| R1 | spirv-cross spike first | sample MSL translations compile and the three risky shader classes validated BEFORE full commitment — documented in `p4-spirv-spike.md` |
-| R2 | RHI split non-invasive | Vulkan backend builds+passes oracle at every stage; no shared-file regression |
-| R3 | memory correctness | unified-memory pool wrapping handles unaligned guest pools + remapping (level unload); zero faults in gameplay soak |
-| R4 | residency correctness | no use-after-free faults across texture-streaming churn (level transitions); retirement ordering documented |
-| R5 | visual parity | RT-snapshot oracle matches Vulkan backend on canonical frames |
-| R6 | performance verdict | `p4-verdict.md`: P0-protocol comparison — encode CPU ms/frame, goodwin%, tail metrics, vs Vulkan backend (MoltenVK and, if shipped, KK) |
-| R7 | shipping decision | owner review of the verdict — ship Metal backend as default, keep as option, or document as completed-but-benched |
+| R1 | Contracts precede code | hazard model, ABI contract, memory feasibility documents + fixtures exist before P4b starts; owner sees them at the P4a gate |
+| R2 | ABI spike is readback-proven | GPU readback comparisons pass for the representative shader classes; corpus scan coverage report published |
+| R3 | Memory gate is failure-aware | fixture demonstrates the decided behavior under misalignment/splits/remap — with observed failures documented, not just passes |
+| R4 | Parity is matrixed | feature/limitations matrix; frozen-golden oracle + current-best comparisons; no parity claims from single captures |
+| R5 | Fallback always exists | working Vulkan build reproducible at every gate; rollback never requires archaeology |
+| R6 | Ship decision evidenced | owner decides at P4d verdict with real numbers — ship default, option, or completed-but-benched; pre-authorization covers doing the work, not forcing the outcome regardless of evidence |
+| R7 | Cross-platform honesty | shared-code changes carry a declared build/runtime matrix or stay opt-in where untested |
 
-## Hard parts register (from consult, acknowledged upfront)
+## Hard parts register (updated)
 
-1. Exact SPIR-V→MSL ABI parity across 2,380 shaders (push-constant bank guards, T2DSH, BDA alignment/atomics — `DARWIN_INT64_ATOMICS = false` in contract).
-2. Residency & lifetime: no `nullDescriptor` in Metal — reading a destroyed texture's gpuResourceID faults immediately.
-3. Unified-memory wrapping edge cases (page rounding, remap-on-unload).
-4. PSO compilation stutter without GPL fast-linking — Metal monolithic pipeline states; manifest replay + parallel compile + binary archive mandatory.
-5. Compute/copy edge cases (depth↔color raw copies, 3D targets, unimplemented CopyTextureToBuffer in Vulkan backend too — decide parity vs fix).
-6. Maintenance fork cost — mitigated by the RHI split, never zero.
+1. Exact SPIR-V→MSL ABI parity — now with the true 8-array inventory and readback-proven spike.
+2. Residency/lifetime without nullDescriptor — retirement ordering vs `MTLResidencySet` updates at commit boundaries.
+3. Unified-memory edge cases — feasibility-gated in P4a, not discovered in P4c.
+4. PSO stutter without GPL — path chosen, cold-hit cost measured.
+5. Compute/copy edge cases — incl. deciding parity vs fix for unimplemented CopyTextureToBuffer.
+6. Maintenance fork cost — mitigated by two-stage RHI split; never zero.
 
 ## Risks
 
-1. **spirv-cross ABI mismatch** — could multiply effort or force per-shader patching. Mitigation: R1 spike first.
-2. **Schedule scale** — 6–14 weeks is the largest single investment in the program. Mitigation: staged gates, each producing working software; owner can re-prioritize at every gate without sunk-cost pressure (max scope pre-authorizes but doesn't force completion regardless of findings).
-3. **KK makes it redundant** — if KosmicKrisp ships and closes most of the gap, P4's marginal value shrinks. Mitigation: P4d verdict must compare against KK too; the owner decides with real numbers. (Pre-authorization stands either way per decision 1.)
-4. **Parallel-encoding complexity** — GfxState snapshotting bugs → nondeterministic corruption. Mitigation: single-threaded correct first (P4c), parallelism strictly additive in P4d.
+1. **ABI infeasible at scale** — readback spike may reveal systemic mismatch. Mitigation: R2 gates before heavy investment; partial-fallback designs documented if so.
+2. **Schedule scale** — largest investment in the program. Mitigation: stage gates with working software at each; owner checkpoints at every gate.
+3. **KK redundancy** — if KK closes most of the gap, marginal value shrinks. Mitigation: R6 — the verdict compares against KK explicitly; benched-with-evidence is a legitimate outcome of a pre-authorized program.
+4. **Parallel-lane corruption** — nondeterministic, timing-dependent. Mitigation: serial lane correct FIRST; parallelism strictly additive; dependency fixtures mandatory.
 
 ## Open questions
 
-*Execution-time findings only. Owner checkpoints at each stage gate (P4a→b→c→d) are part of the rhythm, not re-approval requests.*
+*Owner checkpoints at stage gates. No spec-time questions.*
