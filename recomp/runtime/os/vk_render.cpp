@@ -11131,6 +11131,17 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     // ligne porte les compteurs de CETTE image (la remise à zéro a lieu tout de suite après — le peu
     // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
     g_fw_last = g_fw, g_fw = FrameWork();
+    // RECOMP_FRAME_CSV=chemin : une ligne par image présentée (P0-T4, schéma v1).
+    // Sémantique honnête des colonnes :
+    //  - frame : numéro d'image du jeu ; gpu_frame : l'image À LAQUELLE APPARTIENT gpu_ms (jonction à
+    //    l'analyse — la relecture des horodatages accuse ~3 images de retard, l'attribution est exacte) ;
+    //  - interval_ms : MANDATAIRE hôte — intervalle entre appels de présentation, PAS la cadence
+    //    d'affichage réelle ; inclut l'appel vkQueuePresentKHR depuis le P0-T3 ;
+    //  - compteurs de travail (passes…fence_flushes) : signature de l'image, figée avant la ligne ;
+    //  - submit_call_ms : temps DANS vkQueueSubmit (marqueur de régime) ; acquire/present_call/lock :
+    //    chemin de présentation ; gpu_wait : attentes du GPU — en mode synchrone, l'attente de la
+    //    présentation elle-même (rare en fif3) échoit à l'image suivante (résidu documenté) ;
+    //  - traduction/enregistrement : non mesurés — reste = interval - somme des phases, à l'analyse.
     // RECOMP_FRAME_CSV=chemin : intervalle réel de présentation par image (ms) + temps GPU de la dernière
     // image bilan, pour les percentiles p50/p95/p99 hors profilage. Indépendant de RECOMP_PERF (qui fausse
     // la cadence). N'écrit rien tant que la variable n'est pas posée.
