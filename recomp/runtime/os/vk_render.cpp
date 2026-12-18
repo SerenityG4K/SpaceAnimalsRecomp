@@ -127,6 +127,8 @@ struct FrameWork {
     uint64_t desc_allocs = 0, desc_writes = 0, desc_binds = 0, fence_flushes = 0;
     uint64_t bank_cache_hits = 0, bank_cache_misses = 0, bank_cache_evicts = 0, bank_cache_bypasses = 0;
     uint64_t bank_b2_hits = 0, bank_b2_misses = 0, bank_pilot_hits = 0, bank_pilot_misses = 0;
+    uint64_t ideal_shader_hits = 0, ideal_shader_misses = 0, ideal_content_hits = 0, ideal_content_misses = 0;
+    uint64_t ideal_dyn_hits = 0, ideal_dyn_misses = 0;
     // temps par image (ms, P0-T3) : submit_call = dans vkQueueSubmit même (le marqueur de régime,
     // toutes soumissions) ; gpu_wait = attentes du GPU (wait_serial) ; lock/acquire/present_call :
     // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
@@ -9632,6 +9634,36 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             infos[si][nb[si]++] = bi;
         }
         cache_slot[si] = emplacement_cache(sm, nb[si], banques[si], infos[si]);
+        static const bool bank_stats = getenv("RECOMP_BANK_CACHE_STATS") != nullptr;
+        if (bank_stats) {
+            // Bornes idéales de la réutilisation dans cet enregistrement : exacte avec/sans l'identité
+            // du shader, puis en ignorant les décalages (potentiel d'une liaison à décalage dynamique).
+            static uint64_t gen_ideal = 0;
+            static std::set<uint64_t> vus[3][2];
+            if (gen_ideal != g_banques_gen) {
+                for (auto& par_stage : vus) for (auto& ensemble : par_stage) ensemble.clear();
+                gen_ideal = g_banques_gen;
+            }
+            uint64_t hc = 14695981039346656037ull;
+            if (nb[si] > 0) {
+                hc = fnv1a(banques[si], (size_t)nb[si] * sizeof(int), hc);
+                hc = fnv1a(infos[si], (size_t)nb[si] * sizeof(VkDescriptorBufferInfo), hc);
+            }
+            uint64_t hs = hc;
+            const uintptr_t sp = (uintptr_t)sm;
+            hs = fnv1a(&sp, sizeof sp, hs);
+            uint64_t hd = 14695981039346656037ull;
+            if (nb[si] > 0) {
+                hd = fnv1a(banques[si], (size_t)nb[si] * sizeof(int), hd);
+                for (int k = 0; k < nb[si]; k++) {
+                    hd = fnv1a(&infos[si][k].buffer, sizeof infos[si][k].buffer, hd);
+                    hd = fnv1a(&infos[si][k].range, sizeof infos[si][k].range, hd);
+                }
+            }
+            if (vus[0][si].insert(hs).second) g_fw.ideal_shader_misses++; else g_fw.ideal_shader_hits++;
+            if (vus[1][si].insert(hc).second) g_fw.ideal_content_misses++; else g_fw.ideal_content_hits++;
+            if (vus[2][si].insert(hd).second) g_fw.ideal_dyn_misses++; else g_fw.ideal_dyn_hits++;
+        }
         CacheEtage& ce = cache[si][cache_slot[si]];
         if (!sans_cache && !(surveille && si == 1)) {
             if (ce.gen == g_banques_gen && ce.n == nb[si] &&
@@ -11229,12 +11261,15 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         if (bank_stats) {
             const uint64_t total = g_fw_last.bank_cache_hits + g_fw_last.bank_cache_misses;
             const double rate = total ? 100.0 * g_fw_last.bank_cache_hits / total : 0.0;
-            HLOG("perf", "bank cache frame %llu: hits=%llu misses=%llu evicts=%llu bypasses=%llu hit_rate=%.2f b2=%llu/%llu pilot=%llu/%llu",
+            HLOG("perf", "bank cache frame %llu: hits=%llu misses=%llu evicts=%llu bypasses=%llu hit_rate=%.2f b2=%llu/%llu pilot=%llu/%llu ideal_s=%llu/%llu ideal_c=%llu/%llu ideal_dyn=%llu/%llu",
                  (unsigned long long)frame, (unsigned long long)g_fw_last.bank_cache_hits,
                  (unsigned long long)g_fw_last.bank_cache_misses, (unsigned long long)g_fw_last.bank_cache_evicts,
                  (unsigned long long)g_fw_last.bank_cache_bypasses, rate,
                  (unsigned long long)g_fw_last.bank_b2_hits, (unsigned long long)g_fw_last.bank_b2_misses,
-                 (unsigned long long)g_fw_last.bank_pilot_hits, (unsigned long long)g_fw_last.bank_pilot_misses);
+                 (unsigned long long)g_fw_last.bank_pilot_hits, (unsigned long long)g_fw_last.bank_pilot_misses,
+                 (unsigned long long)g_fw_last.ideal_shader_hits, (unsigned long long)g_fw_last.ideal_shader_misses,
+                 (unsigned long long)g_fw_last.ideal_content_hits, (unsigned long long)g_fw_last.ideal_content_misses,
+                 (unsigned long long)g_fw_last.ideal_dyn_hits, (unsigned long long)g_fw_last.ideal_dyn_misses);
         }
     }
     // RECOMP_FRAME_CSV=chemin : une ligne par image présentée (P0-T4, schéma v1).
