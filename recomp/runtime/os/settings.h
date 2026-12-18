@@ -165,6 +165,10 @@ struct Settings {
     // 2 moyen, 3 grand : sur un téléviseur, de loin).
     bool show_fps = false;
     int menu_size = 2;
+    // Menu de débogage du moteur (clé debug_menu) : true ouvre les portes d'expédition qui cachent la fenêtre de
+    // débogage du jeu et ses onglets (correctifs.txt, recomp_cvars). Lu au lancement : un changement s'applique au
+    // lancement suivant.
+    bool debug_menu = false;
     std::string file;                // fichier de réglages utilisé
 };
 

@@ -96,6 +96,9 @@ const Texte TEXTES[] = {
     {"brouillard", "Brouillard", "Fog"},
     {"brouillard_aide", "Brouillard volumétrique du jeu. Désactivé : bien plus rapide sur une petite carte graphique (Steam Deck).",
      "The game's volumetric fog. Off: much faster on a small graphics card (Steam Deck)."},
+    {"debug_menu", "Menu de débogage", "Debug menu"},
+    {"debug_menu_aide", "Fenêtre de débogage du moteur de jeu, cachée dans la version vendue. Relance nécessaire.",
+     "The game engine's debug window, hidden in the shipping build. Restart required."},
     {"souris_vitesse", "Vitesse de la souris", "Mouse speed"},
     {"souris_vitesse_aide", "Mode souris : déplacements de la souris envoyés au jeu.", "Mouse mode: mouse movement sent to the game."},
     {"echelle", "Rendu 3D", "3D rendering"},
@@ -319,6 +322,7 @@ struct Choix {
     int taille = 1;        // 0 petit, 1 moyen, 2 grand
     int cadence = 1;       // cadence régulière (frame_pacing)
     int brouillard = 1;    // brouillard volumétrique (volumetric_fog ; ligne montrée sous Linux, comme dans le launcher)
+    int debug_menu = 0;    // fenêtre de débogage du moteur (debug_menu ; au prochain lancement)
     int souris_vitesse = 100;   // mode souris : vitesse en % (mouse_speed)
 };
 constexpr int kResolutions[] = {0, 720, 1080, 1440, 2160};
@@ -379,6 +383,7 @@ Choix choix_de(const Settings& s) {
     c.fp16 = s.fp16;
     c.optimal_layouts = s.optimal_layouts;
     c.brouillard = s.volumetric_fog;
+    c.debug_menu = s.debug_menu;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
     return c;
 }
@@ -413,6 +418,7 @@ void vers(const Choix& c, Settings& s) {
     s.fp16 = c.fp16 != 0;
     s.optimal_layouts = c.optimal_layouts != 0;
     s.volumetric_fog = c.brouillard != 0;
+    s.debug_menu = c.debug_menu != 0;
     s.mouse_speed = c.souris_vitesse;
 }
 
@@ -540,6 +546,7 @@ void lignes_init() {
     choix(V_JEU, "langue", &Choix::langue, kNbLanguages, tx_langue, true, "language");
     choix(V_JEU, "fps", &Choix::fps, 1, tx_oui_non, false, "show_fps", ap_fps);
     choix(V_JEU, "taille", &Choix::taille, 2, tx_taille, false, "menu_size", ap_taille);
+    choix(V_JEU, "debug_menu", &Choix::debug_menu, 1, tx_oui_non, true, "debug_menu");
     Ligne quitter{V_JEU, G_ACTION, "quitter"};
     quitter.action = AC_QUITTER;
     g_lignes.push_back(quitter);
@@ -642,6 +649,7 @@ bool valeur_changee(const std::string& groupe) {
     if (groupe == "fp16") return g_c.fp16 != g_ecrit.fp16;
     if (groupe == "optimal_layouts") return g_c.optimal_layouts != g_ecrit.optimal_layouts;
     if (groupe == "volumetric_fog") return g_c.brouillard != g_ecrit.brouillard;
+    if (groupe == "debug_menu") return g_c.debug_menu != g_ecrit.debug_menu;
     if (groupe == "mouse_speed") return g_c.souris_vitesse != g_ecrit.souris_vitesse;
     if (groupe == "show_fps") return g_c.fps != g_ecrit.fps;
     if (groupe == "menu_size") return g_c.taille != g_ecrit.taille;
@@ -672,6 +680,7 @@ void sync_ecrit(const std::string& groupe) {
     else if (groupe == "fp16") g_ecrit.fp16 = g_c.fp16;
     else if (groupe == "optimal_layouts") g_ecrit.optimal_layouts = g_c.optimal_layouts;
     else if (groupe == "volumetric_fog") g_ecrit.brouillard = g_c.brouillard;
+    else if (groupe == "debug_menu") g_ecrit.debug_menu = g_c.debug_menu;
     else if (groupe == "mouse_speed") g_ecrit.souris_vitesse = g_c.souris_vitesse;
     else if (groupe == "show_fps") g_ecrit.fps = g_c.fps;
     else if (groupe == "menu_size") g_ecrit.taille = g_c.taille;

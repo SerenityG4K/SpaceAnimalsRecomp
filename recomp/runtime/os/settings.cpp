@@ -519,6 +519,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.volumetric_fog = b;
         else HLOG("cfg", "%s: volumetric_fog = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "debug_menu") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.debug_menu = b;
+        else HLOG("cfg", "%s: debug_menu = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "memory_saver") {
         bool b;
         if (parse_bool(v, &b)) g_settings.memory_saver = b;

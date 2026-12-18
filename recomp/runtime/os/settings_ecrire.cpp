@@ -58,6 +58,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"fp16", s.fp16 ? "true" : "false"},
         {"optimal_layouts", s.optimal_layouts ? "true" : "false"},
         {"volumetric_fog", s.volumetric_fog ? "true" : "false"},
+        {"debug_menu", s.debug_menu ? "true" : "false"},
         {"mouse_speed", std::to_string(s.mouse_speed)},
         {"menu_size", s.menu_size == 1 ? "small" : s.menu_size == 3 ? "large" : "medium"},
     };
