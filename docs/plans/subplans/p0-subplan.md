@@ -30,10 +30,10 @@
 
 ## WS2 — Scene landmarks
 
-- [ ] **T6. Landmark feasibility investigation.** What the game exposes: mission id / in-mission timer / checkpoint flags in memory or logs (use debug-menu memory infrastructure; worst case the perf-log draw/pass histogram transitions are the landmarks). Timeboxed ½ day. Output: decision — landmark-driven or signature-matched scenes.
-- [ ] **T7. Canonical scene validation + heaviness.** Measure the workload signature distribution across the current `holda.ks` run; compare against a heavier candidate segment (steer into ground-unit-heavy portions / later mission segments). Decide: keep holda with documented lightness, or extend/replace. Acceptance: canonical scene documented WITH its signature histogram and the heaviness verdict.
+- [x] **T6. Landmark feasibility investigation.** What the game exposes: mission id / in-mission timer / checkpoint flags in memory or logs (use debug-menu memory infrastructure; worst case the perf-log draw/pass histogram transitions are the landmarks). Timeboxed ½ day. Output: decision — landmark-driven or signature-matched scenes.
+- [x] **T7. Canonical scene validation + heaviness.** Measure the workload signature distribution across the current `holda.ks` run; compare against a heavier candidate segment (steer into ground-unit-heavy portions / later mission segments). Decide: keep holda with documented lightness, or extend/replace. Acceptance: canonical scene documented WITH its signature histogram and the heaviness verdict.
 - [ ] **T8. Scene-matching acceptance check.** Implement signature-tolerance matching in the runner analysis: a run row carries `scene_match: accept/reject` with the deviation detail. Reject rows are reported, never silently dropped. Acceptance: deliberate wrong-scene run is rejected in the dummy test.
-- [ ] **T9. Bad-regime reachability proof.** Stress-scene run in reference config showing regime occupancy >0 (submission-cost regime marker per the fif3 analysis). Acceptance: documented evidence the bad tail is measurable — otherwise tail-elimination claims are untestable and P2's R6 gets re-scoped honestly.
+- [x] **T9. Bad-regime reachability proof.** Stress-scene run in reference config showing regime occupancy >0 (submission-cost regime marker per the fif3 analysis). Acceptance: documented evidence the bad tail is measurable — otherwise tail-elimination claims are untestable and P2's R6 gets re-scoped honestly.
 
 ## WS3 — Oracle lanes
 
