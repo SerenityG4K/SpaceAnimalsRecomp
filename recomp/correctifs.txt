@@ -6,10 +6,27 @@
 #   drop     : l'instruction n'est pas émise (le corps généré est vide)
 #   remplace : le reste de la ligne est émis à la place du corps traduit (sans « # »)
 # L'adresse est le décalage depuis la base du module (main : base 0x7104000000 — soustraire
-# la base de l'adresse absolu). Chaque correctif DOIT renvoyer à une analyse versionnée.
+# la base de l'adresse absolue). Chaque correctif renvoie à une analyse versionnée.
 #
-# Exemple (clôture BUG-004 — death_reload écrit true au démarrage de chaque mission ;
-# sturb w25,[x29,#-0xb0] = octet de valeur booléenne du payload, précédemment mis à zéro :
-# le supprimer laisse la payload à false). À ACTIVER quand l'audit des consommateurs
-# (analysis/FENCE-BUG004-DESIGN.md) aura tranché la forme — inconditionnel ou conditionnel :
-# main 0x90be14 drop
+# ── Clôture BUG-004 (analysis/FENCE-BUG004-DESIGN.md, audit consommateurs agy round-25/26) ──
+#
+# Site 1 — start_mission_impl : death_reload n'est plus armé au démarrage de mission.
+# L'instruction 0x710490be14 (sturb w25,[x29,#-0xb0]) écrit l'octet de VALEUR booléenne de la
+# payload du direct-write death_reload := true ; la payload vient d'être mise à zéro
+# (stur xzr, 0x710490be08), donc supprimer l'écriture laisse false. Vérifié machine :
+# lien x3=payload à 0x710490be00, descripteur 0x60bf3b par mov/movk, variante type 3 (bool).
+# Champ adjacent sans interaction : l'écriture de current_mission (0x710490bdc0-bde8) a sa
+# propre payload — w25 y est l'octet de TYPE int=1, pas la valeur.
+main 0x90be14 drop
+#
+# Site 2 — hud_root_trigger_shields.on_start : élargissement du prédicat de démarrage.
+# death_reload était surchargé : « démarrage bouclier complet » (mission fraîche OU réapparition
+# après mort) vs « reprise partielle depuis pause-checkpoint ». Après le site 1, dr signifie
+# strictement la réapparition ; le consommateur doit donc lire en plus use_checkpoint_data.
+# Branche B (partielle) seulement si dr != 1 && ucd != 0 — le cas (dr==1, ucd==1) existe en
+# jeu normal (anneau-checkpoint puis mort) et doit garder la Branche A. L'instruction remplacée
+# est ldurb w8,[x29,#-0xa0] (0x710e5d7f70) ; cmp/b.ne inchangés. Contrat de la seconde lecture
+# vérifié machine (agy round-26) : x0 = *(x20) contexte script, x1 = sp+0xc0 réutilisable en
+# lecture seule, x2 = keystring « use_checkpoint_data » 0x7110071480, x3 = descripteur 0x60b22e,
+# x4 = 0, x8 = x29-0xa0 (réutilisation sûre : les deux branches ne relisent plus la case).
+main 0xa5d7f70 remplace { uint64_t a = ctx->x[29] + 0xffffffffffffff60ull; uint64_t drb = (uint64_t)rd8(a); ctx->x[8] = drb; if (drb != 1) { ctx->x[0] = (uint64_t)rd64(ctx->x[20]); ctx->x[1] = ctx->sp + 0xc0ull; ctx->x[2] = 0x7110071480ull; ctx->x[3] = (uint32_t)(0x60b22eu); ctx->x[4] = (uint32_t)UINT32_C(0); ctx->x[8] = ctx->x[29] - 0xa0ull; ctx->x[30] = 0x710e5d7f74ull; PUSH_RET(0x710e5d7f74ull); f_710f7373c0(ctx); ctx->x[8] = (uint64_t)((rd8(ctx->x[29] + 0xffffffffffffff60ull) != 0) ? 0 : 1); } }
