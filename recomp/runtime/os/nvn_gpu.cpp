@@ -71,7 +71,20 @@ inline uint64_t now_us() {
 // fenêtres au lieu de 674 Mo en 22 ; selon lui, plus de mémoire importée à vérifier à chaque soumission, pas
 // profilé). RECOMP_FRAMES_IN_FLIGHT change la valeur.
 int max_in_flight() {
+#ifdef __APPLE__
+    // 3 sur macOS (mesuré le 2026-12-18, M2 Pro, mission en jeu, 720p60). La chaîne est sérialisée : le fil GPU
+    // attend le vblank dans la présentation puis enchaîne traduction + encodage MoltenVK/AGX + exécution GPU,
+    // dont la somme (~17 ms) dépasse la période à 2 images en vol — la cadence ne s'enclenche jamais et les
+    // présentations manquent leur vblank (6,2/120 en moyenne, pointes de 33 à 89 ms). À 3 images en vol, la
+    // marge absorbe les à-coups : 60 img/s exacts, pointes > 33 ms : 57 → 1 sur 4300 images, vblanks manqués
+    // 6,2 → 0,2/120, pire présentation 33 → 9 ms. La régression de ~10 % mesurée à 120 Hz sous Windows
+    // (PR n° 87) ne s'applique pas ici : le goulot macOS est cette sérialisation, pas la vérification mémoire.
+    // Les soumissions partielles (RECOMP_PARTIAL_SUBMIT) y perdent leur intérêt et nuisent même (30 pointes
+    // contre 1) : le coût fixe de chaque envoi mange la marge.
+    constexpr int defaut = 3;
+#else
     constexpr int defaut = 2;
+#endif
     static const int n = [] {
         const char* e = getenv("RECOMP_FRAMES_IN_FLIGHT");
         int v = e ? atoi(e) : defaut;
