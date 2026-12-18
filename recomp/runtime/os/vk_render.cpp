@@ -3069,10 +3069,16 @@ struct FtAcc {
     double sum = 0, mx = 0;
     int n = 0, slow = 0;
 };
+struct FtFrame {
+    double sum = 0;
+    uint32_t expected = 0, collected = 0;
+    bool present = false;
+};
 FtAcc g_ft;                    // fenêtre de la ligne [perf]
-double g_ft_cur = 0;           // image en cours de bilan
 double g_ft_last = 0;          // dernière image complète (ms GPU)
 uint64_t g_ft_last_frame = 0;  // son numéro
+std::map<uint64_t, FtFrame> g_ft_frames;   // bilans en cours, rangés par image
+uint64_t g_ft_incomplete = 0;  // images évincées sans bilan complet
 bool gpu_profile_auto() {
     static const bool on = getenv("RECOMP_GPU_PROFILE") && !strcmp(getenv("RECOMP_GPU_PROFILE"), "auto");
     return on;
@@ -3089,12 +3095,29 @@ void ft_collect(Vk::Slot& s) {
     uint64_t ts[2] = {};
     const uint32_t q = 2 * (uint32_t)(&s - g.slots);
     if (vkGetQueryPoolResults(g.dev, g.ftpool, q, 2, sizeof ts, ts, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
-        ts[1] > ts[0])
-        g_ft_cur += (ts[1] - ts[0]) * g.ts_period * 1e-6;
-    if (!s.ft_present) return;
-    g_ft_last = g_ft_cur, g_ft_last_frame = s.ft_frame, g_ft_cur = 0;
-    g_ft.sum += g_ft_last, g_ft.mx = std::max(g_ft.mx, g_ft_last), g_ft.n++;
-    if (g_ft_last > frame_budget_ms()) g_ft.slow++;
+        ts[1] > ts[0]) {
+        FtFrame& F = g_ft_frames[s.ft_frame];
+        F.sum += (ts[1] - ts[0]) * g.ts_period * 1e-6;
+        F.collected++;
+        if (s.ft_present) F.present = true;
+    }
+    // Attribution par image (P0-T1) : chaque enregistrement est rangé dans l'image à laquelle il
+    // appartenait à son début (g.cur_frame + 1), quel que soit l'ordre de relecture des emplacements.
+    // Le bilan est complet quand tous les enregistrements de l'image sont relus et que celui de la
+    // présentation l'est ; les images dont un enregistrement n'est jamais relu sont évincées après
+    // 8 images et comptées dans g_ft_incomplete.
+    for (auto it = g_ft_frames.begin(); it != g_ft_frames.end();) {
+        FtFrame& F = it->second;
+        if (F.present && F.expected && F.collected >= F.expected) {
+            g_ft_last = F.sum, g_ft_last_frame = it->first;
+            g_ft.sum += F.sum, g_ft.mx = std::max(g_ft.mx, F.sum), g_ft.n++;
+            if (F.sum > frame_budget_ms()) g_ft.slow++;
+            it = g_ft_frames.erase(it);
+        } else if (g.cur_frame > it->first + 8) {
+            g_ft_incomplete++;
+            it = g_ft_frames.erase(it);
+        } else ++it;
+    }
 }
 // en tête d'enregistrement, l'emplacement étant fini sur le GPU (begin_frame)
 void ft_start() {
@@ -3118,6 +3141,8 @@ void ft_start() {
     vkCmdWriteTimestamp2(g.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g.ftpool, 2 * (uint32_t)g.slot);
     s.ft_written = true;
     s.ft_present = false;
+    s.ft_frame = g.cur_frame + 1;   // image en cours de construction (le compteur n'avance qu'à la présentation)
+    g_ft_frames[s.ft_frame].expected++;
 }
 // avant vkEndCommandBuffer ; present : dernier enregistrement de l'image `frame`
 void ft_end(bool present, uint64_t frame) {
@@ -3125,7 +3150,7 @@ void ft_end(bool present, uint64_t frame) {
     if (!g.ftpool || !s.ft_written) return;
     vkCmdWriteTimestamp2(g.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g.ftpool, 2 * (uint32_t)g.slot + 1);
     s.ft_present = present;
-    s.ft_frame = frame;
+    (void)frame;   // l'image est estampillée au début de l'enregistrement (ft_start)
 }
 
 // ---- blocs de mémoire vidéo des textures (2026-11-18, runs 22-24)
@@ -11062,10 +11087,10 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         static FILE* fcsv = nullptr;
         static bool csv_init = false;
         static std::chrono::steady_clock::time_point prev_pr;
-        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms\n"); }
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame\n"); }
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
-            fprintf(fcsv, "%llu,%.4f,%.4f\n", (unsigned long long)frame, iv, g_ft_last);
+            fprintf(fcsv, "%llu,%.4f,%.4f,%llu\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
