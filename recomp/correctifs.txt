@@ -60,3 +60,15 @@ main 0xaf0acb4 remplace { ctx->x[8] = (uint64_t)((port_debug_enabled() || port_d
 # Option active : la bascule du jeu est préservée à l'identique, et une impulsion du port
 # (port_debug_toggle_pulse) s'y ajoute — w0 ∈ {0,1} (cvar booléen), le & 1 est exact.
 main 0xaf0b3bc remplace { if (!port_debug_enabled()) { ctx->x[23] = 0ull; } else { uint32_t tog = ((uint32_t)ctx->x[23] | port_debug_consume_toggle_pulse()) & 1u; ctx->x[23] = (uint64_t)(tog ^ ((uint32_t)ctx->x[0] & 1u)); } }
+
+# ── Sondage de la souris USB forcé vivant (analyse agy dbgcensus 2026-12-18, validation empirique
+# port/macos-arm64) — la gate input.keyboard_mouse_input_on_nintendo_enabled est morte en version vendue :
+# AUCUN chemin de main.bin ne l'écrit vraie (recensement agy), et l'injection du cvar par la romfs
+# virtualisée (svc_fs.cpp, debug_menu) n'atteint pas l'octet lu par le sondeur — vérifié en jeu :
+# LIFO souris alimenté et prouvé côté hôte (clic réel → SDL → push, pos exacte en coords logiques),
+# aucun survol ni clic consommé. La gate : 0x710fa68788 ldr w8,[sp,#0x34] puis 0x710fa6878c
+# cbz w8,#0x710fa69268 saute nn::hid::GetMouseStates quand l'octet est nul. Supprimer le cbz =
+# le sondage tourne toujours. Sans effet en jeu normal : la souris USB est morte en vendu, rien ne
+# consomme les événements 0x12/0x13 dans les chemins de gameplay, et le tactile (jamais alimenté
+# dans le port) garde de toute façon la priorité quand il est actif (0x710fa686b8).
+main 0xba6878c drop

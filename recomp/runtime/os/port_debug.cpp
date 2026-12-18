@@ -97,9 +97,9 @@ void sonde_appel_indirect(CPUState *ctx, uint64_t target) {
                             SONDE_HI = 0x710ef30000ull;
   if (target - SONDE_LO >= (SONDE_HI - SONDE_LO))
     return;
-  // compteur par pc possible (alignement 4) : la fréquence distingue l'enregistrement
-  // initial (1 appel) d'un tick par image (centaines en 40 s) — la déduplication
-  // pure masquait cette différence décisive.
+  // compteur par pc possible (alignement 4) : la fréquence distingue
+  // l'enregistrement initial (1 appel) d'un tick par image (centaines en 40 s)
+  // — la déduplication pure masquait cette différence décisive.
   static std::atomic<uint32_t> coups[(SONDE_HI - SONDE_LO) / 4];
   const uint32_t slot = (uint32_t)(target - SONDE_LO) >> 2;
   const uint32_t n = coups[slot].fetch_add(1, std::memory_order_relaxed) + 1;
@@ -109,3 +109,20 @@ void sonde_appel_indirect(CPUState *ctx, uint64_t target) {
 }
 
 void port_debug_toggle_pulse() { g_pulse.store(1); }
+
+// Sonde de validation dynamique de la chaîne souris USB (correctifs.txt, sondes
+// P1..P4 — analyse agy dbgcensus 2026-12-18). Chaque site a son étranglement :
+// les sites à 60 Hz (1, 2, 4) journalisent leurs 3 premiers coups puis un coup
+// sur 60 ; le site bouton (3), rare par nature, journalise tout. Le silence sur
+// un site est la preuve que le chemin ne court pas ; les valeurs parlent
+// ensuite.
+void port_probe(uint32_t site, uint64_t a, uint64_t b, uint64_t c) {
+  static std::atomic<uint32_t> coups[8] = {};
+  const uint32_t s = site < 8 ? site : 7;
+  const uint32_t n = coups[s].fetch_add(1, std::memory_order_relaxed) + 1;
+  const bool rare = (site == 3);
+  if (!rare && !(n <= 3 || n % 60 == 0))
+    return;
+  HLOG("probe", "P%u a=0x%llx b=0x%llx c=0x%llx (coup %u)", (unsigned)site,
+       (unsigned long long)a, (unsigned long long)b, (unsigned long long)c, n);
+}
