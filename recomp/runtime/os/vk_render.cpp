@@ -361,6 +361,12 @@ struct Vk {
         uint32_t sref = 0, svm = 0, swm = 0;
         float blend[4] = {}, dbias[3] = {};
     } dyn;
+    // Jeux déjà liés dans le tampon de commandes en cours, par point de liaison et index : la réinitialisation
+    // du tampon les invalide (begin_frame), alors seules les liaisons réellement changées sont réémises.
+    struct DescBindState {
+        VkDescriptorSet set[3] = {};
+        VkPipelineLayout layout[3] = {};
+    } desc_gfx, desc_cmp;
     VkDescriptorSetLayout dsl_banks[2]{}, dsl_tex = VK_NULL_HANDLE;
     VkPipelineLayout layout = VK_NULL_HANDLE;
     VkDescriptorPool dpool = VK_NULL_HANDLE, tpool = VK_NULL_HANDLE;
@@ -3358,6 +3364,8 @@ void begin_frame() {
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(g.cb, &bi);
     g.dyn = Vk::Dyn{};    // état dynamique indéfini au début d'un tampon de commandes
+    g.desc_gfx = Vk::DescBindState{};
+    g.desc_cmp = Vk::DescBindState{};
     g.recording = true;   // compteurs de dessins : remis à zéro à la présentation (plusieurs vidages par image)
     g.cb_draws = 0;
     // Les soumissions s'exécutaient une à une (attente du GPU entre elles) : une barrière complète en tête
@@ -3409,6 +3417,31 @@ bool alloc_bank_sets(uint32_t set_mask, VkDescriptorSet* out) {
         if (r == VK_SUCCESS) { g_fw.desc_allocs += n; return true; }
         if (r != VK_ERROR_OUT_OF_POOL_MEMORY && r != VK_ERROR_FRAGMENTED_POOL) return false;
         s.dcur++;
+    }
+}
+
+// Lie les seuls jeux qui ont changé dans ce tampon de commandes. Les indices sont suivis même quand
+// la disposition diffère (passes DLSS) : une même poignée sous une autre disposition est réémise.
+void bind_desc_tracked(VkPipelineBindPoint point, VkPipelineLayout layout, uint32_t first, uint32_t count,
+                       const VkDescriptorSet* sets) {
+    if (!count) return;
+    Vk::DescBindState& st = point == VK_PIPELINE_BIND_POINT_GRAPHICS ? g.desc_gfx : g.desc_cmp;
+    uint32_t k = 0;
+    while (k < count) {
+        uint32_t idx = first + k;
+        const bool deja = idx < 3 && st.set[idx] == sets[k] && st.layout[idx] == layout;
+        if (deja) {
+            k++;
+            continue;
+        }
+        const uint32_t start = k;
+        do {
+            idx = first + k;
+            if (idx < 3) st.set[idx] = sets[k], st.layout[idx] = layout;
+            k++;
+        } while (k < count && !(first + k < 3 && st.set[first + k] == sets[k] && st.layout[first + k] == layout));
+        vkCmdBindDescriptorSets(g.cb, point, layout, first + start, k - start, sets + start, 0, nullptr);
+        g_fw.desc_binds++;
     }
 }
 
@@ -7607,8 +7640,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
     b[1] = barriere_image(g_dl.mv.img, COUL, RIEN, 0, CALCUL, ECRIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
     barrieres_images(b, 2, true);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[0]);
-    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[0], 0, 1, &sets[0], 0, nullptr);
-    g_fw.desc_binds++;
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[0], 0, 1, &sets[0]);
     const struct {
         float echelle_mv[2];
         int32_t taille[2];
@@ -7675,8 +7707,7 @@ bool dlss_taa(const DrawCall& d, const nvn::GfxState& s, Image* const* rts, int 
                           hist_a_part ? VK_IMAGE_LAYOUT_UNDEFINED : VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
     barrieres_images(b, 4);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[1]);
-    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[1], 0, 1, &sets[1], 0, nullptr);
-    g_fw.desc_binds++;
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[1], 0, 1, &sets[1]);
     const struct {
         int32_t taille[2];
         uint32_t reinhard, rien;
@@ -7809,8 +7840,7 @@ bool dlss_agrandir(const DrawCall& d, const nvn::GfxState& s, Image* const* rts,
                               VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_GENERAL);
         barrieres_images(b, 1, true);   // + toutes les écritures (cible du jeu, copie base) → lectures du calcul
         vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pipe[2]);
-        vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[2], 0, 1, &set, 0, nullptr);
-        g_fw.desc_binds++;
+        bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g_dl.pl[2], 0, 1, &set);
         const struct {
             int32_t taille[2];
             float echelle_uv[2];
@@ -9663,8 +9693,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     g.banques_repris += (repris[0] ? 1 : 0) + (repris[1] ? 1 : 0);
     g.banques_faits += (repris[0] ? 0 : 1) + (repris[1] ? 0 : 1);
     VkDescriptorSet all[3] = {sets[0], sets[1], g.texset};
-    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all, 0, nullptr);
-    g_fw.desc_binds++;
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_GRAPHICS, g.layout, 0, 3, all);
     vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     dtm.mark();   // 4 : descripteurs
     // ---- tampons de sommets (chaque flux une fois par dessin : plusieurs attributs lisent souvent le même)
@@ -10257,9 +10286,8 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
     if (!writes.empty()) vkUpdateDescriptorSets(g.dev, (uint32_t)writes.size(), writes.data(), 0, nullptr);
     vkCmdBindPipeline(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     note_shader(cs);
-    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set, 0, nullptr);
-    g_fw.desc_binds++;
-    vkCmdBindDescriptorSets(g.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 2, 1, &g.texset, 0, nullptr);
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 0, 1, &set);
+    bind_desc_tracked(VK_PIPELINE_BIND_POINT_COMPUTE, g.layout, 2, 1, &g.texset);
     vkCmdPushConstants(g.cb, g.layout, BANK_ALL_STAGES, 0, BANK_SIZES_BYTES, szs);
     std::string mk;
     if (g.checkpoints) {
