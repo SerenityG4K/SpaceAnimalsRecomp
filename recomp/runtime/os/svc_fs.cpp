@@ -67,6 +67,15 @@ std::vector<std::pair<std::string, std::string>> recomp_cvars() {
         v.push_back({"render.volumetric_fog_enabled", "false"});
         v.push_back({"render.volumetric_fog_handheld_enabled", "false"});
     }
+    if (settings().debug_menu) {   // fenêtre de débogage du moteur (settings.h, debug_menu ; correctifs.txt A1/A2)
+        // souris et clavier du PC dans l'interface de débogage, par le chemin HID du Joy-Con 2 :
+        // la virtualisation romfs ne touche que cette clé, absente du veclipse_build.cvar vendu
+        // (vérifié machine 2026-12-17 : le fichier de 41 octets ne contient que system.is_shipping_build).
+        v.push_back({"input.keyboard_mouse_input_on_nintendo_enabled", "true"});
+        // le curseur de la souris reste visible pour naviguer dans la fenêtre (debug.keep_mouse_cursor_visible,
+        // lu par ImGui_init — classe A du recensement, injection pure sans correctif)
+        v.push_back({"debug.keep_mouse_cursor_visible", "true"});
+    }
     // Format de l'image plus large que 16:9 (réglage aspect_ratio, gfx_virtual_display) : celui de la caméra et du
     // rendu (16:9 par défaut, quelle que soit la taille de l'écran). À 16:9, aucun cvar n'est injecté.
     int vw = 0, vh = 0;

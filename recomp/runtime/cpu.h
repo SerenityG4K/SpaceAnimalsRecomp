@@ -91,6 +91,15 @@ uint64_t rt_cntfrq();
 RecompFn rt_lookup(uint64_t addr);
 void rt_register_functions(const uint64_t* addrs, const RecompFn* fns, size_t n);
 
+// Réglages de la fenêtre de débogage du moteur, lus par les correctifs (correctifs.txt, sites A1/A2) ;
+// implémentés dans runtime/os/port_debug.cpp. enabled : réglage debug_menu (settings.h) — constant pendant
+// toute la partie (lu au démarrage). needs_close : réserve pour une bascule en cours de partie (toujours 0
+// tant que le réglage est figé au démarrage). consume_toggle_pulse : impulsion de bascule directe consommée
+// une fois (port_debug_toggle_pulse côté hôte).
+uint32_t port_debug_enabled();
+uint32_t port_debug_needs_close();
+uint32_t port_debug_consume_toggle_pulse();
+
 #ifdef RECOMP_TRACE
 void rt_trace(CPUState* ctx, uint64_t pc);
 void rt_trace_write(uint64_t addr, const void* data, uint32_t size);

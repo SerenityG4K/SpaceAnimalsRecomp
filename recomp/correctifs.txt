@@ -30,3 +30,33 @@ main 0x90be14 drop
 # lecture seule, x2 = keystring « use_checkpoint_data » 0x7110071480, x3 = descripteur 0x60b22e,
 # x4 = 0, x8 = x29-0xa0 (réutilisation sûre : les deux branches ne relisent plus la case).
 main 0xa5d7f70 remplace { uint64_t a = ctx->x[29] + 0xffffffffffffff60ull; uint64_t drb = (uint64_t)rd8(a); ctx->x[8] = drb; if (drb != 1) { ctx->x[0] = (uint64_t)rd64(ctx->x[20]); ctx->x[1] = ctx->sp + 0xc0ull; ctx->x[2] = 0x7110071480ull; ctx->x[3] = (uint32_t)(0x60b22eu); ctx->x[4] = (uint32_t)UINT32_C(0); ctx->x[8] = ctx->x[29] - 0xa0ull; ctx->x[30] = 0x710e5d7f74ull; PUSH_RET(0x710e5d7f74ull); f_710f7373c0(ctx); ctx->x[8] = (uint64_t)((rd8(ctx->x[29] + 0xffffffffffffff60ull) != 0) ? 0 : 1); } }
+
+# ── Fenêtre de débogage Veclipse en option du port (docs/plans/2026-12-17-debug-menu-design.md,
+#    recensement machine agy round-27/28 : vérifié instruction par instruction dans work/main.bin) ──
+#
+# Les trois sites sont conditionnés par port_debug_enabled() (réglage debug_menu, settings.h — figé au
+# démarrage, runtime/os/port_debug.cpp) : option coupée, chaque corps reproduit exactement le comportement
+# vendu. system.is_shipping_build reste vrai partout (851 consommateurs binaire-large : le basculer
+# globalement est hors de question — les correctifs sont chirurgicaux, aux consommateurs).
+#
+# Site A1 — ImGui_init : l'octet d'activation des liaisons vscript imgui.* ([app_state+0x851e69]) vaut
+# !is_shipping_build, donc 0 dans la version vendue ; les 26 liaisons imgui.* sortent tôt sans lui.
+# Recensement exhaustif : 37 formations de la constante dans exactement 26 fonctions, toutes dans
+# 0x710f4e8000..0x710f4ee000 ; zéro consommateur hors ImGui binaire-large ; les 129 appelants non-onglet
+# des liaisons sont tous prouvés gardés/isolés. L'instruction remplacée est eor w8,w8,#1 (0x710f3a50b8,
+# vérifiée machine) ; le strb w8,[x22] qui suit est inchangé — w8 = 1 exactement quand l'option est active.
+main 0xb3a50b8 remplace { ctx->x[8] = (uint64_t)port_debug_enabled(); }
+#
+# Site A2a — debug_ui_window.tick : la porte d'expédition du tick. ldurb w8,[x29,#-0x70] (0x710ef0acb4,
+# vérifiée machine) recharge le résultat de utility.is_shipping_build() ; tbnz w8,#0 saute tout le tick.
+# w8 = 0 (tick exécuté) quand l'option est active ou qu'une fermeture propre est due, 1 sinon — comportement
+# vendu exact quand l'option est coupée.
+main 0xaf0acb4 remplace { ctx->x[8] = (uint64_t)((port_debug_enabled() || port_debug_needs_close()) ? 0u : 1u); }
+#
+# Site A2b — même fonction : la bascule. eor w23,w23,w0 (0x710ef0b3bc, vérifiée machine) calcule le nouvel
+# état (bord du chord ^ état courant du cvar debug.app_debug_window_enabled). Sans ce site jumelé, couper
+# l'option pendant que la fenêtre est ouverte laisserait le cvar vrai à jamais (souris virtuelle et capture
+# d'entrée verrouillées). Option coupée : w23 = 0 — fermeture propre par le chemin normal (cvar.set false).
+# Option active : la bascule du jeu est préservée à l'identique, et une impulsion du port
+# (port_debug_toggle_pulse) s'y ajoute — w0 ∈ {0,1} (cvar booléen), le & 1 est exact.
+main 0xaf0b3bc remplace { if (!port_debug_enabled()) { ctx->x[23] = 0ull; } else { uint32_t tog = ((uint32_t)ctx->x[23] | port_debug_consume_toggle_pulse()) & 1u; ctx->x[23] = (uint64_t)(tog ^ ((uint32_t)ctx->x[0] & 1u)); } }

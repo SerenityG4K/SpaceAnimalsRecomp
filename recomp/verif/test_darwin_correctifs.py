@@ -102,6 +102,12 @@ SITE2 = 0x710e5d7f70          # shields on_start ldurb (replaced with widened pr
 SHIELDS_FN = 0x710e5d7c00
 
 
+# ── debug-menu exposure (docs/plans/2026-12-17-debug-menu-design.md) ──
+# all three machine-verified against work/main.bin before entry (see correctifs.txt header comments)
+DBG_A1 = 0x710f3a50b8           # ImGui_init: eor w8, w8, #1 — imgui.* enable byte value
+DBG_A2A = 0x710ef0acb4          # debug_ui_window.tick: ldurb w8, [x29, #-0x70] — shipping gate reload
+DBG_A2B = 0x710ef0b3bc          # debug_ui_window.tick: eor w23, w23, w0 — toggle edge XOR current
+
 def live_patches():
     return fullbuild.correctifs(module())
 
@@ -115,11 +121,13 @@ def emit_function_at(pc, patches):
     return rc.emit_function(f), rc
 
 
-def test_live_correctifs_activates_exactly_the_two_bug004_sites():
+def test_live_correctifs_activates_exactly_the_five_live_sites():
     out = live_patches()
     assert SITE1 in out and out[SITE1] == "", "site 1 must be an active drop"
     assert SITE2 in out and len(out[SITE2]) > 100, "site 2 must be an active replacement"
-    assert len(out) == 2, "no other patch may be active for main"
+    for site in (DBG_A1, DBG_A2A, DBG_A2B):
+        assert site in out and len(out[site]) > 30, f"debug-menu site {site:#x} must be an active replacement"
+    assert len(out) == 5, "exactly the two BUG-004 fence sites and the three debug-menu sites may be active"
 
 
 def test_live_site1_emission_drops_the_death_reload_store():
@@ -155,4 +163,46 @@ def test_live_site2_emission_semantics():
     # containment check on instruction count: same number of pc comments in both
     import re as _re
     assert len(_re.findall(r"/\* 710e5d7", clean)) == len(_re.findall(r"/\* 710e5d7", patched)), \
+        "no instruction may be added or removed beyond the replacement"
+
+
+def test_live_debug_a1_emission_semantics():
+    clean, _ = emit_function_at(DBG_A1, {})
+    patched, rc = emit_function_at(DBG_A1, live_patches())
+    assert rc.stats.get("patches_applied") == 1, "exactly one instruction patched in ImGui_init"
+    assert "port_debug_enabled()" in patched, "the helper call must be the replacement"
+    # the byte store into [x22] survives — value-level widening only
+    assert "wr8(ctx->x[22]" in patched or "wr8" in patched.split("port_debug_enabled()")[1][:200], \
+        "the strb w8, [x22] store must survive"
+    import re as _re
+    assert len(_re.findall(r"/\* 710f3a5", clean)) == len(_re.findall(r"/\* 710f3a5", patched)), \
+        "no instruction may be added or removed beyond the replacement"
+
+
+def test_live_debug_a2a_emission_semantics():
+    clean, _ = emit_function_at(DBG_A2A, {})
+    patched, rc = emit_function_at(DBG_A2A, live_patches())
+    assert rc.stats.get("patches_applied") >= 1, "the gate instruction must be patched"
+    body = live_patches()[DBG_A2A]
+    assert body in patched
+    for needle in ("port_debug_enabled()", "port_debug_needs_close()"):
+        assert needle in patched, f"missing semantic element: {needle}"
+    # the tbnz skip branch survives untouched
+    assert "710ef0b538" in patched, "the skip target structure must be unchanged"
+    import re as _re
+    assert len(_re.findall(r"/\* 710ef0", clean)) == len(_re.findall(r"/\* 710ef0", patched)), \
+        "no instruction may be added or removed beyond the replacement"
+
+
+def test_live_debug_a2b_emission_semantics():
+    clean, _ = emit_function_at(DBG_A2B, {})
+    patched, rc = emit_function_at(DBG_A2B, live_patches())
+    assert rc.stats.get("patches_applied") >= 1, "the toggle instruction must be patched"
+    for needle in ("port_debug_enabled()", "port_debug_consume_toggle_pulse()",
+                   "ctx->x[23] = 0ull",           # force-close when disabled
+                   "tog ^",                       # toggle XOR preserved when enabled
+                   ):
+        assert needle in patched, f"missing semantic element: {needle}"
+    import re as _re
+    assert len(_re.findall(r"/\* 710ef0", clean)) == len(_re.findall(r"/\* 710ef0", patched)), \
         "no instruction may be added or removed beyond the replacement"
