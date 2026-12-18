@@ -99,6 +99,9 @@ void rt_register_functions(const uint64_t* addrs, const RecompFn* fns, size_t n)
 uint32_t port_debug_enabled();
 uint32_t port_debug_needs_close();
 uint32_t port_debug_consume_toggle_pulse();
+// posée côté hôte quand le chord de bascule est détecté (ZL+ZR tenus, X en front montant, input.cpp) —
+// le chord manette interne du jeu est mort en version vendue : sans ce canal rien n'ouvre la fenêtre.
+void port_debug_toggle_pulse();
 
 #ifdef RECOMP_TRACE
 void rt_trace(CPUState* ctx, uint64_t pc);

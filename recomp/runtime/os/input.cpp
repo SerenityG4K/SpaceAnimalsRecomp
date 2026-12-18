@@ -863,6 +863,17 @@ HostPad host_poll_input() {
     if (!p.lx && !p.ly) p.lx = axis(dir(BTN_LS_LEFT, 0), dir(BTN_LS_LEFT, 2)), p.ly = axis(dir(BTN_LS_LEFT, 3), dir(BTN_LS_LEFT, 1));
     if (!p.rx && !p.ry) p.rx = axis(dir(BTN_RS_LEFT, 0), dir(BTN_RS_LEFT, 2)), p.ry = axis(dir(BTN_RS_LEFT, 3), dir(BTN_RS_LEFT, 1));
     p.buttons |= stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT);
+    // Chord de la fenêtre de débogage du moteur : ZL+ZR tenus, X en front montant. Le chord manette
+    // interne du jeu est mort en version vendue (vérifié en jeu 2026-12-17 : ZL+ZR+X laisse X produire
+    // son effet normal et rien ne s'ouvre) — c'est donc le port qui détecte la combinaison sur l'état
+    // final de la manette (clavier, manette physique et script y sont déjà fusionnés) et pose
+    // l'impulsion que le composant consomme au site A2b (correctifs.txt).
+    if (settings().debug_menu) {
+        static uint64_t avant = 0;
+        const bool zlzr = (p.buttons & BTN_ZL) && (p.buttons & BTN_ZR);
+        if (zlzr && (p.buttons & BTN_X) && !(avant & BTN_X)) port_debug_toggle_pulse();
+        avant = p.buttons;
+    }
     return p;
 }
 
