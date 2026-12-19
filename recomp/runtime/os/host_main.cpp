@@ -170,7 +170,7 @@ void build_host_map() {
 }
 
 std::string host_frame(uint64_t rip) {
-    char buf[96];
+    char buf[256];
     auto it = std::upper_bound(g_host2guest.begin(), g_host2guest.end(), std::make_pair(rip, ~(uint64_t)0));
     if (it != g_host2guest.begin() && rip < g_gen_end) {
         --it;
@@ -183,13 +183,29 @@ std::string host_frame(uint64_t rip) {
     HMODULE m = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        (LPCSTR)rip, &m);
-#else
-    Dl_info di{};
-    const void* m = dladdr((void*)rip, &di) ? di.dli_fbase : nullptr;
-#endif
     snprintf(buf, sizeof buf, "host 0x%llx (image+0x%llx)", (unsigned long long)rip,
              (unsigned long long)(rip - (uint64_t)m));
     return buf;
+#else
+    Dl_info di{};
+    const void* m = dladdr((void*)rip, &di) ? di.dli_fbase : nullptr;
+    if (!m) {
+        snprintf(buf, sizeof buf, "host 0x%llx (no-image)", (unsigned long long)rip);
+        return buf;
+    }
+    const char* base = strrchr(di.dli_fname ? di.dli_fname : "", '/');
+    base = base ? base + 1 : (di.dli_fname ? di.dli_fname : "image");
+    snprintf(buf, sizeof buf, "host 0x%llx (%s+0x%llx", (unsigned long long)rip, base,
+             (unsigned long long)(rip - (uint64_t)m));
+    std::string r = buf;
+    if (di.dli_sname) {
+        snprintf(buf, sizeof buf, " <%.160s+0x%llx>", demangle(di.dli_sname).c_str(),
+                 (unsigned long long)(rip - (uint64_t)di.dli_saddr));
+        r += buf;
+    }
+    r += ")";
+    return r;
+#endif
 }
 
 #ifndef _WIN32
@@ -415,6 +431,19 @@ void run_profile(double start, double dur, int period_ms = 1) {
     std::map<uint64_t, std::map<uint64_t, uint64_t>> per;   // thread → clé → n
     std::map<uint64_t, std::map<uint64_t, std::map<uint64_t, uint64_t>>> tranches;   // thread → tranche 40 ms → clé → n
     std::map<uint64_t, uint64_t> rt_rips;                    // RIP du runtime → n
+    struct SysKey {   // site système : pc/lr + trois retours de la chaîne x29, si elle est récupérable
+        uint64_t pc = 0, lr = 0, f0 = 0, f1 = 0, f2 = 0;
+        bool operator<(const SysKey& o) const {
+            if (pc != o.pc) return pc < o.pc;
+            if (lr != o.lr) return lr < o.lr;
+            if (f0 != o.f0) return f0 < o.f0;
+            if (f1 != o.f1) return f1 < o.f1;
+            return f2 < o.f2;
+        }
+    };
+    std::map<uint64_t, std::map<SysKey, uint64_t>> sys_per;                    // thread → site système → n
+    std::map<uint64_t, std::map<uint64_t, std::map<SysKey, uint64_t>>> sys_tranches;
+    std::map<uint64_t, std::map<std::pair<uint64_t, uint64_t>, SysKey>> sys_connus;   // chaîne x29 mise en cache
     std::map<uint64_t, std::string> noms_threads;
     const uint64_t K_SYS = 1, K_RT = 2;
 #ifdef _WIN32
@@ -490,22 +519,31 @@ void run_profile(double start, double dur, int period_ms = 1) {
         for (const FilHote& f : fils) {
             const uint64_t id = f.id;
             if (thread_suspend(f.act) != KERN_SUCCESS) continue;
-            uint64_t rip = 0;
+            uint64_t rip = 0, rlr = 0, rfp = 0;
 #if defined(__aarch64__) || defined(__arm64__)
             arm_thread_state64_t st{};
             mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
             const kern_return_t kr = thread_get_state(f.act, ARM_THREAD_STATE64, (thread_state_t)&st, &count);
-            if (kr == KERN_SUCCESS) rip = (uint64_t)__darwin_arm_thread_state64_get_pc(st);
+            if (kr == KERN_SUCCESS) {
+                rip = (uint64_t)__darwin_arm_thread_state64_get_pc(st);
+                rlr = (uint64_t)st.__lr;
+                rfp = (uint64_t)st.__fp;
+            }
 #elif defined(__x86_64__)
             x86_thread_state64_t st{};
             mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
             const kern_return_t kr = thread_get_state(f.act, x86_THREAD_STATE64, (thread_state_t)&st, &count);
-            if (kr == KERN_SUCCESS) rip = st.__rip;
+            if (kr == KERN_SUCCESS) {
+                rip = st.__rip;
+                rfp = st.__rbp;
+            }
 #else
             const kern_return_t kr = KERN_FAILURE;
 #endif
-            thread_resume(f.act);
-            if (kr != KERN_SUCCESS || !rip) continue;
+            if (kr != KERN_SUCCESS || !rip) {
+                thread_resume(f.act);
+                continue;
+            }
 #endif
             uint64_t key;
             auto it = std::upper_bound(g_host2guest.begin(), g_host2guest.end(), std::make_pair(rip, ~(uint64_t)0));
@@ -525,9 +563,41 @@ void run_profile(double start, double dur, int period_ms = 1) {
                 if (key == K_RT) rt_rips[rip - (uint64_t)(uintptr_t)selfbase]++;
 #endif
             }
+            if (key == K_SYS) {
+#ifndef _WIN32
+                const std::pair<uint64_t, uint64_t> brut{rip, rlr};
+                SysKey& skc = sys_connus[id][brut];
+                if (!skc.pc) {
+                    skc.pc = rip;
+                    skc.lr = rlr;
+#if defined(__aarch64__) || defined(__arm64__)
+                    // Le fil cible est encore suspendu ; vm_read évite tout déréférencement direct
+                    // d'une valeur corrompue ou non appuyée.
+                    uint64_t fp = rfp;
+                    for (int fi = 0; fi < 3 && fp; fi++) {
+                        uint64_t rec[2] = {};
+                        vm_size_t lue = 0;
+                        if (vm_read_overwrite(mach_task_self(), (vm_address_t)fp, (vm_size_t)sizeof rec,
+                                              (vm_address_t)rec, &lue) != KERN_SUCCESS || lue != sizeof rec)
+                            break;
+                        if (!rec[1] || rec[0] <= fp || rec[0] - fp > 0x100000) break;
+                        if (fi == 0) skc.f0 = rec[1];
+                        else if (fi == 1) skc.f1 = rec[1];
+                        else skc.f2 = rec[1];
+                        fp = rec[0];
+                    }
+#endif
+                }
+                sys_per[id][skc]++;
+                sys_tranches[id][tranche][skc]++;
+#endif
+            }
             per[id][key]++;
             tranches[id][tranche][key]++;
             total++;
+#ifndef _WIN32
+            thread_resume(f.act);
+#endif
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(period_ms));
     }
@@ -571,6 +641,56 @@ void run_profile(double start, double dur, int period_ms = 1) {
                  (unsigned long long)id, nom_thread(id).c_str(), (unsigned long long)busy, (unsigned long long)n, detail.c_str());
         }
     }
+    auto desc_sys = [&](const SysKey& s) -> std::string {
+        std::string r = "pc=" + host_frame(s.pc);
+        if (s.lr) r += " lr=" + host_frame(s.lr);
+        if (s.f0) r += " c1=" + host_frame(s.f0);
+        if (s.f1) r += " c2=" + host_frame(s.f1);
+        if (s.f2) r += " c3=" + host_frame(s.f2);
+        return r;
+    };
+#ifndef _WIN32
+    if (!sys_tranches.empty()) {
+        HLOG("prof", "system-site timeline (%llu ms buckets; top site per active thread):", (unsigned long long)tranche_ms);
+        for (auto& [id, par_tranche] : sys_tranches) {
+            bool actif = false;
+            auto pi = per.find(id);
+            if (pi != per.end())
+                for (auto& [k, v] : pi->second)
+                    if (k != K_SYS && v) actif = true;
+            if (!actif) continue;
+            for (auto& [tr, m] : par_tranche) {
+                uint64_t n = 0, busy = 0;
+                auto ti = tranches[id].find(tr);
+                if (ti != tranches[id].end())
+                    for (auto& [k, v] : ti->second) { n += v; if (k != K_SYS) busy += v; }
+                std::vector<std::pair<SysKey, uint64_t>> sv(m.begin(), m.end());
+                std::sort(sv.begin(), sv.end(), [](auto& a, auto& b) { return a.second > b.second; });
+                if (sv.empty()) continue;
+                HLOG("prof", "  sys t+%llu-%llu thread %llu%s busy %llu/%llu top x%llu: %s",
+                     (unsigned long long)(tr * tranche_ms), (unsigned long long)((tr + 1) * tranche_ms),
+                     (unsigned long long)id, nom_thread(id).c_str(), (unsigned long long)busy, (unsigned long long)n,
+                     (unsigned long long)sv[0].second, desc_sys(sv[0].first).c_str());
+            }
+        }
+    }
+    HLOG("prof", "system wait sites (aggregate; pc/lr plus frame-pointer callers):");
+    for (auto& [id, m] : sys_per) {
+        bool actif = false;
+        auto pi = per.find(id);
+        if (pi != per.end())
+            for (auto& [k, v] : pi->second)
+                if (k != K_SYS && v) actif = true;
+        if (!actif) continue;
+        uint64_t sysn = 0;
+        for (auto& [k, v] : m) sysn += v;
+        std::vector<std::pair<SysKey, uint64_t>> sv(m.begin(), m.end());
+        std::sort(sv.begin(), sv.end(), [](auto& a, auto& b) { return a.second > b.second; });
+        for (size_t i = 0; i < sv.size() && i < 5; i++)
+            HLOG("prof", "  thread %llu%s sys x%llu/%llu: %s", (unsigned long long)id, nom_thread(id).c_str(),
+                 (unsigned long long)sv[i].second, (unsigned long long)sysn, desc_sys(sv[i].first).c_str());
+    }
+#endif
     std::map<uint64_t, uint64_t> glob;
     for (auto& [id, m] : per) {
         uint64_t n = 0, busy = 0;
