@@ -142,6 +142,18 @@ struct FrameWork {
     // Attribution directe des à-coups (RECOMP_FRAME_CSV) : le compte brut des copies ne dit ni quelles
     // textures packagées ont été matérialisées ni combien de pipelines ont compilé pendant cette image.
     uint64_t tex_uploads = 0, tex_upload_bytes = 0, tex_upload_ns = 0;
+    // Décomposition par image de la matérialisation packagée : source (validité, restauration, empreinte
+    // éparse), transit, désentrelacement, copie, empreinte finale et libération ; puis création/transition
+    // des images elles-mêmes. Les capacités des ouvriers servent à mesurer leur utilisation réelle.
+    uint64_t tex_up_valid_ns = 0, tex_up_restore_ns = 0, tex_up_eparse_ns = 0;
+    uint64_t tex_up_source_ns = 0, tex_up_staging_ns = 0, tex_up_desw_ns = 0, tex_up_copy_ns = 0;
+    uint64_t tex_up_hashbook_ns = 0, tex_up_release_ns = 0;
+    uint64_t tex_up_serial_batches = 0, tex_up_parallel_batches = 0, tex_up_jobs = 0;
+    uint64_t tex_up_serial_bytes = 0, tex_up_parallel_bytes = 0;
+    uint64_t tex_up_work_ns = 0, tex_up_capacity_ns = 0, tex_up_peak_threads = 0;
+    uint64_t tex_up_le1mb = 0, tex_up_1_4mb = 0, tex_up_gt4mb = 0;
+    uint64_t tex_up_le1mb_bytes = 0, tex_up_1_4mb_bytes = 0, tex_up_gt4mb_bytes = 0, tex_up_max_bytes = 0;
+    uint64_t tex_image_creates = 0, tex_image_create_ns = 0, tex_image_inits = 0, tex_image_init_ns = 0;
     uint64_t pso_compiles = 0, pso_compile_ns = 0;
 };
 FrameWork g_fw, g_fw_last;
@@ -4794,9 +4806,12 @@ bool upload_packaged(Image& im) {
     Phase ph_up("materializing packaged texture data (deswizzle/upload)");
     const auto t_debut = std::chrono::steady_clock::now();
     auto t_pas = t_debut;
+    uint64_t pas_ns[6] = {};
     auto pas = [&](int k) {
         const auto n = std::chrono::steady_clock::now();
-        g_up_ns[k] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(n - t_pas).count();
+        const uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(n - t_pas).count();
+        g_up_ns[k] += d;
+        pas_ns[k] = d;
         t_pas = n;
     };
     const bool bc = is_compressed(im.fmt);
@@ -4817,17 +4832,24 @@ bool upload_packaged(Image& im) {
     }
     const uint64_t blk = 512ull * bh0, layer_stride = (soff + blk - 1) / blk * blk;
     const uint64_t src_total = layer_stride * (im.layers - 1) + soff;
-    if (!mem_valid(im.addr, src_total)) {
+    const auto t_valid = std::chrono::steady_clock::now();
+    const bool lisible = mem_valid(im.addr, src_total);
+    const uint64_t valid_ns = hz_ns(t_valid);
+    if (!lisible) {
         static int nw = 0;
         if (nw++ < 8) HLOG("vk", "texture %llx (%ux%u fmt %u): unreadable memory (0x%llx bytes)", (unsigned long long)im.addr,
                            im.w, im.h, im.nvnfmt, (unsigned long long)src_total);
         return false;
     }
+    const auto t_restore = std::chrono::steady_clock::now();
     mem_restore(im.addr, src_total);   // source rendue après un envoi précédent : restaurée d'un bloc
+    const uint64_t restore_ns = hz_ns(t_restore);
+    const auto t_eparse = std::chrono::steady_clock::now();
     // avant la lecture : une écriture du jeu pendant ou après elle changera l'empreinte, et l'image sera renvoyée
     im.eparse = empreinte_eparse(im.addr, src_total);
     im.eparse_due = g.cur_frame + 1 + (im.addr >> 16) % EPARSE_PERIODE;   // étalé d'une texture à l'autre
     im.chk_serial = g_flush_serial.load();   // avant la lecture : un vidage du jeu pendant l'envoi redemande un contrôle
+    const uint64_t eparse_ns = hz_ns(t_eparse);
     pas(0);
     Vk::Staging st;   // tampon de transit, de la réserve (transit_prendre) et déjà projeté
     if (!transit_prendre(doff * im.layers, &st)) return false;
@@ -4861,6 +4883,32 @@ bool upload_packaged(Image& im) {
     static const bool desw_ancien = getenv("RECOMP_DESWIZZLE_OLD") != nullptr;
     static const unsigned NT = nb_ouvriers();
     uint64_t hash_source = 0;
+    std::atomic<uint64_t> desw_occupe_ns{0};
+    std::atomic<uint32_t> desw_actifs{0}, desw_peak{0};
+    uint64_t desw_lot_ns = 0, desw_capacite_ns = 0, desw_travaux = 0;
+    bool desw_parallele = false;
+    auto executer_desw = [&](size_t ntrav, const std::function<void(size_t)>& run, bool par) {
+        desw_travaux += ntrav;
+        desw_parallele = par;
+        const std::function<void(size_t)> mesure = [&](size_t k) {
+            const uint32_t apres = desw_actifs.fetch_add(1) + 1;
+            uint32_t pic = desw_peak.load();
+            while (pic < apres && !desw_peak.compare_exchange_weak(pic, apres)) {}
+            const auto tj = std::chrono::steady_clock::now();
+            run(k);
+            desw_occupe_ns += hz_ns(tj);
+            desw_actifs.fetch_sub(1);
+        };
+        const auto t_lot = std::chrono::steady_clock::now();
+        if (!par) {
+            for (size_t k = 0; k < ntrav; k++) mesure(k);
+        } else {
+            ouvriers().lancer(ntrav, mesure);
+        }
+        const uint64_t lot_ns = hz_ns(t_lot);
+        desw_lot_ns += lot_ns;
+        desw_capacite_ns += lot_ns * (par ? NT : 1);
+    };
     if (!desw_ancien) {   // ordre de la source, empreinte comprise (envoi_morceau_source)
         std::vector<RegionBL> rg;
         for (uint32_t layer = 0; layer < im.layers; layer++)
@@ -4872,11 +4920,7 @@ bool upload_packaged(Image& im) {
         const std::function<void(size_t)> run = [&](size_t k) {
             hm[k] = envoi_morceau_source(src0, rg.data(), rg.size(), k * HASH_MORCEAU, std::min(src_total, (k + 1) * HASH_MORCEAU));
         };
-        if (NT == 1 || nmc < 2) {   // nmc<2 (avant <4) : les textures de 2-3 Mo se parallélisent aussi (revue agy, classe C)
-            for (size_t k = 0; k < nmc; k++) run(k);
-        } else {
-            ouvriers().lancer(nmc, run);
-        }
+        executer_desw(nmc, run, !(NT == 1 || nmc < 2));   // nmc<2 : avant <4 (revue agy, classe C)
         hash_source = nm ? hash_combiner(hm.data(), nm, src_total) : hm[0];
     } else {
     const std::function<void(size_t)> run = [&](size_t k) {
@@ -4887,11 +4931,8 @@ bool upload_packaged(Image& im) {
             hm[k - jobs.size()] = hash_morceau(src0, src_total, k - jobs.size());
         }
     };
-    if (NT == 1 || jobs.size() + nm < 4 || doff * im.layers < (4u << 20)) {
-        for (size_t k = 0; k < jobs.size() + nm; k++) run(k);
-    } else {
-        ouvriers().lancer(jobs.size() + nm, run);
-    }
+    executer_desw(jobs.size() + nm, run,
+                  !(NT == 1 || jobs.size() + nm < 4 || doff * im.layers < (4u << 20)));
     }
     pas(2);
     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
@@ -4916,6 +4957,34 @@ bool upload_packaged(Image& im) {
     pas(4);
     tex_release_later(im);
     pas(5);
+    g_fw.tex_up_valid_ns += valid_ns;
+    g_fw.tex_up_restore_ns += restore_ns;
+    g_fw.tex_up_eparse_ns += eparse_ns;
+    g_fw.tex_up_source_ns += pas_ns[0];
+    g_fw.tex_up_staging_ns += pas_ns[1];
+    g_fw.tex_up_desw_ns += pas_ns[2];
+    g_fw.tex_up_copy_ns += pas_ns[3];
+    g_fw.tex_up_hashbook_ns += pas_ns[4];
+    g_fw.tex_up_release_ns += pas_ns[5];
+    g_fw.tex_up_serial_batches += desw_parallele ? 0 : 1;
+    g_fw.tex_up_parallel_batches += desw_parallele ? 1 : 0;
+    g_fw.tex_up_jobs += desw_travaux;
+    g_fw.tex_up_serial_bytes += desw_parallele ? 0 : src_total;
+    g_fw.tex_up_parallel_bytes += desw_parallele ? src_total : 0;
+    g_fw.tex_up_work_ns += desw_occupe_ns.load();
+    g_fw.tex_up_capacity_ns += desw_capacite_ns;
+    g_fw.tex_up_peak_threads = std::max(g_fw.tex_up_peak_threads, (uint64_t)desw_peak.load());
+    if (src_total <= (1ull << 20)) {
+        g_fw.tex_up_le1mb++;
+        g_fw.tex_up_le1mb_bytes += src_total;
+    } else if (src_total <= (4ull << 20)) {
+        g_fw.tex_up_1_4mb++;
+        g_fw.tex_up_1_4mb_bytes += src_total;
+    } else {
+        g_fw.tex_up_gt4mb++;
+        g_fw.tex_up_gt4mb_bytes += src_total;
+    }
+    g_fw.tex_up_max_bytes = std::max(g_fw.tex_up_max_bytes, src_total);
     const uint64_t tot = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(t_pas - t_debut).count();
     if (g.cur_frame != g_up_image) g_up_image = g.cur_frame, g_up_image_ns = 0;
     g_up_image_ns += tot;
@@ -4930,6 +4999,7 @@ bool upload_packaged(Image& im) {
 
 void image_to_general(Image& im) {
     if (im.initialized) return;
+    const auto t_init = std::chrono::steady_clock::now();
     end_render(7);   // transitions et effacements interdits dans une passe de rendu dynamique
     VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -4944,6 +5014,8 @@ void image_to_general(Image& im) {
     di.pImageMemoryBarriers = &ib;
     vkCmdPipelineBarrier2(g.cb, &di);
     im.initialized = true;
+    g_fw.tex_image_inits++;
+    g_fw.tex_image_init_ns += hz_ns(t_init);
     static const bool no_upload = getenv("RECOMP_NO_TEX_UPLOAD") != nullptr;
     if (im.packaged && im.addr && !no_upload && (im.target == 1 || im.target == 4 || im.target == 8 || im.target == 9) &&
         upload_packaged(im))
@@ -5176,6 +5248,7 @@ Image* get_image(uint64_t texkey) {
             return &o;
         }
     }
+    const auto t_creation = std::chrono::steady_clock::now();
     FmtInfo fi = nvn_format(t.b.format);
     if (fi.vk == VK_FORMAT_UNDEFINED) {
         static std::set<uint32_t> warned;
@@ -5275,6 +5348,8 @@ Image* get_image(uint64_t texkey) {
     vkCreateImageView(g.dev, &vi, nullptr, &im.view);
     auto& r = g.images[texkey] = im;
     if (t.addr) g.by_addr[t.addr].push_back(texkey);
+    g_fw.tex_image_creates++;
+    g_fw.tex_image_create_ns += hz_ns(t_creation);
     return &r;
 }
 
@@ -11878,10 +11953,10 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         static FILE* fcsv = nullptr;
         static bool csv_init = false;
         static std::chrono::steady_clock::time_point prev_pr;
-        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms,tex_uploads,tex_upload_bytes,tex_upload_ms,pso_compiles,pso_compile_ms\n"); }
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms,tex_uploads,tex_upload_bytes,tex_upload_ms,pso_compiles,pso_compile_ms,tex_up_valid_ms,tex_up_restore_ms,tex_up_eparse_ms,tex_up_source_ms,tex_up_staging_ms,tex_up_desw_ms,tex_up_copy_ms,tex_up_hashbook_ms,tex_up_release_ms,tex_up_serial_batches,tex_up_parallel_batches,tex_up_jobs,tex_up_serial_bytes,tex_up_parallel_bytes,tex_up_work_ms,tex_up_capacity_ms,tex_up_peak_threads,tex_up_le1mb,tex_up_1_4mb,tex_up_gt4mb,tex_up_le1mb_bytes,tex_up_1_4mb_bytes,tex_up_gt4mb_bytes,tex_up_max_bytes,tex_img_creates,tex_img_create_ms,tex_img_inits,tex_img_init_ms\n"); }
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
-            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%.4f,%llu,%.4f\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
+            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%.4f,%llu,%.4f", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
                     (unsigned long long)g_fw_last.passes, (unsigned long long)g_fw_last.rt_begins, (unsigned long long)g_fw_last.dispatches,
                     (unsigned long long)g_fw_last.copies, (unsigned long long)g_fw_last.submits, (unsigned long long)g_fw_last.submits_midframe,
                     (unsigned long long)g_fw_last.submits_present, (unsigned long long)g_fw_last.desc_allocs, (unsigned long long)g_fw_last.desc_writes,
@@ -11889,6 +11964,20 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
                     g_fw_last.submit_call_ms, g_fw_last.acquire_ms, g_fw_last.present_call_ms, g_fw_last.gpu_wait_ms, g_fw_last.lock_ms,
                     (unsigned long long)g_fw_last.tex_uploads, (unsigned long long)g_fw_last.tex_upload_bytes,
                     g_fw_last.tex_upload_ns / 1e6, (unsigned long long)g_fw_last.pso_compiles, g_fw_last.pso_compile_ns / 1e6);
+            fprintf(fcsv, ",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%llu,%.4f\n",
+                    g_fw_last.tex_up_valid_ns / 1e6, g_fw_last.tex_up_restore_ns / 1e6, g_fw_last.tex_up_eparse_ns / 1e6,
+                    g_fw_last.tex_up_source_ns / 1e6, g_fw_last.tex_up_staging_ns / 1e6, g_fw_last.tex_up_desw_ns / 1e6,
+                    g_fw_last.tex_up_copy_ns / 1e6, g_fw_last.tex_up_hashbook_ns / 1e6, g_fw_last.tex_up_release_ns / 1e6,
+                    (unsigned long long)g_fw_last.tex_up_serial_batches, (unsigned long long)g_fw_last.tex_up_parallel_batches,
+                    (unsigned long long)g_fw_last.tex_up_jobs, (unsigned long long)g_fw_last.tex_up_serial_bytes,
+                    (unsigned long long)g_fw_last.tex_up_parallel_bytes, g_fw_last.tex_up_work_ns / 1e6,
+                    g_fw_last.tex_up_capacity_ns / 1e6, (unsigned long long)g_fw_last.tex_up_peak_threads,
+                    (unsigned long long)g_fw_last.tex_up_le1mb, (unsigned long long)g_fw_last.tex_up_1_4mb,
+                    (unsigned long long)g_fw_last.tex_up_gt4mb, (unsigned long long)g_fw_last.tex_up_le1mb_bytes,
+                    (unsigned long long)g_fw_last.tex_up_1_4mb_bytes, (unsigned long long)g_fw_last.tex_up_gt4mb_bytes,
+                    (unsigned long long)g_fw_last.tex_up_max_bytes, (unsigned long long)g_fw_last.tex_image_creates,
+                    g_fw_last.tex_image_create_ns / 1e6, (unsigned long long)g_fw_last.tex_image_inits,
+                    g_fw_last.tex_image_init_ns / 1e6);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
