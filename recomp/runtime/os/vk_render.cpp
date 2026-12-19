@@ -136,6 +136,9 @@ struct FrameWork {
     uint64_t vshaz_real_depthpass = 0, vshaz_real_colorpass = 0;
     uint64_t vshaz_phantom_depthpass = 0, vshaz_phantom_colorpass = 0;
     uint64_t vshaz_slotread = 0, vshaz_wideopen = 0;
+    // audit FS (revue agy §2.5) : liaisons FS d'une texture ayant servi de cible, dont celles où la
+    // cible est attachée dans la passe dynamique même du dessin (lecture in-pass, jamais permise).
+    uint64_t fshaz_events = 0, fshaz_inpass = 0;
     // temps par image (ms, P0-T3) : submit_call = dans vkQueueSubmit même (le marqueur de régime,
     // toutes soumissions) ; gpu_wait = attentes du GPU (wait_serial) ; lock/acquire/present_call :
     // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
@@ -210,6 +213,7 @@ struct Image {
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     uint32_t w = 1, h = 1, layers = 1, levels = 1, nvnfmt = 0, target = 1, depth = 1;   // depth : volumes 3D (promotion)
     uint64_t rt_epoch = 0;   // époque (g.vs_rt_epoch) de la dernière écriture comme cible (revue agy)
+    uint64_t att_pass_serial = 0;   // numéro de la passe dynamique où l'image est cible en ce moment (audit FS)
     bool ever_rt = false;
     bool initialized = false;
     // contenu écrit par le processeur (texture « packagée » du jeu) : désentrelacé au premier usage
@@ -475,6 +479,7 @@ struct Vk {
     VkSemaphore timeline = VK_NULL_HANDLE;
     uint64_t submitted = 0;            // dernière valeur chronologique soumise
     uint64_t vs_rt_epoch = 1;   // époque des cibles écrites avant la prochaine barrière → VERTEX_SHADER (revue agy)
+    uint64_t pass_serial = 0;   // numéro de la passe dynamique ouverte (incrémenté à chaque vkCmdBeginRendering)
     // imports de pools libérés par le jeu : détruits quand le GPU a passé la soumission notée (begin_frame)
     std::vector<std::pair<uint64_t, PoolBuf>> dead_pools;
     std::vector<std::pair<uint64_t, Image>> dead_images;   // images de ces pools, détruites de même
@@ -5682,6 +5687,27 @@ void spirv_fp16(std::vector<char>& code) {
 void scan_precise_texture_footprint(ShaderMod& sm, const std::vector<char>& code) {
     static const bool enabled = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
     if (!enabled || spirv_model(code) != 0) return;   // le danger tranché ici ne concerne que le VS
+    // Largeurs de la table de liaison épinglées (revue agy §2.8) : les masques ont exactement le nombre
+    // de bits des logements copiés en banque 2 (CacheBlocB2) ; toute divergence doit casser le build.
+    static_assert(sizeof(uint32_t) * 8 == 32, "tmask suppose 32 logements combines");
+    static_assert(sizeof(uint64_t) * 8 == 64, "smask suppose 64 logements separes");
+    // Invariant dont dépend la preuve UMin(x, cbszm) = x (spirv_texture_scan.h) : la taille poussée de la
+    // banque 2 est une constante de compilation et la fin de la table de textures (mot le plus haut
+    // acceptable par la validation ci-dessous) reste strictement sous cette taille.
+    static_assert((0x168 + 64 * 8) / 4 < 0x680 / 4, "table septex hors de la banque 2 poussee");
+    static_assert((0x568 + 32 * 8) / 4 <= 0x680 / 4, "table sepsamp hors de la banque 2 poussee");
+    // Interaction interdite (revue agy §2.6) : sous RECOMP_OPTIMAL_LAYOUTS les cibles passent en
+    // disposition optimale pendant la passe alors que la relecture attend GENERAL — la fusion précise
+    // élargirait cette fenêtre. Refus franc : aucun shader n'est jamais précis, repli conservateur partout.
+    if (optimal_layouts()) {
+        static bool dit = false;
+        if (!dit) {
+            dit = true;
+            HLOG("texscan", "RECOMP_PASS_MERGE_PRECISE refused: optimal_layouts is on — target layouts are not GENERAL "
+                            "in-pass, the precise merge proof does not apply (conservative split everywhere)");
+        }
+        return;
+    }
     sm.texscan_scanned = true;
     const auto r = hos::vkr::spvtex::scan_texture_handles(code.data(), code.size());
     sm.texscan_accesses = r.accesses;
@@ -5713,7 +5739,21 @@ void scan_precise_texture_footprint(ShaderMod& sm, const std::vector<char>& code
         if (!ok) mapped = false;
     }
     sm.texscan_precise = exact && mapped;
-    sm.texscan_reason = r.malformed ? (r.reason ? r.reason : "malformed-spirv")
+    // Crochets de falsification hors production (revue agy §3 : l'ancien TAMPER_REAL écrasait slot_read
+    // APRÈS la consultation du masque — il ne prouvait que le if final). Ici la faute est injectée AVANT
+    // la consultation : TAMPER_MASK inverse les bits des masques prouvés (la lookup, les positions de
+    // bits et le routage sep/combiné décident alors réellement du repli), TAMPER_WIDEOPEN force le
+    // repli conservateur de chaque shader (la voie wide-open est exercée de bout en bout).
+    static const bool tamper_mask = getenv("RECOMP_PASS_MERGE_PRECISE_TAMPER_MASK") != nullptr;
+    static const bool tamper_wideopen = getenv("RECOMP_PASS_MERGE_PRECISE_TAMPER_WIDEOPEN") != nullptr;
+    if (tamper_mask && sm.texscan_precise) {
+        sm.texscan_tmask = ~sm.texscan_tmask;
+        sm.texscan_smask = ~sm.texscan_smask;
+    }
+    if (tamper_wideopen)
+        sm.texscan_precise = false;
+    sm.texscan_reason = tamper_wideopen ? "tamper-wideopen"
+                      : r.malformed ? (r.reason ? r.reason : "malformed-spirv")
                       : r.unknown ? (r.reason ? r.reason : "unknown-texture-handle")
                       : missing_accesses ? "texture-accesses-missing"
                       : !exact ? "texh-mismatch"
@@ -9090,6 +9130,10 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         }
     }
     dtm.mark();   // 0 : programme, shaders, cibles
+    // audit FS : textures liées par l'étage fragments de ce dessin, évaluées une fois la passe décidée
+    // (la fermeture rtkey intervient après la scrutation des liaisons). Statique : capacité réutilisée.
+    static std::vector<std::pair<Image*, int>> fshaz_cand;
+    fshaz_cand.clear();
     // textures liées : images créées et initialisées avant d'ouvrir la passe de rendu (cache des liaisons : bind_tex_c)
     if (d.kind != DrawCall::ClearColor && d.kind != DrawCall::ClearDepth) {
         const LieGens lg = lie_gens(s.texpool, s.samppool);
@@ -9106,6 +9150,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             uint64_t tex[64], sep[64], samp[64];
         };
         static LieEtage dern[2];
+        // audit FS : textures déjà cibles liées par l'étage fragments de ce dessin, évaluées une fois
+        // la passe de ce dessin décidée (la fermeture rtkey intervient après la scrutation des liaisons).
         static const bool sans_saut = getenv("RECOMP_NO_BIND_SKIP") != nullptr;
         for (int si = 0; si < 2; si++) {
             ShaderMod* sm = si == 0 ? vs : fs;
@@ -9132,10 +9178,18 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             // lorsque l'empreinte statique du VS prouve qu'aucune lecture possible n'occupe ce logement.
             // Contrairement à l'essai brutal ci-dessus, la règle vaut donc aussi pour les cibles couleur.
             static const bool pass_precise = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
-            // Crochet de falsification hors production : force la classe « lu » pour prouver que la voie
-            // de fin de passe reste câblée quand le scanner déclare un logement réellement lu.
-            static const bool pass_precise_tamper = getenv("RECOMP_PASS_MERGE_PRECISE_TAMPER_REAL") != nullptr;
+            // Falsification hors production : voir scan_precise_texture_footprint — l'injection a lieu
+            // AVANT la consultation des masques (TAMPER_MASK) ou force le repli wide-open
+            // (TAMPER_WIDEOPEN) ; l'ancien TAMPER_REAL, qui écrasait slot_read après la consultation,
+            // a été retiré comme circulaire (revue agy §3).
             auto note_tex = [&](Image* im, int slot, bool sep) {
+                if (si == 1 && im) {
+                    // audit FS (revue agy §2.5) : toute texture liée par l'étage fragments est retenue
+                    // pour le verdict différé — le filtre ever_rt ne peut pas être posé ici : la passe
+                    // de ce dessin n'est pas encore ouverte et une texture peut y devenir cible pour la
+                    // première fois (feedback intra-dessin compris).
+                    fshaz_cand.push_back({im, slot});
+                }
                 if (si == 0 && im && im->ever_rt) {
                     any_rt_tex = true;
                     if (im->rt_epoch == g.vs_rt_epoch) {
@@ -9145,7 +9199,6 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                             else slot_read = slot < 32 && ((sm->texscan_tmask >> slot) & 1) != 0;
                         }
                         const bool scanned_slot_read = slot_read;
-                        if (pass_precise_tamper && pass_precise && sm->texscan_precise) slot_read = true;
                         const bool phantom = pass_precise && sm->texscan_precise && !slot_read;
                         const bool legacy_merge = !pass_precise && pass_merge && nrt == 0 && im == ds;
                         if (pass_precise) {
@@ -9303,16 +9356,19 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         vkCmdBeginRendering(g.cb, &ri);
         g.in_render = true;
         g_fw.rt_begins++;
+        g.pass_serial++;
         g.att.clear();
         for (int i = 0; i < nrt; i++)
             if (rts[i]) {
                 g.att.push_back({rts[i]->img, VK_IMAGE_ASPECT_COLOR_BIT});
                 rts[i]->rt_epoch = g.vs_rt_epoch;
+                rts[i]->att_pass_serial = g.pass_serial;
                 rts[i]->ever_rt = true;
             }
         if (ds) {
             g.att.push_back({ds->img, ds->aspect});
             ds->rt_epoch = g.vs_rt_epoch;
+            ds->att_pass_serial = g.pass_serial;
             ds->ever_rt = true;
         }
         memcpy(g.cur_rt, rtkey, sizeof rtkey);
@@ -9328,6 +9384,23 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             g_seg.rt0 = nrt ? s.rt[0] : 0;
             g_seg.draws0 = g.frame_draws;
             g_seg.idx++;
+        }
+    }
+    // audit FS (revue agy §2.5) : verdict in-pass maintenant que la passe de ce dessin est décidée.
+    // att_pass_serial == pass_serial signifie que la texture lue est une cible attachée dans la passe
+    // dynamique même où le dessin va s'exécuter — un feedback loop au sens Vulkan, jamais synchronisé.
+    if (!fshaz_cand.empty()) {
+        for (const auto& fc : fshaz_cand) {
+            Image* im = fc.first;
+            if (!im->ever_rt) continue;
+            g_fw.fshaz_events++;
+            if (g.in_render && im->att_pass_serial == g.pass_serial) {
+                g_fw.fshaz_inpass++;
+                static std::set<std::pair<uintptr_t, int>> fshaz_seen;
+                if (fshaz_seen.insert({(uintptr_t)im, fc.second}).second)
+                    HLOG("fshaz", "FS in-pass read: image %p slot %d frame %llu — the fragment stage samples a target attached in the very pass of this draw",
+                         (void*)im, fc.second, (unsigned long long)g.cur_frame + 1);
+            }
         }
     }
     if (d.kind == DrawCall::ClearColor || d.kind == DrawCall::ClearDepth) {
@@ -11431,8 +11504,8 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     g_fw_last = g_fw, g_fw = FrameWork();
     {
         static const bool precise_haz = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
-        if (precise_haz && g_fw_last.vshaz_events) {
-            HLOG("vshazsum", "frame %llu events %llu real %llu phantom %llu real_d %llu real_c %llu phantom_d %llu phantom_c %llu slotread %llu wideopen %llu",
+        if (precise_haz && (g_fw_last.vshaz_events || g_fw_last.fshaz_events)) {
+            HLOG("vshazsum", "frame %llu events %llu real %llu phantom %llu real_d %llu real_c %llu phantom_d %llu phantom_c %llu slotread %llu wideopen %llu fsevents %llu fsinpass %llu",
                  (unsigned long long)frame,
                  (unsigned long long)g_fw_last.vshaz_events,
                  (unsigned long long)g_fw_last.vshaz_real,
@@ -11442,7 +11515,9 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
                  (unsigned long long)g_fw_last.vshaz_phantom_depthpass,
                  (unsigned long long)g_fw_last.vshaz_phantom_colorpass,
                  (unsigned long long)g_fw_last.vshaz_slotread,
-                 (unsigned long long)g_fw_last.vshaz_wideopen);
+                 (unsigned long long)g_fw_last.vshaz_wideopen,
+                 (unsigned long long)g_fw_last.fshaz_events,
+                 (unsigned long long)g_fw_last.fshaz_inpass);
         }
     }
     {
