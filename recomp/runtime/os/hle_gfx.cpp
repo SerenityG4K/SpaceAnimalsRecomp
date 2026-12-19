@@ -471,6 +471,36 @@ NVN(nvnQueuePresentTexture) {   // (queue, window, index)
     if (f == 1 || f == 2 || f == 10 || f % 600 == 0)
         HLOG("nvn", "frame %llu presented (texture %d/%zu, color %.2f %.2f %.2f)",
              (unsigned long long)f, idx, w.tex.size(), c[0], c[1], c[2]);
+    // RECOMP_FRAME_CAP_HZ=hz (oracle inter-vitesses, essai de mesure — jamais posée en jeu) : la
+    // présentation ne rend la main qu'à l'échéance de la grille cntvct, donc le fil du jeu ne peut
+    // pas commencer l'image suivante plus tôt. La frontière que le jeu observe réellement — le retour
+    // de nvnQueuePresentTexture, pas l'affichage à l'écran — est ainsi calée sur la même grille dans
+    // tous les bras cadencés : les progression rythmées par l'horloge murale (rt_cntvct, script du
+    // didacticiel) se résolvent aux mêmes numéros d'image, et les entrées indexées par image
+    // (RECOMP_KEY_SCRIPT_FRAMES) y rencontrent le même état de simulation. Grille à rattrapage : un
+    // retard de moins d'une période est résorbé par la marge des images suivantes ; au-delà
+    // (compilation de pipelines, chargement), la grille est réancrée — le décalage constant qui en
+    // résulte entre bras s'annule dans les mesures de durée du script (start lu dans le même bras).
+    {
+        static const double cap_hz = [] {
+            const char* e = getenv("RECOMP_FRAME_CAP_HZ");
+            return e ? atof(e) : 0.0;
+        }();
+        if (cap_hz > 0) {
+            static uint64_t next_tick = 0;   // échéance cntvct de fin de la présente image (fil du jeu)
+            const uint64_t per = (uint64_t)((double)rt_cntfrq() / cap_hz);
+            uint64_t now = rt_cntvct();
+            if (!next_tick) next_tick = now + per;
+            while (now < next_tick) {
+                const uint64_t ns = (next_tick - now) * 1000000000ull / rt_cntfrq();
+                if (ns > 300000) plat_sleep_ns((int64_t)ns - 250000);
+                else YieldProcessor();
+                now = rt_cntvct();
+            }
+            if (now >= next_tick + per) next_tick = now + per;   // retard d'une période ou plus : réancrage
+            else next_tick += per;   // grille tenue ; les petits dépassements sont résorbés par la marge
+        }
+    }
 }
 
 // ---------------------------------------------------------------- pools / buffers

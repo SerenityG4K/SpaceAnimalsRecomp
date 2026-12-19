@@ -190,6 +190,7 @@ inline uint64_t hz_ns(std::chrono::steady_clock::time_point t0) {   // ns écoul
     X(vkCmdCopyImageToBuffer) X(vkCmdCopyBuffer) X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) \
     X(vkCmdSetCheckpointNV) X(vkGetQueueCheckpointDataNV) X(vkGetDeviceFaultInfoEXT) X(vkInvalidateMappedMemoryRanges) \
     X(vkGetBufferDeviceAddress) X(vkCreateQueryPool) X(vkResetQueryPool) X(vkCmdWriteTimestamp2) X(vkGetQueryPoolResults) \
+    X(vkCmdResetQueryPool) \
     X(vkWaitSemaphores) X(vkGetSemaphoreCounterValue)                                                       \
     X(vkCmdSetCullMode) X(vkCmdSetFrontFace) X(vkCmdSetDepthTestEnable) X(vkCmdSetDepthWriteEnable)            \
     X(vkCmdSetDepthCompareOp) X(vkCmdSetStencilTestEnable) X(vkCmdSetStencilOp) X(vkCmdSetDepthBiasEnable)     \
@@ -3184,7 +3185,11 @@ void ft_start() {
     }
     Vk::Slot& s = g.slots[g.slot];
     ft_collect(s);
-    vkResetQueryPool(g.dev, g.ftpool, 2 * (uint32_t)g.slot, 2);
+    // Remise à zéro dans le tampon de commandes, pas sur l'hôte : l'ordre d'exécution la sérialise
+    // après tout usage antérieur de ces deux indices, alors que vkResetQueryPool hôte courait une
+    // course avec les soumissions encore en vol (VUID-vkResetQueryPool-firstQuery-02741 ×2 au
+    // démarrage de la présentation, oracle-valheavy2 — E-43).
+    vkCmdResetQueryPool(g.cb, g.ftpool, 2 * (uint32_t)g.slot, 2);
     vkCmdWriteTimestamp2(g.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g.ftpool, 2 * (uint32_t)g.slot);
     s.ft_written = true;
     s.ft_present = false;
@@ -3580,7 +3585,21 @@ void barrier_upload() {
 // GENERAL au repos (échantillonnage/copies). Expérimental : un feedback (cible relue dans la même passe) verrait GENERAL
 // alors qu'elle est optimale ; défaut GENERAL partout, comme avant.
 bool optimal_layouts() {
-    static const bool v = settings().optimal_layouts;   // recomp.ini / menu ; RECOMP_OPTIMAL_LAYOUTS passe devant
+    static const bool v = [] {
+        if (!settings().optimal_layouts) return false;   // recomp.ini / menu ; RECOMP_OPTIMAL_LAYOUTS passe devant
+        if (getenv("RECOMP_PASS_MERGE_PRECISE")) {
+            // Interaction interdite (revue agy §2.6, E-41) : la fusion précise exige des cibles en
+            // GENERAL pendant la passe — sa preuve de relecture ne vaut pas sous dispositions
+            // optimales. Le scanner refusait alors toute fusion EN SILENCE : un recomp.ini avec
+            // optimal_layouts=true désactivait le gain (−92 % de passes) sans que l'utilisateur le
+            // sache. La fonction étant cosmétique sur MoltenVK (zéro delta mesuré, verdict
+            // cutscene-fixedcost), c'est elle qui cède : forcée à faux, bruyamment.
+            HLOG("vk", "optimal_layouts forced OFF: RECOMP_PASS_MERGE_PRECISE requires GENERAL in-pass target layouts "
+                       "(optimal layouts are cosmetic-cost on MoltenVK) — the ini/menu value is ignored");
+            return false;
+        }
+        return true;
+    }();
     return v;
 }
 VkImageLayout att_optimal(VkImageAspectFlags a) {
