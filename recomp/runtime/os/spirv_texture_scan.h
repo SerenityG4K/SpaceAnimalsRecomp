@@ -358,6 +358,16 @@ inline TextureScan scan_texture_handles(const void *bytes, size_t size) {
         out.reason = r.reason;
       continue;
     }
+    // Un accès sans aucune provenance de banque constante n'est pas une preuve
+    // de non-lecture : il peut indexer directement un logement fixe du tableau
+    // de textures. Le cas n'apparaît pas dans le cache audité, mais il doit
+    // rester conservateur s'il survient.
+    if (r.refs.empty()) {
+      out.unknown++;
+      if (!out.reason)
+        out.reason = "texture-access-no-cb-handle";
+      continue;
+    }
     word_refs.insert(r.refs.begin(), r.refs.end());
   }
   for (const auto &rw : word_refs) {

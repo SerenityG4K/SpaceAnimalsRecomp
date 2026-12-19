@@ -5689,7 +5689,8 @@ void scan_precise_texture_footprint(ShaderMod& sm, const std::vector<char>& code
 
     std::set<std::pair<uint32_t, uint32_t>> meta;
     for (const auto& e : sm.texh) meta.insert({(uint32_t)e.first, e.second});
-    const bool exact = !r.malformed && r.unknown == 0 && r.refs == meta;
+    const bool missing_accesses = !sm.tex.empty() && r.accesses == 0;
+    const bool exact = !r.malformed && r.unknown == 0 && r.refs == meta && !missing_accesses;
     sm.texscan_meta_match = exact;
 
     bool mapped = true;
@@ -5714,6 +5715,7 @@ void scan_precise_texture_footprint(ShaderMod& sm, const std::vector<char>& code
     sm.texscan_precise = exact && mapped;
     sm.texscan_reason = r.malformed ? (r.reason ? r.reason : "malformed-spirv")
                       : r.unknown ? (r.reason ? r.reason : "unknown-texture-handle")
+                      : missing_accesses ? "texture-accesses-missing"
                       : !exact ? "texh-mismatch"
                       : !mapped ? "handle-outside-texture-table"
                       : nullptr;
@@ -9130,6 +9132,9 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             // lorsque l'empreinte statique du VS prouve qu'aucune lecture possible n'occupe ce logement.
             // Contrairement à l'essai brutal ci-dessus, la règle vaut donc aussi pour les cibles couleur.
             static const bool pass_precise = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
+            // Crochet de falsification hors production : force la classe « lu » pour prouver que la voie
+            // de fin de passe reste câblée quand le scanner déclare un logement réellement lu.
+            static const bool pass_precise_tamper = getenv("RECOMP_PASS_MERGE_PRECISE_TAMPER_REAL") != nullptr;
             auto note_tex = [&](Image* im, int slot, bool sep) {
                 if (si == 0 && im && im->ever_rt) {
                     any_rt_tex = true;
@@ -9139,6 +9144,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                             if (sep) slot_read = slot < 64 && ((sm->texscan_smask >> slot) & 1) != 0;
                             else slot_read = slot < 32 && ((sm->texscan_tmask >> slot) & 1) != 0;
                         }
+                        const bool scanned_slot_read = slot_read;
+                        if (pass_precise_tamper && pass_precise && sm->texscan_precise) slot_read = true;
                         const bool phantom = pass_precise && sm->texscan_precise && !slot_read;
                         const bool legacy_merge = !pass_precise && pass_merge && nrt == 0 && im == ds;
                         if (pass_precise) {
@@ -9150,7 +9157,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                                 g_fw.vshaz_real++;
                                 if (nrt == 0) g_fw.vshaz_real_depthpass++; else g_fw.vshaz_real_colorpass++;
                                 if (!sm->texscan_precise) g_fw.vshaz_wideopen++;
-                                else if (slot_read) g_fw.vshaz_slotread++;
+                                else if (scanned_slot_read) g_fw.vshaz_slotread++;
                             }
                         }
                         // vshaz (diagnostic, fenêtre RECOMP_PASSLOG) : une ligne par couple (shader, logement)
@@ -9167,7 +9174,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                                 const char* act = phantom ? "phantom" : legacy_merge ? "legacy" : "split";
                                 HLOG("vshaz", "prog %s slot %s%d imds %d nrt %d tex %s texh %s scan %d read %d act %s",
                                      sm->hash.c_str(), sep ? "s" : "", slot, im == ds ? 1 : 0, nrt, tt.c_str(), th.c_str(),
-                                     sm->texscan_precise ? 1 : 0, slot_read ? 1 : 0, act);
+                                     sm->texscan_precise ? 1 : 0, scanned_slot_read ? 1 : 0, act);
                             }
                         }
                         if (phantom || legacy_merge) return;
