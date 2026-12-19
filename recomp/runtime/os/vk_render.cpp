@@ -3581,21 +3581,25 @@ void barrier_upload() {
     vkCmdPipelineBarrier2(g.cb, &di);
 }
 
-// Essai RECOMP_OPTIMAL_LAYOUTS=1 : dispositions optimales pour les cibles PENDANT la passe (laisse AGX compresser),
-// GENERAL au repos (échantillonnage/copies). Expérimental : un feedback (cible relue dans la même passe) verrait GENERAL
-// alors qu'elle est optimale ; défaut GENERAL partout, comme avant.
+// Dispositions optimales pour les cibles PENDANT la passe (laisse AGX compresser), GENERAL au repos
+// (échantillonnage/copies). La fusion précise des passes — active par défaut — exige GENERAL pendant la
+// passe ; optimal_layouts n'est donc honoré que si cette fusion est refusée avec RECOMP_PASS_MERGE_PRECISE=0.
+static bool pass_merge_precise_enabled() {
+    const char* e = getenv("RECOMP_PASS_MERGE_PRECISE");
+    return !e || !(e[0] == '0' && e[1] == '\0');
+}
 bool optimal_layouts() {
     static const bool v = [] {
         if (!settings().optimal_layouts) return false;   // recomp.ini / menu ; RECOMP_OPTIMAL_LAYOUTS passe devant
-        if (getenv("RECOMP_PASS_MERGE_PRECISE")) {
+        if (pass_merge_precise_enabled()) {
             // Interaction interdite (revue agy §2.6, E-41) : la fusion précise exige des cibles en
             // GENERAL pendant la passe — sa preuve de relecture ne vaut pas sous dispositions
             // optimales. Le scanner refusait alors toute fusion EN SILENCE : un recomp.ini avec
             // optimal_layouts=true désactivait le gain (−92 % de passes) sans que l'utilisateur le
             // sache. La fonction étant cosmétique sur MoltenVK (zéro delta mesuré, verdict
             // cutscene-fixedcost), c'est elle qui cède : forcée à faux, bruyamment.
-            HLOG("vk", "optimal_layouts forced OFF: RECOMP_PASS_MERGE_PRECISE requires GENERAL in-pass target layouts "
-                       "(optimal layouts are cosmetic-cost on MoltenVK) — the ini/menu value is ignored");
+            HLOG("vk", "optimal_layouts forced OFF: precise pass merging is enabled by default and requires GENERAL in-pass target layouts "
+                       "(set RECOMP_PASS_MERGE_PRECISE=0 to opt out; optimal layouts are cosmetic-cost on MoltenVK) — the ini/menu value is ignored");
             return false;
         }
         return true;
@@ -5792,11 +5796,12 @@ void spirv_fp16(std::vector<char>& code) {
     if (insere) code.assign((const char*)out.data(), (const char*)out.data() + out.size() * 4);
 }
 
-// Empreinte statique des textures lues par un shader de sommets (RECOMP_PASS_MERGE_PRECISE).
-// La preuve n'est acceptée que si le scanner SPIR-V et la ligne texh du compilateur disent exactement
-// la même chose ; tout écart, dynamisme ou déplacement hors de la table de liaison rend le shader wide-open.
+// Empreinte statique des textures lues par un shader de sommets (fusion précise des passes, active par
+// défaut ; RECOMP_PASS_MERGE_PRECISE=0 la refuse). La preuve n'est acceptée que si le scanner SPIR-V et
+// la ligne texh du compilateur disent exactement la même chose ; tout écart, dynamisme ou déplacement
+// hors de la table de liaison rend le shader wide-open.
 void scan_precise_texture_footprint(ShaderMod& sm, const std::vector<char>& code) {
-    static const bool enabled = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
+    static const bool enabled = pass_merge_precise_enabled();
     if (!enabled || spirv_model(code) != 0) return;   // le danger tranché ici ne concerne que le VS
     // Largeurs de la table de liaison épinglées (revue agy §2.8) : les masques ont exactement le nombre
     // de bits des logements copiés en banque 2 (CacheBlocB2) ; toute divergence doit casser le build.
@@ -9285,10 +9290,11 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             // par OpType::Barrier, qui continue de fermer la passe) et fragmentait la cascade en une passe
             // par dessin (272 fins why=2 pour 282 dessins sur la même cible 4096², image témoin 1995-2024).
             static const bool pass_merge = getenv("RECOMP_PASS_MERGE") != nullptr;
-            // RECOMP_PASS_MERGE_PRECISE=1 (essai, inactif par défaut) : ne supprime une fin why=2 que
-            // lorsque l'empreinte statique du VS prouve qu'aucune lecture possible n'occupe ce logement.
+            // Fusion précise (active par défaut ; RECOMP_PASS_MERGE_PRECISE=0 la refuse) : ne supprime
+            // une fin why=2 que lorsque l'empreinte statique du VS prouve qu'aucune lecture possible
+            // n'occupe ce logement.
             // Contrairement à l'essai brutal ci-dessus, la règle vaut donc aussi pour les cibles couleur.
-            static const bool pass_precise = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
+            static const bool pass_precise = pass_merge_precise_enabled();
             // Falsification hors production : voir scan_precise_texture_footprint — l'injection a lieu
             // AVANT la consultation des masques (TAMPER_MASK) ou force le repli wide-open
             // (TAMPER_WIDEOPEN) ; l'ancien TAMPER_REAL, qui écrasait slot_read après la consultation,
@@ -11623,7 +11629,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
     g_fw_last = g_fw, g_fw = FrameWork();
     {
-        static const bool precise_haz = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
+        static const bool precise_haz = pass_merge_precise_enabled();
         if (precise_haz && (g_fw_last.vshaz_events || g_fw_last.fshaz_events)) {
             HLOG("vshazsum", "frame %llu events %llu real %llu phantom %llu real_d %llu real_c %llu phantom_d %llu phantom_c %llu slotread %llu wideopen %llu fsevents %llu fsinpass %llu",
                  (unsigned long long)frame,
