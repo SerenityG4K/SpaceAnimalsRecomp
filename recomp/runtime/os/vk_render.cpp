@@ -10751,10 +10751,21 @@ bool promote_storage(Image& im) {
             g_dl.cameras.erase(it);
             g_dl.cameras.emplace(im.img, std::move(cam));
         }
+        // N'invalider que les emplacements qui montraient les vues remplacées. Le vidage global
+        // d'avant faisait réécrire toutes les textures déjà liées après chaque promotion STORAGE_BIT
+        // (plusieurs milliers de descripteurs dans la transition Corneria, 2026-12-19).
+        auto invalide_ecrites = [](std::unordered_map<uint32_t, uint64_t>& ecrites, const Image& vieille) {
+            std::set<uint64_t> mortes;
+            if (vieille.view) mortes.insert((uint64_t)vieille.view);
+            for (const auto& [k, v] : vieille.views) if (v) mortes.insert((uint64_t)v);
+            for (const auto& [k, v] : vieille.sviews) if (v) mortes.insert((uint64_t)v);
+            for (auto it = ecrites.begin(); it != ecrites.end();)
+                it = mortes.count(it->second) ? ecrites.erase(it) : std::next(it);
+        };
+        invalide_ecrites(g.tex_written, old);
+        invalide_ecrites(g.img_written, old);
         const uint64_t retire = g.submitted + (g.recording ? 1 : 0);
         g.dead_images.emplace_back(retire, std::move(old));
-        g.tex_written.clear();
-        g.img_written.clear();
         lie_raz();
         g_lie_evt++;
     }
