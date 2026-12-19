@@ -66,6 +66,7 @@ inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); 
 #include "dlss.h"
 #include "fsr.h"
 #include "dlss_spirv.h"
+#include "desw_spirv.h"
 #include "menu.h"
 #include "menu_vk.h"
 
@@ -191,7 +192,7 @@ inline uint64_t hz_ns(std::chrono::steady_clock::time_point t0) {   // ns écoul
     X(vkGetPhysicalDeviceProperties2) X(vkGetPhysicalDeviceMemoryProperties2)
 #define VK_DEVICE(X)                                                                                        \
     X(vkGetDeviceQueue) X(vkCreateSwapchainKHR) X(vkGetSwapchainImagesKHR) X(vkAcquireNextImageKHR)            \
-    X(vkQueuePresentKHR) X(vkDestroySwapchainKHR) X(vkCreateCommandPool) X(vkAllocateCommandBuffers)           \
+    X(vkQueuePresentKHR) X(vkDestroySwapchainKHR) X(vkCreateCommandPool) X(vkAllocateCommandBuffers) X(vkResetCommandBuffer)           \
     X(vkBeginCommandBuffer) X(vkEndCommandBuffer) X(vkQueueSubmit) X(vkCreateFence) X(vkWaitForFences)         \
     X(vkResetFences) X(vkCreateSemaphore) X(vkResetCommandPool) X(vkCreateImage) X(vkGetImageMemoryRequirements) \
     X(vkAllocateMemory) X(vkBindImageMemory) X(vkCreateImageView) X(vkCreateBuffer)                            \
@@ -728,6 +729,13 @@ bool load_device_fns() {
 }
 
 void imports_init();   // tampon de retour des calculs et journal du budget des imports (défini plus bas)
+// Désentrelacement des textures sur GPU : déclarations hors de tout garde de plateforme — les définitions et
+// leurs appels n'en ont pas (revue P3 : les déclarations seules sous __APPLE__ cassaient la compilation
+// Windows/Linux même avec la fonctionnalité éteinte). La mécanique est portable Vulkan ; l'auto-test au
+// démarrage reste le juge, partout.
+bool desw_pret();
+bool desw_gpu_env();
+void desw_verify_sweep();
 #ifdef __APPLE__
 bool init_dummy_descriptors();
 #endif
@@ -748,6 +756,12 @@ bool make_buffer(uint64_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags 
     VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
     ai.allocationSize = mr.size;
     ai.memoryTypeIndex = mem_type(mr.memoryTypeBits, props);
+    // Adresse GPU du tampon (désentrelacement des textures par calcul, desw.comp) : exigée à l'allocation.
+    VkMemoryAllocateFlagsInfo maf{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
+        maf.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+        ai.pNext = &maf;
+    }
     // tampon de relecture (GPU → processeur) : mémoire hôte mise en cache si possible ; relire une
     // mémoire non cachée coûtait ≈ 0,3 s par image capturée (captures et instantanés)
     if (usage == VK_BUFFER_USAGE_TRANSFER_DST_BIT && (props & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) {
@@ -1339,6 +1353,9 @@ struct DarwinVkPreflight {
 };
 #endif
 
+// Sondé à la création du périphérique : accès 8 bits aux tampons de stockage (desw.comp).
+VkBool32 g_desw_8bit = VK_FALSE;
+
 bool init(HWND hwnd) {
     vkGetInstanceProcAddr = resolve_vulkan_loader(hwnd != nullptr);
     if (!vkGetInstanceProcAddr) {
@@ -1548,6 +1565,15 @@ bool init(HWND hwnd) {
         }
     }
     f13.pNext = robust2 ? (void*)&rb2 : (g.depth_clip_control ? (void*)&dcc : nullptr);
+    // Désentrelacement des textures sur GPU (desw.comp) : accès aux octets des tampons de stockage, optionnel
+    // (le chemin processeur reste) — sondé avant la demande pour ne pas rejeter tout le contrat du moteur.
+    VkPhysicalDeviceVulkan12Features q12d{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    {
+        VkPhysicalDeviceFeatures2 q2d{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        q2d.pNext = &q12d;
+        vkGetPhysicalDeviceFeatures2(g.pd, &q2d);
+        g_desw_8bit = q12d.storageBuffer8BitAccess;
+    }
     VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
     REQUEST_FEATURE(f12, descriptorIndexing, VK_TRUE);
     REQUEST_FEATURE(f12, shaderSampledImageArrayNonUniformIndexing, VK_TRUE);
@@ -1560,6 +1586,7 @@ bool init(HWND hwnd) {
     REQUEST_FEATURE(f12, descriptorBindingVariableDescriptorCount, VK_TRUE);
     REQUEST_FEATURE(f12, shaderInt8, VK_TRUE);
     REQUEST_FEATURE(f12, uniformAndStorageBuffer8BitAccess, VK_TRUE);
+    REQUEST_FEATURE(f12, storageBuffer8BitAccess, g_desw_8bit);   // desw.comp, si le pilote l'offre
     REQUEST_FEATURE(f12, scalarBlockLayout, VK_TRUE);   // banques de constantes : tableau serré de mots
     // mémoire globale des calculs (LDG/STG/ATOMG) : pointeurs de tampon vers les pools importés
     REQUEST_FEATURE(f12, bufferDeviceAddress, VK_TRUE);
@@ -1739,6 +1766,7 @@ bool init(HWND hwnd) {
     tci.pNext = &sti;
     VKCHK(vkCreateSemaphore(g.dev, &tci, nullptr, &g.timeline));
     VkCommandPoolCreateInfo cpi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;   // réarmement individuel (banc désentrelacement)
     cpi.queueFamilyIndex = g.qf;
     VkSemaphoreCreateInfo sci{VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
     for (auto& s : g.slots) {
@@ -1762,6 +1790,12 @@ bool init(HWND hwnd) {
     // Require the complete texture set before any guest draw can reference it.
     if (hwnd && !init_dummy_descriptors()) return false;
 #endif
+    // Désentrelacement des textures packagées sur GPU (RECOMP_DESWIZZLE_GPU) : pipeline et auto-test une fois au
+    // démarrage, pas à la première texture d'un changement de scène.
+    if (hwnd && desw_gpu_env()) {
+        if (desw_pret()) HLOG("vk", "packaged texture deswizzle: GPU compute path ready (desw.comp, self-test passed)");
+        else HLOG("vk", "packaged texture deswizzle: GPU path unavailable or failed its self-test — CPU path only");
+    }
     // diagnostics qui relisent l'état du GPU juste après chaque soumission : soumissions synchrones
     g.async = !getenv("RECOMP_SYNC_SUBMIT") && !getenv("RECOMP_SYNC_FROM") && !getenv("RECOMP_GPU_DIAG") &&
               !getenv("RECOMP_DRAW_WATCH");
@@ -1793,12 +1827,13 @@ constexpr uint64_t IMPORT_WHOLE_MAX = 64ull << 20;   // pools importés en entie
 // RECOMP_IMPORT_WHOLE=1 : pools en entier (essais). Windows ne change pas.
 bool imports_entiers() {
     static const bool entiers = [] {
+        const char* e = getenv("RECOMP_IMPORT_WHOLE");
+        if (e && *e && *e != '0') return true;   // essais : mesure du coût par appel contre coût par page
         if (settings().memory_saver) return false;
 #ifdef _WIN32
         return true;
 #else
-        const char* e = getenv("RECOMP_IMPORT_WHOLE");
-        return e && *e && *e != '0';
+        return false;
 #endif
     }();
     return entiers;
@@ -1849,6 +1884,7 @@ bool evict_import(uint64_t age) {
 // Importe [base, base + size) (aligné sur host_align, dans un seul pool NVN). nullptr : refusé (noté, pas de nouvel
 // essai avant une seconde).
 PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
+    const auto t_impstart = std::chrono::steady_clock::now();   // RECOMP_IMPORT_TIME : coût par fenêtre (diagnostic)
     auto rf = g.import_refus.find(base);
     if (rf != g.import_refus.end()) {
         if (g.cur_frame - rf->second < 60) return nullptr;
@@ -1870,14 +1906,22 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     };
     // pages du jeu engagées à la demande (memory.cpp) : le pilote ne verrouille que des pages engagées. Garde du noyau
     // de l'engagement à l'épinglage de la fenêtre : aucune page vide n'en est rendue à Windows entre-temps.
+    auto ph_now = [] { return std::chrono::steady_clock::now(); };
+    auto ph_ms = [](std::chrono::steady_clock::time_point a, std::chrono::steady_clock::time_point b) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count() / 1e6;
+    };
+    auto t0 = ph_now();
     MemNoyau garde;
     t_vbw_muet = true;   // engagement seulement : rien n'est écrit (RECOMP_VB_VRAM)
     const bool engagee = mem_ensure(base, size);
     t_vbw_muet = false;
+    const double ms_ensure = ph_ms(t0, ph_now());
     if (!engagee) return refus("not enough PC memory", 0);
     VkMemoryHostPointerPropertiesEXT hpp{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
+    auto t1 = ph_now();
     VkResult r = vkGetMemoryHostPointerPropertiesEXT(g.dev, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
                                                      GPTR(base), &hpp);   // base est invitée ; la mémoire hôte est décalée
+    const double ms_hpp = ph_ms(t1, ph_now());
     if (r != VK_SUCCESS) return refus("host pointer", (int)r);
     VkExternalMemoryBufferCreateInfo ebi{VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO};
     ebi.handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -1887,7 +1931,9 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT |
                VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+    auto t2 = ph_now();
     r = vkCreateBuffer(g.dev, &bi, nullptr, &pb.buf);
+    const double ms_createbuf = ph_ms(t2, ph_now());
     if (r != VK_SUCCESS) return refus("vkCreateBuffer", (int)r);
     VkImportMemoryHostPointerInfoEXT imp{VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT};
     imp.handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
@@ -1899,17 +1945,31 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
     ai.pNext = &imp;
     ai.allocationSize = pb.size;
     ai.memoryTypeIndex = mem_type(hpp.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    auto t3 = ph_now();
     r = vkAllocateMemory(g.dev, &ai, nullptr, &pb.mem);
+    const double ms_alloc = ph_ms(t3, ph_now());
     if (r != VK_SUCCESS) {
         vkDestroyBuffer(g.dev, pb.buf, nullptr);
         return refus("vkAllocateMemory", (int)r);
     }
-    vkBindBufferMemory(g.dev, pb.buf, pb.mem, 0);
+    auto t4 = ph_now();
+    r = vkBindBufferMemory(g.dev, pb.buf, pb.mem, 0);
+    if (r != VK_SUCCESS) {   // revue P3 : un échec de liaison publiait quand même la fenêtre (dev nul, mémoire vive)
+        vkFreeMemory(g.dev, pb.mem, nullptr);
+        vkDestroyBuffer(g.dev, pb.buf, nullptr);
+        return refus("vkBindBufferMemory", (int)r);
+    }
     {
         VkBufferDeviceAddressInfo dai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
         dai.buffer = pb.buf;
         pb.dev = vkGetBufferDeviceAddress(g.dev, &dai);
     }
+    if (!pb.dev) {
+        vkFreeMemory(g.dev, pb.mem, nullptr);
+        vkDestroyBuffer(g.dev, pb.buf, nullptr);
+        return refus("no device address", 0);
+    }
+    const double ms_bind = ph_ms(t4, ph_now());
     g.imported += pb.size;
     if (g.imports_total++ < 40 || g.imports_total % 100 == 0)
         HLOG("vk", "import #%llu: 0x%llx +0x%llx (NVN pool 0x%llx +0x%llx, flags 0x%x; memory type %u, properties "
@@ -1918,9 +1978,18 @@ PoolBuf* import_range(uint64_t base, uint64_t size, const nvn::Pool& found) {
              (unsigned long long)found.storage, (unsigned long long)found.size, found.flags, ai.memoryTypeIndex,
              ai.memoryTypeIndex < g.memprops.memoryTypeCount ? (unsigned)g.memprops.memoryTypes[ai.memoryTypeIndex].propertyFlags : 0u,
              g.imported / 1048576.0, g.pools.size() + 1);
+    auto t5 = ph_now();
     mem_epingler(base, pb.size);   // le GPU y lit et écrit : jamais rendue tant que la mémoire importée existe
+    const double ms_pin = ph_ms(t5, ph_now());
     g.pools.push_back(pb);
     g.pools_gen++;
+    static const bool itime = getenv("RECOMP_IMPORT_TIME") != nullptr;
+    if (itime)
+        HLOG("vk", "import timing: window 0x%llx +%llu MB took %.2f ms (ensure %.2f hpp %.2f createbuf %.2f alloc %.2f "
+                   "bind %.2f pin %.2f total %.2f)", (unsigned long long)base, (unsigned long long)(size >> 20),
+             ms_ensure + ms_hpp + ms_createbuf + ms_alloc + ms_bind + ms_pin, ms_ensure, ms_hpp, ms_createbuf, ms_alloc,
+             ms_bind, ms_pin,
+             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_impstart).count() / 1e6);
     return &g.pools.back();
 }
 
@@ -1940,6 +2009,103 @@ PoolBuf* import_existant(uint64_t addr, uint64_t size) {
             return &g.pools[i];
         }
     return nullptr;
+}
+
+// Pré-import au compte-gouttes : les fenêtres d'un grand pool sont importées quelques-unes par image pendant que le
+// fil de rendu est libre, longtemps avant que les textures du niveau ne les demandent. Mesuré (RECOMP_IMPORT_TIME,
+// deswphase) : vkAllocateMemory sur une fenêtre de 32 Mo coûte 0,02-1 ms machine au repos mais 8-17 ms pendant
+// l'orage de textures (conflit avec la bande passante mémoire saturée et la soumission GPU) — le même travail fait
+// plus tôt ne coûte presque rien et l'orage trouve ses imports déjà en place. Les fenêtres spéculatives sont les
+// premières rendues sous pression mémoire (plus ancien `last`) ; le compte-gouttes ne tourne que tant que le budget
+// n'est pas atteint, pour ne jamais évincer une fenêtre utile au profit d'une fenêtre devinée.
+// RECOMP_IMPORT_PRE=0 : retour au comportement d'avant (import à la demande seulement).
+std::deque<uint64_t> g_import_pre;                    // bases de fenêtres en attente, plus proches de la demande d'abord
+std::unordered_set<uint64_t> g_import_pre_q;          // anti-double, par base de fenêtre
+uint64_t g_import_pre_faits = 0, g_import_skip_existant = 0, g_import_skip_refus = 0;
+
+bool import_pre_actif() {
+    // Le compte-gouttes ne sert qu'au désentrelacement GPU (revue P3 : actif par défaut même fonctionnalité
+    // éteinte, il épinglait de la mémoire pour rien). desw_pret() est tranché une fois au démarrage.
+    static const bool actif = [] {
+        const char* e = getenv("RECOMP_IMPORT_PRE");
+        return !(e && *e == '0');
+    }();
+    return actif && desw_pret();
+}
+
+// Enfile les fenêtres du pool par distance croissante à la fenêtre demandée (au plus 96), les absents de la file.
+void pre_import_seed(const nvn::Pool& pool, uint64_t addr_demandee) {
+    if (!import_pre_actif() || imports_entiers()) return;
+    const uint64_t pbase = pool.storage & ~(g.host_align - 1);
+    const uint64_t pend = (pool.storage + pool.size + g.host_align - 1) & ~(g.host_align - 1);
+    if (pend - pbase <= IMPORT_WHOLE_MAX) return;   // petits pools : importés en entier à la demande
+    // mêmes fenêtres qu'à la demande : grille absolue IMPORT_CELL (find_import aligne addr, pas le début du pool)
+    const uint64_t g0 = pbase & ~(IMPORT_CELL - 1), g1 = pend;
+    const size_t nw = (size_t)((g1 - g0 + IMPORT_CELL - 1) / IMPORT_CELL);
+    const size_t w0 = std::min<size_t>((addr_demandee - g0) / IMPORT_CELL, nw - 1);
+    size_t mis = 0;
+    for (size_t d = 0; d < nw && mis < 96; d++) {
+        for (int signe = 0; signe < 2 && mis < 96; signe++) {
+            const long w = (long)w0 + (signe ? -(long)d : (long)d);
+            if (w < 0 || (size_t)w >= nw) continue;
+            if (d == 0 && signe) break;   // distance nulle : une seule fois
+            const uint64_t base = g0 + (uint64_t)w * IMPORT_CELL;
+            if (base + IMPORT_CELL <= pbase || base >= pend) continue;   // fenêtre entièrement hors du pool
+            if (!g_import_pre_q.insert(base).second) continue;
+            g_import_pre.push_back(base);
+            mis++;
+        }
+    }
+    static int journal = 0;
+    if (journal++ < 6)
+        HLOG("vk", "pre-import seed: pool 0x%llx +0x%llx, demand 0x%llx → %zu windows queued (file %zu)",
+             (unsigned long long)pool.storage, (unsigned long long)pool.size, (unsigned long long)addr_demandee, mis,
+             g_import_pre.size());
+}
+
+// Importe quelques fenêtres en attente (au plus 2 par image ou 1,5 ms), tant que le budget n'exige pas d'éviction.
+void pre_import_pump() {
+    if (!import_pre_actif()) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    int n = 0;
+    while (!g_import_pre.empty() && n < 2) {
+        const uint64_t base = g_import_pre.front();
+        if (g.imported + IMPORT_CELL > import_budget()) break;   // ne jamais évincer pour une fenêtre devinée
+        nvn::Pool found;
+        bool ok = false;
+        {
+            std::lock_guard<std::mutex> lk(nvn::g_pool.m);
+            for (auto& [k, p] : nvn::g_pool.map)
+                if (p.storage && base >= (p.storage & ~(g.host_align - 1)) &&
+                    base + IMPORT_CELL <= ((p.storage + p.size + g.host_align - 1) & ~(g.host_align - 1))) {
+                    found = p;
+                    ok = true;
+                    break;
+                }
+        }
+        g_import_pre.pop_front();
+        g_import_pre_q.erase(base);
+        if (!ok) continue;   // pool libéré ou rétréci depuis l'enfilage : la fenêtre tombe
+        const uint64_t pa = found.storage & ~(g.host_align - 1);
+        const uint64_t pe = (found.storage + found.size + g.host_align - 1) & ~(g.host_align - 1);
+        const uint64_t wbase = std::max(base, pa);
+        const uint64_t end = std::min(base + IMPORT_CELL, pe);
+        if (end <= wbase) continue;
+        if (import_existant(wbase, end - wbase)) { g_import_skip_existant++; continue; }
+        if (!import_range(wbase, end - wbase, found)) { g_import_skip_refus++; continue; }
+        // Fenêtre devinée : estampille la plus ancienne — sous pression, la spéculation rend sa place AVANT les
+        // fenêtres utiles (revue P3 ; l'usage réel la ressuscite — find_import remet last à l'image en cours).
+        for (auto& p : g.pools)
+            if (p.base == wbase) { p.last = 0; break; }
+        g_import_pre_faits++;
+        n++;
+        if (std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count() > 1500000)
+            break;
+    }
+    if (g.cur_frame % 300 == 0 && (!g_import_pre.empty() || g_import_pre_faits))
+        HLOG("vk", "pre-import pump: frame %llu, file %zu, faits %llu, déjà-là %llu, refusés %llu",
+             (unsigned long long)g.cur_frame, g_import_pre.size(), (unsigned long long)g_import_pre_faits,
+             (unsigned long long)g_import_skip_existant, (unsigned long long)g_import_skip_refus);
 }
 
 PoolBuf* find_import(uint64_t addr, uint64_t size) {
@@ -1974,6 +2140,7 @@ PoolBuf* find_import(uint64_t addr, uint64_t size) {
     if (!imports_entiers() && pend - pbase > IMPORT_WHOLE_MAX) {   // grand pool : les fenêtres de 32 Mo touchées
         base = std::max(pbase, addr & ~(IMPORT_CELL - 1));
         end = std::min(pend, (addr + size + IMPORT_CELL - 1) & ~(IMPORT_CELL - 1));
+        pre_import_seed(found, addr);   // les voisines arrivent au compte-gouttes avant l'orage
     }
     return import_range(base, end - base, found);
 }
@@ -2148,6 +2315,18 @@ uint64_t guest_devaddr(uint64_t addr, uint64_t size) {
     if (!find_pool(addr, size ? size : 4, &b, &o)) return 0;
     for (auto& p : g.pools)
         if (p.buf == b) return p.dev ? p.dev + o : 0;
+    return 0;
+}
+
+// Adresse GPU d'une plage invitée ENTIÈREMENT couverte par un seul import (0 sinon). Le désentrelacement sur GPU
+// lit toute la source d'une texture : une fenêtre tronquée en fin de pool enverrait le calcul hors de l'import.
+uint64_t guest_devaddr_full(uint64_t addr, uint64_t size) {
+    if (!find_import(addr, size)) return 0;
+    for (auto& p : g.pools)
+        if (p.dev && addr >= p.base && addr + size <= p.base + p.size) {
+            p.last = g.cur_frame;
+            return p.dev + (addr - p.base);
+        }
     return 0;
 }
 
@@ -2926,8 +3105,9 @@ void arene_creer() {
     if (g_arene.detruite && g.cur_frame < g_arene.detruite + 600) return;
     VkBuffer b;
     VkDeviceMemory m;
-    if (!make_buffer(t, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-                     &b, &m)) {
+    if (!make_buffer(t, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &b, &m)) {
         g_arene.echec = true;
         HLOG("vk", "texture staging arena: %llu MB refused by the driver, pool only", (unsigned long long)(t >> 20));
         return;
@@ -3008,7 +3188,8 @@ bool transit_prendre(uint64_t octets, Vk::Staging* st) {
                 g_transit_repris++;
                 return true;
             }
-    if (!make_buffer(taille, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    if (!make_buffer(taille, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                 VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &st->b, &st->m))
         return false;
     st->taille = taille;
@@ -3071,6 +3252,7 @@ void transit_tailler() {
 }
 
 void free_done_staging() {
+    desw_verify_sweep();   // comparaisons du désentrelacement GPU mûres (avant tout recyclage de transit)
     const uint64_t done = gpu_done_serial();
     const auto t0 = std::chrono::steady_clock::now();
     for (auto& s : g.slots) {
@@ -3086,8 +3268,15 @@ void free_done_staging() {
 // RECOMP_TEX_WRITE_BATCH=1 (essai) : les écritures sont mises de côté et faites en un seul appel juste avant la
 // soumission. Essayé le 2026-11-11 en cherchant la cause des pics de mémoire : 7 109 écritures en 148 appels sur
 // 2 minutes, sans effet sur le pic (qui vient du compilateur du pilote), donc pas activé.
+// RECOMP instrumentation probe (measurement-only, owner perf program): per-frame composition of the
+// texture write path. Counts per call-site class + split of flush wall time into array construction
+// vs the vkUpdateDescriptorSets driver call itself. Emitted to <RECOMP_FRAME_CSV>.tw per frame.
+static uint64_t tw_site_deadreset = 0, tw_site_type = 0, tw_site_mirror = 0, tw_site_sampler = 0, tw_site_storage = 0;
+static uint64_t tw_calls_frame = 0, tw_flushes_frame = 0, tw_flushwrites_frame = 0;
+static double tw_build_ms_frame = 0, tw_api_ms_frame = 0;
 void flush_tex_writes() {
     if (g.tex_pending.empty()) return;
+    const auto tw_t0 = std::chrono::steady_clock::now();
     std::vector<VkWriteDescriptorSet> ws(g.tex_pending.size());
     for (size_t i = 0; i < ws.size(); i++) {
         const Vk::TexWrite& t = g.tex_pending[i];
@@ -3099,7 +3288,13 @@ void flush_tex_writes() {
         ws[i].descriptorType = t.type;
         ws[i].pImageInfo = &t.ii;
     }
+    const auto tw_t1 = std::chrono::steady_clock::now();
     vkUpdateDescriptorSets(g.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
+    const auto tw_t2 = std::chrono::steady_clock::now();
+    tw_build_ms_frame += std::chrono::duration<double, std::milli>(tw_t1 - tw_t0).count();
+    tw_api_ms_frame += std::chrono::duration<double, std::milli>(tw_t2 - tw_t1).count();
+    tw_flushes_frame++;
+    tw_flushwrites_frame += ws.size();
     g_fw.desc_writes += (uint32_t)ws.size();
     g.tex_write_calls++;
     g.tex_pending.clear();
@@ -3109,6 +3304,7 @@ void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const 
     lie_tombe(binding, element);   // cache des liaisons : ce descripteur change
     static const bool groupe = getenv("RECOMP_TEX_WRITE_BATCH") != nullptr;
     g.tex_writes++;
+    tw_calls_frame++;
     // correspondance vue ↔ emplacements : à la destruction d'une image, les emplacements qui la montrent
     // sont remis au factice au lieu de garder une poignée libérée (begin_frame, dead_images)
     if (binding < 16) {
@@ -3408,6 +3604,7 @@ void begin_frame() {
         g.fov_frame = g.cur_frame;
     }
     free_done_staging();
+    pre_import_pump();   // imports spéculatifs à froid : à l'orage, les fenêtres des textures sont déjà là
     g.slot = (g.slot + 1) % Vk::NSLOT;
     Vk::Slot& s = g.slots[g.slot];
     if (s.serial) wait_serial(s.serial, "reuse of a slot");
@@ -3449,6 +3646,7 @@ void begin_frame() {
                     for (uint64_t sk : trous) {
                         const uint32_t b = (uint32_t)(sk >> 20), e = (uint32_t)(sk & 0xfffff);
                         g_slot_vue.erase(sk);
+                        tw_site_deadreset++;
                         tex_write(b, e, b >= 10 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
                                   {VK_NULL_HANDLE, vue_factice(b), VK_IMAGE_LAYOUT_GENERAL});
                     }
@@ -4005,6 +4203,365 @@ uint64_t envoi_morceau_source(const uint8_t* src, const RegionBL* rg, size_t nrg
 #endif
     }
     return H.fin(src + o, m1 - o);
+}
+
+// ================================ désentrelacement bloc-linéaire sur GPU (desw.comp) ================================
+// La permutation bloc-linéaire → linéaire des grosses textures packagées part au processeur graphique : la source
+// est lue sans copie dans la mémoire invitée importée (adresses périphériques, pages épinglées — mem_epingler), la
+// destination est le tampon de transit habituel, et les copies image suivent dans le même enregistrement après une
+// barrière. Le processeur ne garde que l'empreinte de la source (lecture seule, séquentielle). Sécurité mémoire :
+// le chemin n'est pris que si la source est ENTIÈREMENT couverte par un import ; or les pages importées sont
+// épinglées et jamais rendues tant que l'import vit (mem_epingler, plage_importee revérifiée par morceau), et la
+// destruction d'un import est déjà bornée par la série chronologique — aucune garde supplémentaire n'est requise.
+// Spec : docs/plans/specs/gpu-deswizzle-spec.md.
+struct DeswPush {   // bloc poussoir de desw.comp — que des uint64 (glslang : blocs mixtes refusés)
+    uint64_t src, dst, w, h, layers, levels, bpu, unit, layout0, total;
+};
+static_assert(sizeof(DeswPush) == 80, "bloc poussoir de desw.comp");
+
+struct DeswGpu {
+    bool tente = false, pret = false;   // pret : pipeline créé ET auto-test réussi
+    VkPipelineLayout pl = VK_NULL_HANDLE;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    uint32_t max_wg = 65535;
+};
+DeswGpu g_desw;
+uint64_t g_tex_desw_gpu = 0, g_tex_desw_gpu_bytes = 0;   // envois dont le désentrelacement est parti au GPU
+
+// RECOMP_DESWIZZLE_GPU=1 : chemin GPU (repli processeur partout où il ne peut pas valoir). Retirer ou =0 : jamais.
+bool desw_gpu_env() {
+    static const int v = [] {
+        const char* e = getenv("RECOMP_DESWIZZLE_GPU");
+        return e && *e && *e != '0' ? 1 : 0;
+    }();
+    return v != 0;
+}
+
+uint64_t desw_gpu_seuil() {
+    static const uint64_t v = [] {
+        const char* e = getenv("RECOMP_DESWIZZLE_GPU_MIN");
+        return e && *e ? (uint64_t)atoll(e) : 256ull << 10;
+    }();
+    return v;
+}
+
+bool desw_creer() {
+    if (g_desw.tente) return g_desw.pl != VK_NULL_HANDLE;
+    g_desw.tente = true;
+    VkPushConstantRange pc{VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DeswPush)};
+    VkPipelineLayoutCreateInfo pli{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    pli.pushConstantRangeCount = 1;
+    pli.pPushConstantRanges = &pc;
+    if (vkCreatePipelineLayout(g.dev, &pli, nullptr, &g_desw.pl) != VK_SUCCESS) return false;
+    VkShaderModuleCreateInfo mi{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    mi.codeSize = sizeof DESW_SPV;
+    mi.pCode = DESW_SPV;
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(g.dev, &mi, nullptr, &m) != VK_SUCCESS) return false;
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT, m, "main",
+                nullptr};
+    ci.layout = g_desw.pl;
+    const VkResult r = vkCreateComputePipelines(g.dev, VK_NULL_HANDLE, 1, &ci, nullptr, &g_desw.pipe);
+    vkDestroyShaderModule(g.dev, m, nullptr);
+    if (r != VK_SUCCESS) return false;
+    g_desw.max_wg = g.props.limits.maxComputeWorkGroupCount[0];
+    return true;
+}
+
+// Enregistre le calcul d'une texture : une invocation par octet linéaire de sortie (trous d'alignement compris),
+// grille bornée par le pilote — le pas couvrant du shader reprend l'excédent.
+void desw_cmd(VkCommandBuffer cb, const DeswPush& pc) {
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_desw.pipe);
+    vkCmdPushConstants(cb, g_desw.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(DeswPush), &pc);
+    const uint32_t groupes = (uint32_t)std::min<uint64_t>((pc.total / 16 + 255) / 256, g_desw.max_wg ? g_desw.max_wg : 65535);
+    vkCmdDispatch(cb, groupes ? groupes : 1, 1, 1);
+}
+
+// Les copies qui suivent lisent ce que le calcul vient d'écrire dans le tampon de transit.
+void barrier_desw_copie(VkCommandBuffer cb, VkBuffer b, uint64_t off, uint64_t size) {
+    VkBufferMemoryBarrier2 bb{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
+    bb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bb.srcAccessMask = VK_ACCESS_2_SHADER_STORAGE_WRITE_BIT;
+    bb.dstStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    bb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+    bb.srcQueueFamilyIndex = bb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bb.buffer = b;
+    bb.offset = off;
+    bb.size = size;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.bufferMemoryBarrierCount = 1;
+    di.pBufferMemoryBarriers = &bb;
+    vkCmdPipelineBarrier2(cb, &di);
+}
+
+// Arithmétique des niveaux d'une texture packagée, partagée par l'auto-test : strictement celle de upload_packaged.
+struct DeswLv { uint32_t wbytes, rows, bh; uint64_t soff, doff, bl, lin; };
+void desw_niveaux(uint32_t w, uint32_t h, uint32_t levels, uint32_t bpu, uint32_t unit, uint32_t layout0,
+                  std::vector<DeswLv>& lv, uint32_t* bh0_out, uint64_t* stride_out, uint64_t* doff_out) {
+    const uint32_t bhmax = 1u << std::min<uint32_t>(layout0, 4);
+    uint64_t soff = 0, doff = 0;
+    uint32_t bh0 = 1;
+    for (uint32_t l = 0; l < levels; l++) {
+        const uint32_t pw = std::max(1u, w >> l), ph = std::max(1u, h >> l);
+        const uint32_t wbytes = (pw + unit - 1) / unit * bpu, rows = (ph + unit - 1) / unit;
+        const uint32_t bh = std::min(bhmax, std_block_height(rows));
+        if (!l) bh0 = bh;
+        const uint64_t bl = bl_level_size(wbytes, rows, bh);
+        lv.push_back({wbytes, rows, bh, soff, doff, bl, (uint64_t)wbytes * rows});
+        soff += bl;
+        doff = (doff + (uint64_t)wbytes * rows + 15) & ~15ull;
+    }
+    const uint64_t blk = 512ull * bh0;
+    *bh0_out = bh0;
+    *stride_out = (soff + blk - 1) / blk * blk;
+    *doff_out = doff;
+}
+
+// Auto-test à l'initialisation (RECOMP_DESWIZZLE_GPU) : formes synthétiques — fins de mip avec trous, unités
+// compressées, tailles non puissances de deux, couches multiples, GOBs partiels — désentrelacées par le GPU puis
+// comparées octet par octet à deswizzle_level sur tout le linéaire, y compris les trous (préremplis d'une
+// sentinelle dans les deux tampons : un calcul qui y écrit est détecté). Décalage de destination non nul dans un
+// même tampon, comme les morceaux d'arène. Un échec quelconque éteint le chemin GPU pour toujours.
+bool desw_autotest() {
+    struct Forme { uint32_t w, h, levels, layers, bpu, unit, layout0; };
+    const Forme formes[] = {
+        {256, 256, 1, 1, 4, 1, 4},       // cas simple RGBA8
+        {67, 69, 2, 3, 1, 1, 4},         // R8 non puissance de deux, trous, couches (revue : GOBs partiels)
+        {128, 64, 4, 1, 8, 4, 4},        // compressé 4×4 (BC2/BC3), queue de mips
+        {1024, 512, 3, 1, 4, 1, 2},      // bhmax réduit par layout0
+        {33, 1, 1, 6, 4, 1, 4},          // une ligne, six couches (cube), fin de ligne < 64 octets
+        {5, 7, 3, 1, 4, 1, 4},           // minuscule : mips d'un octet, trous systématiques
+        {300, 200, 2, 1, 16, 4, 4},      // BC7 largeur non multiple de 64 octets
+    };
+    // Passage unique : géométrie et placement dans les deux tampons de test, puis tailles exactes.
+    struct Attente {
+        const Forme* f;
+        uint64_t soff = 0, doff = 0, dofftotal = 0, stride = 0, lin = 0;
+        std::vector<DeswLv> lv;
+    };
+    std::vector<Attente> att;
+    uint64_t so = 0, dfo = 0;
+    for (const Forme& f : formes) {
+        Attente a;
+        a.f = &f;
+        uint32_t bh0;
+        desw_niveaux(f.w, f.h, f.levels, f.bpu, f.unit, f.layout0, a.lv, &bh0, &a.stride, &a.lin);
+        a.dofftotal = a.lin * f.layers;
+        a.soff = so;
+        a.doff = dfo + 4096;   // morceau non nul dans le tampon, comme dans l'arène
+        so = (so + a.stride * f.layers + 4095) & ~4095ull;
+        dfo = (a.doff + a.dofftotal + 4095) & ~4095ull;
+        att.push_back(std::move(a));
+    }
+    const uint64_t src_cap = so + 4096, dst_cap = dfo + 4096;
+    VkBuffer sb = VK_NULL_HANDLE, db = VK_NULL_HANDLE;
+    VkDeviceMemory sm = VK_NULL_HANDLE, dm = VK_NULL_HANDLE;
+    const VkBufferUsageFlags uso = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    bool okbuf = make_buffer(src_cap, uso, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &sb, &sm) &&
+                 make_buffer(dst_cap, uso, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &db, &dm);
+    if (!okbuf) {
+        HLOG("vk", "deswizzle self-test: scratch buffers refused — GPU path stays off");
+        if (sb) vkDestroyBuffer(g.dev, sb, nullptr), vkFreeMemory(g.dev, sm, nullptr);
+        if (db) vkDestroyBuffer(g.dev, db, nullptr), vkFreeMemory(g.dev, dm, nullptr);
+        return false;
+    }
+    uint8_t *sp = nullptr, *dp = nullptr;
+    vkMapMemory(g.dev, sm, 0, VK_WHOLE_SIZE, 0, (void**)&sp);
+    vkMapMemory(g.dev, dm, 0, VK_WHOLE_SIZE, 0, (void**)&dp);
+    VkBufferDeviceAddressInfo dai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    dai.buffer = sb;
+    const uint64_t sda = vkGetBufferDeviceAddress(g.dev, &dai);
+    dai.buffer = db;
+    const uint64_t dda = vkGetBufferDeviceAddress(g.dev, &dai);
+    if (!sp || !dp || !sda || !dda) {
+        HLOG("vk", "deswizzle self-test: no device address on scratch buffers — GPU path stays off");
+        vkDestroyBuffer(g.dev, sb, nullptr), vkFreeMemory(g.dev, sm, nullptr);
+        vkDestroyBuffer(g.dev, db, nullptr), vkFreeMemory(g.dev, dm, nullptr);
+        return false;
+    }
+    // Motif déterministe : chaque octet de source distinct de ses voisins de permutation.
+    for (uint64_t i = 0; i < src_cap; i++) sp[i] = (uint8_t)((i * 2654435761ull) >> 13);
+    memset(dp, 0xAA, dst_cap);
+
+    bool pret = false;
+    VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    if (vkBeginCommandBuffer(g.cb, &bi) == VK_SUCCESS) {
+        for (const Attente& a : att) {
+            const Forme& f = *a.f;
+            DeswPush pc{sda + a.soff, dda + a.doff, f.w, f.h, f.layers, f.levels, f.bpu, f.unit, f.layout0, a.dofftotal};
+            desw_cmd(g.cb, pc);
+        }
+        vkEndCommandBuffer(g.cb);
+        VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &g.cb;
+        pret = vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE) == VK_SUCCESS && vkDeviceWaitIdle(g.dev) == VK_SUCCESS;
+    }
+
+    int formes_ok = 0;
+    if (pret)
+        for (const Attente& a : att) {
+            const Forme& f = *a.f;
+            // Référence processeur : tampon entier à la sentinelle, niveaux désentrelacés dedans.
+            std::vector<uint8_t> ref(a.dofftotal, 0xAA);
+            for (uint32_t layer = 0; layer < f.layers; layer++)
+                for (const DeswLv& v : a.lv)
+                    deswizzle_level(sp + a.soff + layer * a.stride + v.soff, ref.data() + layer * a.lin + v.doff,
+                                    v.wbytes, v.rows, v.bh);
+            const uint8_t* got = dp + a.doff;
+            bool egal = memcmp(got, ref.data(), a.dofftotal) == 0;
+            // Sentinelle avant le morceau (le décalage) : jamais écrite non plus.
+            for (uint64_t i = 0; i < 64 && egal; i++)
+                if (dp[a.doff - 64 + i] != 0xAA) egal = false;
+            if (!egal) {
+                uint64_t premier = 0;
+                while (premier < a.dofftotal && got[premier] == ref[premier]) premier++;
+                HLOG("vk", "deswizzle self-test: MISMATCH %ux%u levels %u layers %u bpu %u unit %u (first diff at "
+                           "linear byte %llu of %llu) — GPU path stays off", f.w, f.h, f.levels, f.layers, f.bpu,
+                     f.unit, (unsigned long long)premier, (unsigned long long)a.dofftotal);
+            } else formes_ok++;
+        }
+    vkDestroyBuffer(g.dev, sb, nullptr);
+    vkFreeMemory(g.dev, sm, nullptr);
+    vkDestroyBuffer(g.dev, db, nullptr);
+    vkFreeMemory(g.dev, dm, nullptr);
+    // Banc d'essai (diagnostic, RECOMP_DESW_BENCH) : débit de la permutation sur une grosse texture contre débit
+    // d'une copie pure de même taille — mesure si le shader est borné par le calcul ou par la mémoire.
+    if (pret && getenv("RECOMP_DESW_BENCH")) {
+        const uint32_t bw = 2048, bh2 = 2048, bl2 = 8;   // RGBA8, 8 couches : 128 Mo par permutation
+        const uint64_t cap = 128ull << 20;
+        VkBuffer b2 = VK_NULL_HANDLE, c2 = VK_NULL_HANDLE;
+        VkDeviceMemory m2 = VK_NULL_HANDLE, n2 = VK_NULL_HANDLE;
+        const VkBufferUsageFlags u2 = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT |
+                                      VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        if (make_buffer(cap, u2, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &b2, &m2) &&
+            make_buffer(cap, u2, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &c2, &n2)) {
+            VkBufferDeviceAddressInfo dai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            dai.buffer = b2;
+            const uint64_t s2 = vkGetBufferDeviceAddress(g.dev, &dai);
+            dai.buffer = c2;
+            const uint64_t d2 = vkGetBufferDeviceAddress(g.dev, &dai);
+            auto chrono_ms = [](std::chrono::steady_clock::time_point a) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - a).count() / 1e6;
+            };
+            DeswLv lv0;
+            std::vector<DeswLv> lvv;
+            uint32_t bh0b;
+            uint64_t strideb, linb;
+            desw_niveaux(bw, bh2, 1, 4, 1, 4, lvv, &bh0b, &strideb, &linb);
+            double best_p = 1e9, best_c = 1e9;
+            for (int essai = 0; essai < 4; essai++) {
+                VkCommandBufferBeginInfo bi2{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                bi2.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkBeginCommandBuffer(g.cb, &bi2);
+                DeswPush pc{s2, d2, bw, bh2, bl2, 1, 4, 1, 4, cap};
+                desw_cmd(g.cb, pc);
+                vkEndCommandBuffer(g.cb);
+                VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &g.cb;
+                const auto t0 = std::chrono::steady_clock::now();
+                vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE);
+                vkDeviceWaitIdle(g.dev);
+                best_p = std::min(best_p, chrono_ms(t0));
+                vkResetCommandBuffer(g.cb, 0);
+                VkCommandBufferBeginInfo bi3{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+                bi3.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+                vkBeginCommandBuffer(g.cb, &bi3);
+                VkBufferCopy cp{0, 0, cap};
+                vkCmdCopyBuffer(g.cb, b2, c2, 1, &cp);
+                vkEndCommandBuffer(g.cb);
+                const auto t1 = std::chrono::steady_clock::now();
+                vkQueueSubmit(g.q, 1, &si, VK_NULL_HANDLE);
+                vkDeviceWaitIdle(g.dev);
+                best_c = std::min(best_c, chrono_ms(t1));
+            }
+            HLOG("vk", "deswizzle bench: 128 MB permuted in %.2f ms (%.1f GB/s); plain copy %.2f ms (%.1f GB/s); ratio %.1f",
+                 best_p, cap / best_p / 1e6, best_c, cap / best_c / 1e6, best_p / std::max(best_c, 0.01));
+            vkDestroyBuffer(g.dev, b2, nullptr);
+            vkFreeMemory(g.dev, m2, nullptr);
+            vkDestroyBuffer(g.dev, c2, nullptr);
+            vkFreeMemory(g.dev, n2, nullptr);
+        }
+    }
+    if (pret && formes_ok == (int)(sizeof formes / sizeof formes[0])) {
+        HLOG("vk", "deswizzle self-test: %d shapes exact (mip tails, holes, compressed units, layers)", formes_ok);
+        return true;
+    }
+    if (pret)
+        HLOG("vk", "deswizzle self-test FAILED (%d/%zu shapes) — packaged textures keep the CPU path", formes_ok,
+             sizeof formes / sizeof formes[0]);
+    else
+        HLOG("vk", "deswizzle self-test: submission failed — packaged textures keep the CPU path");
+    return false;
+}
+
+// Pipeline créé et auto-test réussi, une fois au démarrage ; faux pour toujours sinon.
+bool desw_pret() {
+    static const bool v = [] {
+        if (!g_desw_8bit || !desw_gpu_env()) return false;
+        if (!desw_creer()) return false;
+        g_desw.pret = desw_autotest();
+        return g_desw.pret;
+    }();
+    return v;
+}
+
+// RECOMP_DESWIZZLE_GPU_VERIFY (diagnostic) : la sortie linéaire du calcul est comparée à une référence processeur,
+// niveau par niveau (les trous d'alignement ne sont jamais écrits — ils gardent le contenu antérieur du tampon de
+// transit et ne sont pas copiés). La comparaison attend la fin de la soumission, relevée à la série chronologique ;
+// le tampon de transit n'est recyclé qu'après cette même série, sa projection reste donc valide jusque-là.
+struct DeswVerifyLv { uint64_t doff; uint32_t wbytes, rows; };
+struct DeswVerify {
+    uint64_t serial = 0, addr = 0, lin_couche = 0;
+    uint32_t w = 0, h = 0, layers = 0;
+    const uint8_t* gpu = nullptr;
+    std::vector<uint8_t> ref;
+    std::vector<DeswVerifyLv> lv;
+};
+std::deque<DeswVerify> g_desw_verify;
+uint64_t g_desw_verify_ok = 0, g_desw_verify_bad = 0;
+
+void desw_verify_sweep() {
+    if (g_desw_verify.empty()) return;
+    const uint64_t done = gpu_done_serial();
+    while (!g_desw_verify.empty() && g_desw_verify.front().serial <= done) {
+        DeswVerify v = std::move(g_desw_verify.front());
+        g_desw_verify.pop_front();
+        uint64_t mauvais = 0, octets = 0;
+        int64_t premier_niveau = -1;
+        uint64_t premier_off = 0;
+        for (uint32_t layer = 0; layer < v.layers; layer++)
+            for (size_t l = 0; l < v.lv.size(); l++) {
+                const DeswVerifyLv& L = v.lv[l];
+                const uint64_t off = layer * v.lin_couche + L.doff;
+                const uint64_t n = (uint64_t)L.wbytes * L.rows;
+                octets += n;
+                if (!memcmp(v.gpu + off, v.ref.data() + off, n)) continue;
+                if (!mauvais) {
+                    premier_niveau = (int64_t)l;
+                    uint64_t i = 0;
+                    while (i < n && v.gpu[off + i] == v.ref[off + i]) i++;
+                    premier_off = off + i;
+                }
+                mauvais++;
+            }
+        if (mauvais) {
+            g_desw_verify_bad++;
+            HLOG("vk", "DESWIZZLE VERIFY MISMATCH: texture %llx %ux%u, %llu level-regions differ (first: level %lld, "
+                       "linear byte %llu); %llu textures verified so far", (unsigned long long)v.addr, v.w, v.h,
+                 (unsigned long long)mauvais, (long long)premier_niveau, (unsigned long long)premier_off,
+                 (unsigned long long)g_desw_verify_ok);
+        } else {
+            g_desw_verify_ok++;
+            if (g_desw_verify_ok == 1 || g_desw_verify_ok % 100 == 0)
+                HLOG("vk", "deswizzle verify: %llu textures exact on GPU (%llu KB linear for the last, %ux%u)",
+                     (unsigned long long)g_desw_verify_ok, (unsigned long long)(octets >> 10), v.w, v.h);
+        }
+    }
 }
 
 // Captures de cibles de rendu (RECOMP_RT_SNAPSHOT) : relues après l'attente du GPU.
@@ -4831,6 +5388,7 @@ void tex_release_log(uint64_t frame) {
 // tampon de transit (création, projection), désentrelacement, copie, empreinte, libération de la source ; et le plus
 // gros total d'une seule image (les à-coups des changements de scène). Fil du GPU seulement.
 std::atomic<uint64_t> g_up_ns[6], g_up_n{0}, g_up_bytes{0}, g_up_pire{0};
+std::atomic<uint64_t> g_up_gate_ns{0};   // RECOMP_PERF : temps du portail du chemin GPU (imports), ns cumulés
 uint64_t g_up_image = 0, g_up_image_ns = 0;
 
 // Copie le contenu d'une texture packagée (mémoire invitée, block-linear) dans son image Vulkan.
@@ -4887,10 +5445,58 @@ bool upload_packaged(Image& im) {
     im.chk_serial = g_flush_serial.load();   // avant la lecture : un vidage du jeu pendant l'envoi redemande un contrôle
     uint64_t eparse_ns = hz_ns(t_eparse);
     pas(0);
-    Vk::Staging st;   // tampon de transit, de la réserve (transit_prendre) et déjà projeté
+    Vk::Staging st{};   // tampon de transit, de la réserve (transit_prendre) et déjà projeté
+    Vk::Staging st_src{};   // copie de la source pour le désentrelacement GPU quand elle n'est pas déjà importée
     if (!transit_prendre(doff * im.layers, &st)) return false;
     uint8_t* p = st.p;
     pas(1);
+    // Désentrelacement sur GPU (desw.comp) : la permutation part au calcul, le processeur ne garde que l'empreinte.
+    // Réservé aux grosses textures entièrement couvertes par un import (pages épinglées, lues par adresses
+    // périphériques) ; indices du shader 32 bits : source et sortie bornées à 2 Go. Tout refus laisse le chemin CPU.
+    const uint64_t dstbytes = doff * im.layers;
+    const auto t_gate = std::chrono::steady_clock::now();
+    bool gpu_desw = false, copie_src = false;
+    uint64_t srcda = 0, dstda = 0;
+    if (!desw_ancien && src_total >= desw_gpu_seuil() && src_total < (1ull << 31) && dstbytes < (1ull << 31) &&
+        desw_pret()) {
+        // Copie nulle par défaut : la source est importée à la demande et lue en place — le trafic mémoire total
+        // retombe au niveau du chemin processeur, au prix de vkAllocateMemory (≈ 0,08 ms/Mo, pré-importé au
+        // compte-gouttes en pratique). Mesuré sur le canon 2026-12-19 : pic de l'orage 93,9 ms contre 165,7 sans
+        // GPU et 181,8 avec copie en transit (RECOMP_DESW_MEMCPY=1 : force la copie, essais) ; la copie en transit
+        // reste le repli quand l'import est refusé ou que la mémoire n'est pas importable.
+        static const bool zero_copy = getenv("RECOMP_DESW_MEMCPY") == nullptr;
+        // RECOMP_DESW_MEMCPY=1 : copie en transit TOUJOURS — l'instantané est alors le même octet pour le calcul
+        // et pour l'empreinte (revue P3 : un import déjà en place court-circuitait la copie, et la garantie avec).
+        srcda = zero_copy ? guest_devaddr_full(im.addr, src_total) : 0;
+        if (!srcda) {
+            // Source copiée en transit par les ouvriers, fusionnée avec l'empreinte (lignes déjà chaudes) : aucun
+            // import n'est créé pour une lecture unique — vkAllocateMemory coûte ≈ 0,08 ms/Mo épinglé, plus que le
+            // désentrelacement processeur économisé. Le calcul lit alors la copie par son adresse périphérique.
+            if (transit_prendre(src_total, &st_src)) {
+                VkBufferDeviceAddressInfo dai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+                dai.buffer = st_src.b;
+                const uint64_t bda = vkGetBufferDeviceAddress(g.dev, &dai);
+                if (bda) {
+                    srcda = bda + st_src.off;
+                    copie_src = true;
+                } else {
+                    transit_rendre(st_src);   // revue P3 : sans adresse le morceau ne servait à rien et fuyait
+                }
+            }
+        }
+        if (srcda) {
+            VkBufferDeviceAddressInfo dai{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+            dai.buffer = st.b;
+            const uint64_t bda = vkGetBufferDeviceAddress(g.dev, &dai);
+            // Les tampons du shader sont déclarés buffer_reference_align=16 pour le chemin vectoriel uvec4 : les
+            // adresses de base doivent suivre (le granule et o sont multiples de 16, la base doit l'être aussi).
+            if (bda && ((srcda | (bda + st.off)) & 15) == 0) {
+                dstda = bda + st.off;
+                gpu_desw = true;
+            }
+        }
+    }
+    g_up_gate_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_gate).count();
     std::vector<VkBufferImageCopy> regions;
     // Désentrelacement par bandes de lignes (≈ 1 Mo), réparties sur plusieurs cœurs pour les grosses textures :
     // les changements de scène en envoient des centaines de Mo d'un coup (pic de ≈ 200 ms sur un seul cœur).
@@ -4952,15 +5558,20 @@ bool upload_packaged(Image& im) {
     };
     if (!desw_ancien) {   // ordre de la source, empreinte comprise (envoi_morceau_source)
         std::vector<RegionBL> rg;
-        for (uint32_t layer = 0; layer < im.layers; layer++)
-            for (const Lv& v : lv)
-                rg.push_back({layer * layer_stride + v.soff, bl_level_size(v.wbytes, v.rows, v.bh), p + layer * doff + v.doff,
-                              v.wbytes, v.rows, v.bh});
+        // Chemin GPU : aucune région — chaque morceau ne fait alors que l'empreinte (même valeur, octets contigus :
+        // voir Hacheur) ; la permutation est enregistrée plus bas dans le même tampon de commandes.
+        if (!gpu_desw)
+            for (uint32_t layer = 0; layer < im.layers; layer++)
+                for (const Lv& v : lv)
+                    rg.push_back({layer * layer_stride + v.soff, bl_level_size(v.wbytes, v.rows, v.bh),
+                                  p + layer * doff + v.doff, v.wbytes, v.rows, v.bh});
         const size_t nmc = std::max<size_t>(1, nm);
         if (!nm) hm.resize(1);
         const std::function<void(size_t)> run = [&](size_t k) {
-            hm[k] = envoi_morceau_source(src0, rg.data(), rg.size(), k * HASH_MORCEAU,
-                                          std::min(src_total, (k + 1) * HASH_MORCEAU), epp, src_total);
+            const uint64_t m0 = k * HASH_MORCEAU, m1 = std::min(src_total, (k + 1) * HASH_MORCEAU);
+            if (copie_src)
+                memcpy(st_src.p + m0, src0 + m0, m1 - m0);   // copie linéaire fusionnée : relue aussitôt, encore chaude
+            hm[k] = envoi_morceau_source(copie_src ? st_src.p : src0, rg.data(), rg.size(), m0, m1, epp, src_total);
         };
         executer_desw(nmc, run, !(NT == 1 || nmc < 2));   // nmc<2 : avant <4 (revue agy, classe C)
         hash_source = nm ? hash_combiner(hm.data(), nm, src_total) : hm[0];
@@ -4983,11 +5594,47 @@ bool upload_packaged(Image& im) {
                   !(NT == 1 || jobs.size() + nm < 4 || doff * im.layers < (4u << 20)));
     }
     pas(2);
+    if (gpu_desw) {
+        DeswPush pc{srcda, dstda, im.w, im.h, im.layers, im.levels, im.bpu, unit, im.layout0, dstbytes};
+        desw_cmd(g.cb, pc);
+        barrier_desw_copie(g.cb, st.b, st.off, dstbytes);   // les copies lisent ce que le calcul vient d'écrire
+        g_tex_desw_gpu++;
+        g_tex_desw_gpu_bytes += src_total;
+        static bool premiere = false;
+        if (!premiere) {
+            premiere = true;
+            HLOG("vk", "frame %llu: first packaged texture deswizzled on GPU (%llx, %ux%u fmt %u, %llu KB)",
+                 (unsigned long long)g.cur_frame, (unsigned long long)im.addr, im.w, im.h, im.nvnfmt,
+                 (unsigned long long)(src_total >> 10));
+        }
+        static const bool verify = getenv("RECOMP_DESWIZZLE_GPU_VERIFY") != nullptr;
+        if (verify) {   // référence processeur complète, comparée quand la soumission est finie (desw_verify_sweep)
+            DeswVerify v;
+            v.serial = g.submitted + (g.recording ? 1 : 0);   // série de la soumission de cet enregistrement
+            v.addr = im.addr;
+            v.w = im.w;
+            v.h = im.h;
+            v.layers = im.layers;
+            v.lin_couche = doff;
+            v.gpu = p;
+            v.ref.resize(dstbytes);
+            for (const Lv& vv : lv) v.lv.push_back({vv.doff, vv.wbytes, vv.rows});
+            for (uint32_t layer = 0; layer < im.layers; layer++)
+                for (const Lv& vv : lv)
+                    deswizzle_level((const uint8_t*)GPTR(im.addr + layer * layer_stride + vv.soff),
+                                    v.ref.data() + layer * doff + vv.doff, vv.wbytes, vv.rows, vv.bh);
+            g_desw_verify.push_back(std::move(v));
+        }
+    }
     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
     static const bool fast_barrier = getenv("RECOMP_FAST_UPLOAD_BARRIER") != nullptr;
     if (fast_barrier) barrier_upload(); else barrier_all();
     g.staging.push_back(st);
     g.staging_bytes += st.taille;
+    if (copie_src) {   // la source copiée vit jusqu'aux copies, comme le tampon de destination
+        g.staging.push_back(st_src);
+        g.staging_bytes += st_src.taille;
+    }
     g.tex_uploads++;
     g.tex_upload_bytes += src_total;
     im.src_bytes = src_total;
@@ -5622,9 +6269,12 @@ Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string
                         }
                         w = key;
                         const auto t_ecr = std::chrono::steady_clock::now();
-                        tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
-                        if (k == 1)   // miroir profondeur : le tableau T2DSH (liaison 9) voit les mêmes images 2D
+                        tw_site_type++;
+        tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
+                        if (k == 1) {   // miroir profondeur : le tableau T2DSH (liaison 9) voit les mêmes images 2D
+                            tw_site_mirror++;
                             tex_write(9, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
+                        }
                         g_fw.bindtex_write_ns += hz_ns(t_ecr);
                     }
         }
@@ -5691,7 +6341,8 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                 }
                 const uint32_t slot = g.smp_next++;
                 g.smp_slot[(uint64_t)smp] = slot;
-                tex_write(8, slot, VK_DESCRIPTOR_TYPE_SAMPLER, {smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
+                tw_site_sampler++;
+    tex_write(8, slot, VK_DESCRIPTOR_TYPE_SAMPLER, {smp, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED});
                 return slot;
             };
             const uint32_t slot = emplace();
@@ -10827,6 +11478,7 @@ void bind_image(uint64_t handle, uint64_t texpool, int dim) {
     auto& w = g.img_written[tid * 8 + dim];
     if (w == (uint64_t)v) return;
     w = (uint64_t)v;
+    tw_site_storage++;
     tex_write(10 + dim, tid, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
 }
 
@@ -12080,6 +12732,29 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
                     g_fw_last.sampleview_create_ns / 1e6);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
+        // Sonde tex_write (mesure seule, programme perf) : composition par site et part construction/pilote de
+        // flush_tex_writes, dans le fichier compagnon <csv>.tw joint par numéro d'image. Remise à zéro par ligne.
+        if (csv) {
+            static FILE* ftw = nullptr;
+            static bool tw_init = false;
+            if (!tw_init) {
+                tw_init = true;
+                std::string twp = std::string(csv) + ".tw";
+                ftw = fopen(twp.c_str(), "w");
+                if (ftw) fprintf(ftw, "frame,tw_calls,flushes,flush_writes,build_ms,api_ms,site_type,site_mirror,site_sampler,site_storage,site_deadreset\n");
+            }
+            if (ftw) {
+                fprintf(ftw, "%llu,%llu,%llu,%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu\n",
+                        (unsigned long long)frame, (unsigned long long)tw_calls_frame, (unsigned long long)tw_flushes_frame,
+                        (unsigned long long)tw_flushwrites_frame, tw_build_ms_frame, tw_api_ms_frame,
+                        (unsigned long long)tw_site_type, (unsigned long long)tw_site_mirror, (unsigned long long)tw_site_sampler,
+                        (unsigned long long)tw_site_storage, (unsigned long long)tw_site_deadreset);
+                fflush(ftw);
+            }
+            tw_calls_frame = tw_flushes_frame = tw_flushwrites_frame = 0;
+            tw_build_ms_frame = tw_api_ms_frame = 0;
+            tw_site_type = tw_site_mirror = tw_site_sampler = tw_site_storage = tw_site_deadreset = 0;
+        }
         if (csv) prev_pr = t_pr;
     }
 
@@ -12148,12 +12823,12 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
             rendus_vu = g_rendus_ns;
             if (const uint64_t nu = g_up_n.exchange(0))
                 HLOG("perf", "texture uploads: %llu (%.1f MB), ms/frame: source %.3f buffer %.3f deswizzle %.3f copy %.3f "
-                     "hash %.3f release %.3f, staging free %.3f; worst frame %.1f ms; staging pool: %llu reused, %llu "
+                     "hash %.3f release %.3f, staging free %.3f gate %.3f; worst frame %.1f ms; staging pool: %llu reused, %llu "
                      "created, %.0f MB kept; deferred releases: %.3f ms/frame, %zu waiting (%.0f MB)",
                      (unsigned long long)nu, g_up_bytes.exchange(0) / 1048576.0, g_up_ns[0].exchange(0) / 120e6,
                      g_up_ns[1].exchange(0) / 120e6, g_up_ns[2].exchange(0) / 120e6, g_up_ns[3].exchange(0) / 120e6,
                      g_up_ns[4].exchange(0) / 120e6, g_up_ns[5].exchange(0) / 120e6, g_transit_libre_ns.exchange(0) / 120e6,
-                     g_up_pire.exchange(0) / 1e6, (unsigned long long)g_transit_repris, (unsigned long long)g_transit_crees,
+                     g_up_gate_ns.exchange(0) / 120e6, g_up_pire.exchange(0) / 1e6, (unsigned long long)g_transit_repris, (unsigned long long)g_transit_crees,
                      g_transit_reserve / 1048576.0, rendus_ns / 120e6, g_rendus.size(), g_rendus_octets / 1048576.0);
             g_perf = PerfAcc();
             g_perf.last = now;

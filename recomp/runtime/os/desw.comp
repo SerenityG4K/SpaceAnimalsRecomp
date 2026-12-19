@@ -1,0 +1,151 @@
+#version 450
+// Désentrelacement bloc-linéaire → linéaire des textures packagées NVN sur le GPU
+// (docs/plans/specs/gpu-deswizzle-spec.md). Un fil par octet de sortie, positions linéaires contiguës
+// (trous d'alignement 16 o entre niveaux compris : ils ne sont pas écrits et jamais lus par les copies).
+// Inverse exacte de la diffusion de gob_vers_lignes/deswizzle_lignes (vk_render.cpp) ; pour l'octet (x, y)
+// d'un niveau :  o = rb + (x>>6)*col + yo + ((x>>4)&1)<<6 + ((x>>5)&1)<<8 + (x&15)
+//   rb = (y/(8*bh))*wg*col + ((y%(8*bh))/8)*512   (col = 512*bh, wg = ceil(wbytes/64))
+//   yo = (y&1)<<4 | ((y>>1)&1)<<5 | ((y>>2)&1)<<7
+// GLSL n'élargit pas les entiers implicitement : tout le calcul d'adresses est fait en uint64_t dès la
+// sortie des dimensions 32 bits, sans quoi glslang 16.7.0 émet des erreurs de syntaxe opaques.
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_buffer_reference : require
+
+layout(buffer_reference, buffer_reference_align=1, std430) readonly buffer SrcBuf { uint8_t d[]; };
+layout(buffer_reference, buffer_reference_align=1, std430) writeonly buffer DstBuf { uint8_t d[]; };
+// Chemin vectoriel : tout granule de 16 octets aligné d'une ligne se permute vers 16 octets de source contigus —
+// dans o, yo et les termes en x sont multiples de 16 et (x&15) = 0 au début du granule (mesuré : 7,4 Go/s octet
+// par octet contre 79 Go/s en copie pure sur M2 Pro — le calcul par octet, divisions comprises, bornait tout).
+layout(buffer_reference, buffer_reference_align=16, std430) readonly buffer SrcVec { uvec4 d[]; };
+layout(buffer_reference, buffer_reference_align=16, std430) writeonly buffer DstVec { uvec4 d[]; };
+
+// Que des uint64 (glslang 16.7.0 : les blocs poussoirs mixtes 32/64 bits échouent en erreur de syntaxe factice).
+layout(push_constant) uniform PC {
+    uint64_t src;       // adresse périphérique du début de la source packagée
+    uint64_t dst;       // adresse périphérique du tampon linéaire de sortie
+    uint64_t w;         // texels niveau 0
+    uint64_t h;
+    uint64_t layers;
+    uint64_t levels;
+    uint64_t bpu;       // octets par unité (pixel, ou bloc 4×4 compressé)
+    uint64_t unit;      // 1 ou 4
+    uint64_t layout0;   // bhmax = 1 << min(layout0, 4)
+    uint64_t total;     // octets de sortie couverts par la grille (trous compris)
+} pc;
+
+layout(local_size_x = 256) in;
+
+// identique à std_block_height (vk_render.cpp:3806) : puissance de deux 1..16
+uint std_bh(uint rows) {
+    uint bh = 16u;
+    while (bh > 1u && rows <= (bh / 2u) * 8u) bh >>= 1;
+    return bh;
+}
+
+// wbytes, rows, bh, taille bloc-linéaire et taille linéaire du niveau l — même arithmétique que upload_packaged.
+// Toutes les grandeurs d'indices tiennent dans 32 bits non signés : l'intégration borne la texture à 2^31 octets
+// (revue : les indices d'accès SPIR-V sont 32 bits, parfois interprétés signés). Seules les adresses périphériques
+// finales sont 64 bits.
+void niveau(uint l, uint bhmax, uint un, uint bpu, uint w, uint h,
+            out uint wbytes, out uint rows, out uint bh, out uint bl, out uint lin) {
+    uint pw = max(1u, w >> l), ph = max(1u, h >> l);
+    wbytes = (pw + un - 1u) / un * bpu;
+    rows = (ph + un - 1u) / un;
+    bh = min(bhmax, std_bh(rows));
+    uint wg = (wbytes + 63u) / 64u;
+    uint ra = ((rows + 8u * bh - 1u) / (8u * bh)) * (8u * bh);
+    bl = wg * 64u * ra;
+    lin = wbytes * rows;
+}
+
+void main() {
+    const uint un = uint(pc.unit), bpu = uint(pc.bpu);
+    const uint bhmax = 1u << min(uint(pc.layout0), 4u);
+    const uint nl = uint(pc.levels);
+    const uint w0 = uint(pc.w), h0 = uint(pc.h);
+
+    // Enjambées : taille source d'une couche (alignée sur 512*bh0) et taille linéaire d'une couche.
+    uint bl_couche = 0u, lin_couche = 0u;
+    uint bh0 = 1u;
+    for (uint l = 0u; l < nl; l++) {
+        uint wbytes, rows, bh, bl, lin;
+        niveau(l, bhmax, un, bpu, w0, h0, wbytes, rows, bh, bl, lin);
+        if (l == 0u) bh0 = bh;
+        bl_couche += bl;
+        lin_couche = (lin_couche + lin + 15u) & ~15u;
+    }
+    const uint blk = 512u * bh0;
+    const uint stride_src = (bl_couche + blk - 1u) / blk * blk;
+    const uint total = uint(pc.total);
+
+    SrcBuf s = SrcBuf(pc.src);
+    DstBuf d = DstBuf(pc.dst);
+
+    SrcVec sv = SrcVec(pc.src);
+    DstVec dv = DstVec(pc.dst);
+
+    // Grille sur les granules de 16 octets, pas sur les octets : mesuré 7,4 Go/s octet par octet — chaque fil
+    // payait l'arithmétique d'indices entière (divisions comprises) pour un seul octet. Ici chaque fil traite un
+    // granule entier : l'arithmétique est payée une fois pour 16 octets, et les niveaux larges (wbytes multiple
+    // de 16 — presque tout) partent en un seul transfert uvec4 ; les niveaux étroits rejouent le calcul octet
+    // par octet pour les seize positions du granule (rares : fins de mips et formats exotiques).
+    const uint pas_grille = gl_NumWorkGroups.x * 256u;
+    for (uint g16 = gl_GlobalInvocationID.x; g16 * 16u < total; g16 += pas_grille) {
+        const uint pos = g16 * 16u;
+        const uint layer = pos / lin_couche;
+        const uint inl = pos - layer * lin_couche;
+
+        // Niveau visé, en cumulant source et destination comme upload_packaged.
+        uint soff = 0u, doff = 0u;
+        bool pris = false;
+        for (uint l = 0u; l < nl && !pris; l++) {
+            uint wbytes, rows, bh, bl, lin;
+            niveau(l, bhmax, un, bpu, w0, h0, wbytes, rows, bh, bl, lin);
+            if (inl >= doff && inl < doff + lin) {   // le trou d'alignement avant le niveau suivant ne part à aucun calcul :
+                pris = true;
+                if ((wbytes & 15u) == 0u) {
+                    // Niveau large : lin multiple de 16, le granule ne chevauche ni trou ni fin de niveau.
+                    const uint p2 = inl - doff;
+                    const uint y = p2 / wbytes, x = p2 - y * wbytes;
+                    const uint col = 512u * bh;
+                    const uint wg = (wbytes + 63u) / 64u;
+                    const uint rb = (y / (8u * bh)) * wg * col + ((y % (8u * bh)) / 8u) * 512u;
+                    const uint yo = ((y & 1u) << 4) | (((y >> 1) & 1u) << 5) | (((y >> 2) & 1u) << 7);
+                    const uint o = rb + (x >> 6) * col + yo + (((x >> 4) & 1u) << 6) + (((x >> 5) & 1u) << 8) + (x & 15u);
+                    dv.d[pos >> 4] = sv.d[(layer * stride_src + soff + o) >> 4];
+                } else {
+                    // Niveau étroit : le granule peut chevaucher fin de niveau, trou et niveau suivant —
+                    // chaque octet refait sa propre recherche de niveau (les trous ne sont pas écrits).
+                    for (uint b = 0u; b < 16u; b++) {
+                        const uint pb = pos + b;
+                        if (pb >= total) break;
+                        const uint layerb = pb / lin_couche;
+                        const uint inlb = pb - layerb * lin_couche;
+                        uint soffb = 0u, doffb = 0u;
+                        for (uint lb = 0u; lb < nl; lb++) {
+                            uint wbytes2, rows2, bh2, bl2, lin2;
+                            niveau(lb, bhmax, un, bpu, w0, h0, wbytes2, rows2, bh2, bl2, lin2);
+                            if (inlb >= doffb && inlb < doffb + lin2) {
+                                const uint p2 = inlb - doffb;
+                                const uint y = p2 / wbytes2, x = p2 - y * wbytes2;
+                                const uint col = 512u * bh2;
+                                const uint wg = (wbytes2 + 63u) / 64u;
+                                const uint rb = (y / (8u * bh2)) * wg * col + ((y % (8u * bh2)) / 8u) * 512u;
+                                const uint yo = ((y & 1u) << 4) | (((y >> 1) & 1u) << 5) | (((y >> 2) & 1u) << 7);
+                                const uint o = rb + (x >> 6) * col + yo + (((x >> 4) & 1u) << 6) + (((x >> 5) & 1u) << 8) + (x & 15u);
+                                d.d[pb] = s.d[layerb * stride_src + soffb + o];
+                                break;
+                            }
+                            soffb += bl2;
+                            doffb = (doffb + lin2 + 15u) & ~15u;
+                        }
+                    }
+                }
+            }
+            soff += bl;
+            doff = (doff + lin + 15u) & ~15u;
+        }
+        // trou d'alignement entre niveaux : non écrit, et jamais lu par les copies
+    }
+}
