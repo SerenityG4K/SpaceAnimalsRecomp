@@ -3941,9 +3941,21 @@ inline void gob_vers_lignes(const RegionBL& R, const uint8_t* q, uint32_t x, uin
                 memcpy(d + 16 * i, q + YO[r] + PO[i], std::min<uint32_t>(16, R.wbytes - x - 16 * i));
     }
 }
+// Prélève la part des 64 échantillons de l'empreinte éparse qui tombe dans [m0, m1). Chaque octet de
+// destination n'est écrit que par le morceau source qui le contient : les fils ne se partagent jamais une case.
+inline void eparse_collecte(const uint8_t* src, uint64_t total, uint64_t m0, uint64_t m1, uint8_t* t) {
+    for (uint64_t k = 0; k < 64; k++) {
+        const uint64_t pos = (total - 64) * k / 63;
+        const uint64_t a = std::max(pos, m0), b = std::min(pos + 64, m1);
+        if (a < b) memcpy(t + k * 64 + (a - pos), src + a, b - a);
+    }
+}
 // Morceau [m0, m1) de la source (offsets depuis src) : désentrelacé vers les régions qu'il recouvre (triées, disjointes,
-// commençant sur un GOB), empreinte hash_bloc(src + m0, m1 − m0) rendue.
-uint64_t envoi_morceau_source(const uint8_t* src, const RegionBL* rg, size_t nrg, uint64_t m0, uint64_t m1) {
+// commençant sur un GOB), empreinte hash_bloc(src + m0, m1 − m0) rendue. ep/ep_total non nuls : les échantillons de
+// l'empreinte éparse recouverts par ce morceau sont copiés pendant que ses octets sont déjà en train d'être lus.
+uint64_t envoi_morceau_source(const uint8_t* src, const RegionBL* rg, size_t nrg, uint64_t m0, uint64_t m1,
+                              uint8_t* ep = nullptr, uint64_t ep_total = 0) {
+    if (ep) eparse_collecte(src, ep_total, m0, m1, ep);
     Hacheur H(m1 - m0);
     uint64_t o = m0;
     bool nt_fait = false;
@@ -4855,12 +4867,16 @@ bool upload_packaged(Image& im) {
     const auto t_restore = std::chrono::steady_clock::now();
     mem_restore(im.addr, src_total);   // source rendue après un envoi précédent : restaurée d'un bloc
     const uint64_t restore_ns = hz_ns(t_restore);
+    static const bool desw_ancien = getenv("RECOMP_DESWIZZLE_OLD") != nullptr;
     const auto t_eparse = std::chrono::steady_clock::now();
-    // avant la lecture : une écriture du jeu pendant ou après elle changera l'empreinte, et l'image sera renvoyée
-    im.eparse = empreinte_eparse(im.addr, src_total);
+    // Nouveau chemin : les octets de l'empreinte éparse sont ramassés par chaque morceau pendant la lecture entière
+    // (eparse_collecte), au lieu d'une passe aléatoire préalable qui coûtait ≈ 21 ms dans l'image orageuse mesurée.
+    // Une réécriture concurrente peut alors mélanger ancien et nouveau dans l'échantillon : le contrôle ultérieur
+    // diffère et renvoie la texture, décision conservatrice. RECOMP_DESWIZZLE_OLD : passe préalable exacte d'avant.
+    if (desw_ancien) im.eparse = empreinte_eparse(im.addr, src_total);
     im.eparse_due = g.cur_frame + 1 + (im.addr >> 16) % EPARSE_PERIODE;   // étalé d'une texture à l'autre
     im.chk_serial = g_flush_serial.load();   // avant la lecture : un vidage du jeu pendant l'envoi redemande un contrôle
-    const uint64_t eparse_ns = hz_ns(t_eparse);
+    uint64_t eparse_ns = hz_ns(t_eparse);
     pas(0);
     Vk::Staging st;   // tampon de transit, de la réserve (transit_prendre) et déjà projeté
     if (!transit_prendre(doff * im.layers, &st)) return false;
@@ -4891,7 +4907,12 @@ bool upload_packaged(Image& im) {
     const uint8_t* src0 = (const uint8_t*)GPTR(im.addr);
     const size_t nm = hash_morceaux(src_total);
     std::vector<uint64_t> hm(nm);
-    static const bool desw_ancien = getenv("RECOMP_DESWIZZLE_OLD") != nullptr;
+    std::vector<uint8_t> ep;
+    uint8_t* epp = nullptr;
+    if (!desw_ancien && src_total > EPARSE_ENTIER) {
+        ep.resize(64 * 64);
+        epp = ep.data();
+    }
     static const unsigned NT = nb_ouvriers();
     uint64_t hash_source = 0;
     std::atomic<uint64_t> desw_occupe_ns{0};
@@ -4929,10 +4950,17 @@ bool upload_packaged(Image& im) {
         const size_t nmc = std::max<size_t>(1, nm);
         if (!nm) hm.resize(1);
         const std::function<void(size_t)> run = [&](size_t k) {
-            hm[k] = envoi_morceau_source(src0, rg.data(), rg.size(), k * HASH_MORCEAU, std::min(src_total, (k + 1) * HASH_MORCEAU));
+            hm[k] = envoi_morceau_source(src0, rg.data(), rg.size(), k * HASH_MORCEAU,
+                                          std::min(src_total, (k + 1) * HASH_MORCEAU), epp, src_total);
         };
         executer_desw(nmc, run, !(NT == 1 || nmc < 2));   // nmc<2 : avant <4 (revue agy, classe C)
         hash_source = nm ? hash_combiner(hm.data(), nm, src_total) : hm[0];
+        const auto t_epfin = std::chrono::steady_clock::now();
+        uint64_t eh = 0;
+        if (src_total <= EPARSE_ENTIER) eh = hash_source;   // empreinte éparse : source entière jusqu'à 64 Ko
+        else eh = hash_bloc(ep.data(), ep.size());
+        im.eparse = eh ? eh : 1;
+        eparse_ns += hz_ns(t_epfin);
     } else {
     const std::function<void(size_t)> run = [&](size_t k) {
         if (k < jobs.size()) {
