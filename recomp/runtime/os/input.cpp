@@ -733,6 +733,78 @@ void input_record(uint64_t ms, uint64_t buttons) {
 
 }  // namespace
 
+// RECOMP_KEY_SCRIPT_FRAMES="540:A,564:-A,1440:A,5400:-A" : même syntaxe que RECOMP_KEY_SCRIPT, mais les
+// instants sont des numéros d'image — le compteur de présentations nvn::g_frame — non des secondes.
+// Mode oracle inter-vitesses : l'état du script devient une fonction pure de l'image en cours de
+// production, donc la correspondance image → entrées est identique quelle que soit la cadence de rendu
+// (en mode ms, un ralentissement décale systématiquement les événements de centaines d'images : deux
+// vitesses ne peuvent pas produire la même simulation). La poussée des échantillons Npad est alors
+// déplacée du fil d'entrée (cadence horloge 60 Hz) vers la présentation : svc_hid.cpp écrit exactement
+// un échantillon par image, sur le fil du jeu, dans nvnQueuePresentTexture — avant que la production
+// de l'image suivante ne lise les entrées, sans dépendre de l'ordonnancement des fils hôtes. Le mode
+// ms est inchangé ; si les deux variables sont posées, le mode images prime (le script ms n'est pas
+// appliqué à la manette émulée, qui ne recevrait de toute façon plus les poussées du fil d'entrée).
+bool frame_script_active() {
+    static const bool act = getenv("RECOMP_KEY_SCRIPT_FRAMES") != nullptr;
+    return act;
+}
+
+uint64_t frame_script_buttons(double frame) {
+    struct Ev { double frame; uint64_t bit; bool down; };
+    static const std::vector<Ev> evs = [] {
+        std::vector<Ev> v;
+        const char* s = getenv("RECOMP_KEY_SCRIPT_FRAMES");
+        if (!s) return v;
+        std::string all(s), item;
+        if (!all.empty() && all[0] == '@') {
+            all.clear();
+            if (FILE* f = fopen(s + 1, "rb")) {
+                char buf[4096];
+                for (size_t n; (n = fread(buf, 1, sizeof buf, f)) > 0;) all.append(buf, n);
+                fclose(f);
+            } else {
+                HLOG("input", "RECOMP_KEY_SCRIPT_FRAMES: cannot open %s", s + 1);
+            }
+        }
+        size_t pos = 0;
+        while (pos <= all.size()) {
+            size_t c = all.find(',', pos);
+            item = all.substr(pos, c == std::string::npos ? std::string::npos : c - pos);
+            pos = c == std::string::npos ? all.size() + 1 : c + 1;
+            item.erase(std::remove_if(item.begin(), item.end(), [](char ch) { return isspace((unsigned char)ch); }),
+                       item.end());
+            const size_t colon = item.find(':');
+            if (colon == std::string::npos) continue;
+            const double t = atof(item.substr(0, colon).c_str());
+            std::string name = item.substr(colon + 1);
+            const bool down = name.empty() || name[0] != '-';
+            if (!down) name = name.substr(1);
+            for (auto& n : kNomsBoutons)
+                if (name == n.n) v.push_back({t, n.b, down});
+        }
+        std::stable_sort(v.begin(), v.end(), [](const Ev& a, const Ev& b) { return a.frame < b.frame; });
+        HLOG("input", "RECOMP_KEY_SCRIPT_FRAMES: %zu events", v.size());
+        return v;
+    }();
+    uint64_t held = 0;
+    for (const Ev& e : evs) {
+        if (e.frame > frame) break;
+        held = e.down ? (held | e.bit) : (held & ~e.bit);
+    }
+    return held;
+}
+
+// fusion de l'état tenu d'un script (ms ou images) dans la manette : boutons d'abord, puis directions
+// de stick penché à fond — sauf si le joueur penche déjà ce stick (comportement repris tel quel du
+// mode ms : mêmes lignes que celles que host_poll_input appliquait au script avant cette factorisation)
+void apply_script_buttons(HostPad& p, uint64_t script) {
+    p.buttons |= script & ~((BTN_LS_LEFT | BTN_RS_LEFT) * 0xF);
+    auto dir = [&](uint64_t base, int i) { return (script & base << i) != 0; };
+    if (!p.lx && !p.ly) p.lx = axis(dir(BTN_LS_LEFT, 0), dir(BTN_LS_LEFT, 2)), p.ly = axis(dir(BTN_LS_LEFT, 3), dir(BTN_LS_LEFT, 1));
+    if (!p.rx && !p.ry) p.rx = axis(dir(BTN_RS_LEFT, 0), dir(BTN_RS_LEFT, 2)), p.ry = axis(dir(BTN_RS_LEFT, 3), dir(BTN_RS_LEFT, 1));
+    p.buttons |= stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT);
+}
+
 void host_set_vibration(int side, float amp_low, float freq_low, float amp_high, float freq_high) {
     if (side < 0 || side > 1) return;
     std::lock_guard<std::mutex> lk(g_vib_lk);
@@ -856,13 +928,10 @@ HostPad host_poll_input() {
     const uint64_t ms = GetTickCount64() - t_first;
     input_record(ms, p.buttons | stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT));
     if (pressing && (GetTickCount64() % 2000) < 100) p.buttons |= BTN_A;
-    const uint64_t script = key_script_buttons(ms);
-    p.buttons |= script & ~((BTN_LS_LEFT | BTN_RS_LEFT) * 0xF);
-    // directions de stick du script : stick penché à fond, sauf si le joueur le penche déjà
-    auto dir = [&](uint64_t base, int i) { return (script & base << i) != 0; };
-    if (!p.lx && !p.ly) p.lx = axis(dir(BTN_LS_LEFT, 0), dir(BTN_LS_LEFT, 2)), p.ly = axis(dir(BTN_LS_LEFT, 3), dir(BTN_LS_LEFT, 1));
-    if (!p.rx && !p.ry) p.rx = axis(dir(BTN_RS_LEFT, 0), dir(BTN_RS_LEFT, 2)), p.ry = axis(dir(BTN_RS_LEFT, 3), dir(BTN_RS_LEFT, 1));
-    p.buttons |= stick_dirs(p.lx, p.ly, BTN_LS_LEFT) | stick_dirs(p.rx, p.ry, BTN_RS_LEFT);
+    // mode images : le script ms n'est pas appliqué — la manette émulée est alors alimentée image par
+    // image à la présentation (svc_hid.cpp), non par les poussées horloge du fil d'entrée
+    const uint64_t script = frame_script_active() ? 0 : key_script_buttons(ms);
+    apply_script_buttons(p, script);
     // Chord de la fenêtre de débogage du moteur : ZL+ZR tenus, X en front montant. Le chord manette
     // interne du jeu est mort en version vendue (vérifié en jeu 2026-12-17 : ZL+ZR+X laisse X produire
     // son effet normal et rien ne s'ouvre) — c'est donc le port qui détecte la combinaison sur l'état

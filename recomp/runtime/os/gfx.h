@@ -46,6 +46,16 @@ struct HostPad {
     bool xinput = false;   // une manette XInput est branchée
 };
 HostPad host_poll_input();
+// Mode oracle inter-vitesses (input.cpp) : RECOMP_KEY_SCRIPT_FRAMES, script d'entrées indexé sur le
+// compteur de présentations nvn::g_frame — voir input.cpp. frame_script_active : le mode est posé ;
+// frame_script_buttons : boutons tenus du script à l'image n ; apply_script_buttons : fusion d'un état
+// tenu de script dans une manette (partagée par les modes ms et images).
+bool frame_script_active();
+uint64_t frame_script_buttons(double frame);
+void apply_script_buttons(HostPad& p, uint64_t script);
+// svc_hid.cpp : poussée frame-synchrone d'un échantillon Npad à la présentation de l'image n
+// (appelée par nvnQueuePresentTexture, hle_gfx.cpp) ; sans effet hors mode RECOMP_KEY_SCRIPT_FRAMES.
+void hid_frame_sample(uint64_t frame);
 // Souris de l'hôte pour la souris USB émulée (svc_hid.cpp ; menus de débogage du jeu, qui se
 // pilotent à la souris) : curseur dans la fenêtre en pixels, boutons (bit 0 gauche, 1 droit,
 // 2 milieu), molette en crans accumulés depuis l'appel précédent (consommés par la lecture).

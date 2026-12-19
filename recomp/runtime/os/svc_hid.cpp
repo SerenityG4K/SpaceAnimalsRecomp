@@ -222,6 +222,13 @@ void push_mouse(uint8_t *m, uint64_t, int x, int y, int dx, int dy, int wx,
   st<uint64_t>(L + 0x18, std::min<uint64_t>(count + 1, LIFO_N - 1));
 }
 
+// état partagé du mode RECOMP_KEY_SCRIPT_FRAMES (poussées déplacées à la présentation — voir
+// hid_frame_sample plus bas) : le fil d'entrée publie le dernier état physique ; g_npad_lk couvre
+// les deux régimes de poussée Npad (un seul actif à la fois)
+static std::mutex g_npad_lk;
+static std::mutex g_phys_lk;
+static HostPad g_phys;
+
 void input_thread() {
   uint64_t sample = 0, last_buttons = ~0ull;
   int last_xinput = -1;
@@ -236,8 +243,17 @@ void input_thread() {
     if (!m)
       continue;
     HostPad p = host_poll_input();
+    {
+      std::lock_guard<std::mutex> lk(g_phys_lk);
+      g_phys = p;
+    }
     st<uint32_t>(m + NPAD_COND + 0x8, g_hold_type.load());
-    push_npad(m, ++sample, p);
+    // mode images (RECOMP_KEY_SCRIPT_FRAMES) : pas de poussée Npad ici — les échantillons sont écrits
+    // à la présentation, un par image, sur le fil du jeu (hid_frame_sample)
+    if (!frame_script_active()) {
+      std::lock_guard<std::mutex> lk(g_npad_lk);
+      push_npad(m, ++sample, p);
+    }
     // Souris USB émulée : la position du curseur de l'hôte, mise à l'échelle de
     // la fenêtre vers l'écran logique 1280×720. Un échantillon seulement quand
     // quelque chose change (une vraie souris immobile n'en produit pas) ; hors
@@ -447,6 +463,36 @@ struct Registrar {
 } g_reg;
 
 } // namespace
+// Mode RECOMP_KEY_SCRIPT_FRAMES (oracle inter-vitesses, input.cpp) : la poussée des échantillons Npad
+// est déplacée du fil d'entrée vers la présentation — hid_frame_sample, appelée par
+// nvnQueuePresentTexture sur le fil du jeu. Exactement un échantillon par image, écrit avant que la
+// production de l'image suivante ne lise les entrées : la correspondance image → entrées devient une
+// fonction pure du compteur d'images, indépendante de la cadence de rendu et de l'ordonnancement des
+// fils hôtes (contrairement aux poussées horloge 60 Hz du mode ms). Le fil d'entrée continue de tourner
+// (souris, vibrations, menu) et publie ici le dernier état physique, que la poussée frame-synchrone
+// fusionne avec l'état du script à cette image. g_npad_lk couvre les deux régimes de poussée — un seul
+// est actif à la fois, mais les présentations pourraient en principe venir de plusieurs fils du jeu.
+
+void hid_frame_sample(uint64_t frame) {
+  if (!frame_script_active())
+    return;
+  uint8_t *m = kernel_shmem_ptr(hid_shmem().get());
+  if (!m)
+    return;
+  HostPad p;
+  {
+    std::lock_guard<std::mutex> lk(g_phys_lk);
+    p = g_phys;
+  }
+  apply_script_buttons(p, frame_script_buttons((double)frame));
+  static uint64_t sample = 0, nlog = 0;
+  std::lock_guard<std::mutex> lk(g_npad_lk);
+  push_npad(m, ++sample, p);
+  if (++nlog <= 2 || frame % 1800 == 0)
+    HLOG("hid", "frame-script: npad sample injected for frame %llu (buttons 0x%llx)",
+         (unsigned long long)frame, (unsigned long long)p.buttons);
+}
+
 
 void hle_hid_init() {
   if (override_export("_ZN2nn3hid18SendVibrationValueERKNS0_"

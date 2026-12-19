@@ -447,6 +447,7 @@ NVN(nvnSyncWait) { R(ctx, (uint32_t)sync_wait(A(0), (int64_t)A(1))); }   // (syn
 
 NVN(nvnQueuePresentTexture) {   // (queue, window, index)
     uint64_t f = ++g_frame;
+    hid_frame_sample(f);   // mode RECOMP_KEY_SCRIPT_FRAMES : un échantillon Npad par image, sur ce fil
     {   // diagnostic : RECOMP_FRAME_TRACE=N trace les attentes longues des images N à N+2
         static const long ft = getenv("RECOMP_FRAME_TRACE") ? atol(getenv("RECOMP_FRAME_TRACE")) : 0;
         if (ft && (f == (uint64_t)ft || f == (uint64_t)ft + 3)) {
