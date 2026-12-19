@@ -1946,14 +1946,14 @@ bool find_pool(uint64_t addr, uint64_t size, VkBuffer* buf, uint64_t* off) {
 // démappe sa mémoire (UnmapPhysicalMemory) puis la remappe aux mêmes adresses pour de nouveaux pools : le GPU
 // lisait les nouveaux modèles à travers l'ancien import, donc dans les anciennes pages (modèles 3D faux dans
 // Météo, 2026-11-09). Les objets Vulkan sont détruits quand le GPU a fini le travail déjà enregistré.
-void end_render();
+void end_render(int why = 0);
 void lie_raz();
 extern uint64_t g_lie_evt;   // cache des liaisons : événements qui font tomber une entrée (défini avec le cache)
 // Détruit des images (après la soumission qui peut encore les lire) et les retire de toutes les tables.
 // Rend la mémoire vidéo libérée.
 uint64_t drop_images(const std::vector<uint64_t>& dk) {
     if (dk.empty()) return 0;
-    end_render();   // la passe ouverte peut viser une de ces images
+    end_render(9);   // la passe ouverte peut viser une de ces images
     const uint64_t serial = g.submitted + (g.recording ? 1 : 0);
     std::set<uint64_t> dead(dk.begin(), dk.end());
     uint64_t bytes = 0;
@@ -3486,11 +3486,42 @@ VkImageLayout att_optimal(VkImageAspectFlags a) {
     return (a & VK_IMAGE_ASPECT_COLOR_BIT) ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
                                            : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 }
-void end_render() {
+// RECOMP_PASSLOG=N (diagnostic, inactif par défaut) : un segment par passe dynamique ouverte dans le
+// chemin de dessin, refermée avec la cause — mesure la fragmentation des passes (ombres) sans capture externe.
+// why : 1 cibles changées (rtkey), 2 danger VS (RAW), 3 barrière du jeu, 4 calcul, 5 copie/effacement de texture,
+// 6 soumission/vidage, 7 initialisation d'image, 8 publication d'échantillonneur, 9 destruction d'images, 0 autre.
+struct PassSeg {
+    bool open = false;
+    uint64_t depth_key = 0;
+    int dw = 0, dh = 0, dfmt = -1, dlevel = 0, dlayer = 0;
+    int nrt = 0;
+    uint64_t rt0 = 0;
+    uint64_t draws0 = 0;
+    uint64_t idx = 0;
+};
+static PassSeg g_seg;
+static long passlog_frame() {
+    static const long v = getenv("RECOMP_PASSLOG") ? atol(getenv("RECOMP_PASSLOG")) : -1;
+    return v;
+}
+static bool passlog_on() {
+    const long pf = passlog_frame();
+    return pf >= 0 && (long)g.cur_frame + 1 >= pf && (long)g.cur_frame + 1 < pf + 30;
+}
+void end_render(int why) {
     if (!g.in_render) return;
     vkCmdEndRendering(g.cb);
     g.in_render = false;
     g_fw.passes++;
+    if (g_seg.open) {
+        if (passlog_on())
+            HLOG("passlog", "f%llu seg%llu draws %llu why %d depth %llx %dx%d fmt %d L%d/%d nrt %d rt0 %llx",
+                 (unsigned long long)g.cur_frame + 1, (unsigned long long)g_seg.idx,
+                 (unsigned long long)(g.frame_draws - g_seg.draws0), why,
+                 (unsigned long long)g_seg.depth_key, g_seg.dw, g_seg.dh, g_seg.dfmt, g_seg.dlevel, g_seg.dlayer,
+                 g_seg.nrt, (unsigned long long)g_seg.rt0);
+        g_seg.open = false;
+    }
 
     static const bool old_end = getenv("RECOMP_OLD_END_BARRIER") != nullptr;
     static const bool no_att = getenv("RECOMP_NO_ATT_BARRIER") != nullptr;
@@ -4757,7 +4788,7 @@ bool upload_packaged(Image& im) {
 
 void image_to_general(Image& im) {
     if (im.initialized) return;
-    end_render();   // transitions et effacements interdits dans une passe de rendu dynamique
+    end_render(7);   // transitions et effacements interdits dans une passe de rendu dynamique
     VkImageMemoryBarrier2 ib{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
     ib.srcStageMask = ib.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
     ib.srcAccessMask = 0;
@@ -5350,7 +5381,7 @@ void bind_samp_id(uint32_t sid, uint64_t samppool) {
                         HLOG("vk", "sampler slot %u rewritten: in-stream publication ordered with the draws (frame %llu)",
                              sid, (unsigned long long)g.cur_frame + 1);
                 }
-                end_render();
+                end_render(8);
                 VkBufferMemoryBarrier2 mb1{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2};
                 mb1.srcQueueFamilyIndex = mb1.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
                 mb1.buffer = g.smtbuf;
@@ -7010,7 +7041,7 @@ uint64_t submit_cb(const char* where, VkSemaphore wait_bin = VK_NULL_HANDLE, VkS
 uint64_t submit_locked(const char* where) {
     if (!g.ok || !g.recording) return 0;
     g_fw.submits_midframe++;
-    end_render();
+    end_render(6);
     ft_end(false, 0);
     vkEndCommandBuffer(g.cb);
     g.recording = false;
@@ -9025,24 +9056,48 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             const uint64_t faits_avant = g_lie_faits.load(std::memory_order_relaxed);
             const uint32_t mask = tex_mask(*sm);
             bool need_vs_sync = false, any_rt_tex = false;
-            auto note_tex = [&](Image* im) {
+            // RECOMP_PASS_MERGE=1 (essai, inactif par défaut) : dans un dessin à cible de profondeur seule,
+            // un VS qui échantillonne la cible de profondeur même du dessin ne ferme plus la passe. La fin
+            // puis réouverture à l'identique n'apportait qu'une visibilité immédiate des écritures que le jeu
+            // ne demande pas (aucune barrière NVN par dessin sur la console : les vraies dépendances passent
+            // par OpType::Barrier, qui continue de fermer la passe) et fragmentait la cascade en une passe
+            // par dessin (272 fins why=2 pour 282 dessins sur la même cible 4096², image témoin 1995-2024).
+            static const bool pass_merge = getenv("RECOMP_PASS_MERGE") != nullptr;
+            auto note_tex = [&](Image* im, int slot, bool sep) {
                 if (si == 0 && im && im->ever_rt) {
                     any_rt_tex = true;
-                    if (im->rt_epoch == g.vs_rt_epoch) need_vs_sync = true;
+                    if (im->rt_epoch == g.vs_rt_epoch) {
+                        // vshaz (diagnostic, fenêtre RECOMP_PASSLOG) : une ligne par couple (shader, logement)
+                        // dont la liaison déclenche le danger VS — recoupement hors ligne avec l'empreinte
+                        // tex/texh du .meta pour décider si le shader lit vraiment cette texture (vacuité).
+                        if (passlog_on()) {
+                            static std::set<std::string> vshaz_seen;
+                            std::string key = sm->hash + "|" + (sep ? "s" : "t") + std::to_string(slot) + "|" + std::to_string((uintptr_t)im);
+                            if (vshaz_seen.insert(key).second) {
+                                std::string th, tt;
+                                for (auto& e : sm->texh) { char b[32]; snprintf(b, sizeof b, "%d:%x,", e.first, e.second); th += b; }
+                                for (auto& t : sm->tex) tt += t + ",";
+                                HLOG("vshaz", "prog %s slot %s%d imds %d nrt %d tex %s texh %s",
+                                     sm->hash.c_str(), sep ? "s" : "", slot, im == ds ? 1 : 0, nrt, tt.c_str(), th.c_str());
+                            }
+                        }
+                        if (pass_merge && nrt == 0 && im == ds) return;
+                        need_vs_sync = true;
+                    }
                 }
             };
             for (int k = 0; k < 64; k++)
                 if (uint64_t h = s.tex[si][k]) {
-                    note_tex(bind_tex_c(h & 0xfffff, lg, *sm, mask, h));
+                    note_tex(bind_tex_c(h & 0xfffff, lg, *sm, mask, h), k, false);
                     bind_samp_c((h >> 20) & 0xfff, lg);
                 }
             // poignées séparées (BindSeparateTextures / Samplers) : combinées par le shader (TEX bindless)
             for (int k = 0; k < 64; k++) {
-                if (uint64_t h = s.septex[si][k]) note_tex(bind_tex_c(h & 0xfffff, lg, *sm, mask, h));
+                if (uint64_t h = s.septex[si][k]) note_tex(bind_tex_c(h & 0xfffff, lg, *sm, mask, h), k, true);
                 if (uint64_t h = s.sepsamp[si][k]) bind_samp_c((h >> 20) & 0xfff, lg);
             }
             if (need_vs_sync) {   // RAW à la demande : un VS échantillonne une cible écrite plus tôt dans ce CB
-                end_render();
+                end_render(2);
                 VkMemoryBarrier2 vsb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
                 vsb.srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT |
                                    VK_PIPELINE_STAGE_2_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_2_LATE_FRAGMENT_TESTS_BIT;
@@ -9080,7 +9135,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     int load_cleared_color = -1;
     bool load_cleared_depth = false;
     if (!g.in_render || memcmp(rtkey, g.cur_rt, sizeof rtkey)) {
-        end_render();
+        end_render(1);
         VkRenderingAttachmentInfo ca[8];
         for (int i = 0; i < nrt; i++) {
             ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
@@ -9165,6 +9220,19 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             ds->ever_rt = true;
         }
         memcpy(g.cur_rt, rtkey, sizeof rtkey);
+        if (passlog_frame() >= 0) {
+            g_seg.open = true;
+            g_seg.depth_key = s.depth;
+            g_seg.dw = ds ? (int)ds->w : 0;
+            g_seg.dh = ds ? (int)ds->h : 0;
+            g_seg.dfmt = ds ? (int)ds->nvnfmt : -1;
+            g_seg.dlevel = (int)s.depth_level;
+            g_seg.dlayer = (int)s.depth_layer;
+            g_seg.nrt = nrt;
+            g_seg.rt0 = nrt ? s.rt[0] : 0;
+            g_seg.draws0 = g.frame_draws;
+            g_seg.idx++;
+        }
     }
     if (d.kind == DrawCall::ClearColor || d.kind == DrawCall::ClearDepth) {
         if ((d.kind == DrawCall::ClearColor && load_cleared_color == d.index) ||
@@ -10161,7 +10229,7 @@ void dispatch(const nvn::GfxState& s, uint32_t gx, uint32_t gy, uint32_t gz) {
             HLOG("vk", "compute %s '%s' %ux%ux%u: UBO %d, storage buffers %d, inline words %d%s", cs->hash.c_str(),
                  prog.label.c_str(), gx, gy, gz, cs->c0[0], cs->c0[4], cs->c0[3], cs->glob ? ", global memory" : "");
     }
-    end_render();
+    end_render(4);
     shader_servi(cs, prog.label);
     if (g.dbg) {
         g.dbg_dump = false;
@@ -10419,7 +10487,7 @@ void when_done(uint64_t serial, std::function<void()> fn) {
 void barrier() {
     std::lock_guard<std::mutex> lk(g_vk_lk);
     if (!g.ok || !g.recording) return;
-    end_render();
+    end_render(3);
     barrier_all();
 }
 
@@ -10548,7 +10616,7 @@ void copy_buffer_to_texture(uint64_t src, uint64_t texkey, uint32_t level, uint3
         HLOG("vk", "  copy to %ux%u fmt %u (key %llx): %s", im->w, im->h, im->nvnfmt, (unsigned long long)texkey, hex.c_str());
     }
     image_to_general(*im);   // contenu initial d'abord, la copie ne doit pas être écrasée ensuite
-    end_render();
+    end_render(5);
     // Source figée au moment de la soumission (petites copies) : le GPU n'exécute la copie qu'au vidage
     // suivant, et le jeu réécrit entre-temps son tampon de transfert. Les textures 1×1 par défaut lisaient
     // ainsi (16, …, 92) au lieu du blanc copié : texte en pavés (README, limite 28, résolue).
@@ -10597,7 +10665,7 @@ void clear_texture(uint64_t texkey, uint32_t level, uint32_t layer, const int32_
                  im->nvnfmt, sub.mipLevel, off.x, off.y, ext.width, ext.height, color[0], color[1], color[2], color[3]);
     }
     image_to_general(*im);
-    end_render();
+    end_render(5);
     barrier_all();
     VkImageSubresourceRange rr{sub.aspectMask, sub.mipLevel, 1, sub.baseArrayLayer, sub.layerCount};
     // région entière seulement (vkCmdClearColorImage n'a pas de rectangle) ; sinon, approximation par
