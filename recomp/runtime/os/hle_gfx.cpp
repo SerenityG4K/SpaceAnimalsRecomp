@@ -530,7 +530,14 @@ NVN(nvnQueuePresentTexture) {   // (queue, window, index)
     {
         static const double cap_hz = [] {
             const char* e = getenv("RECOMP_FRAME_CAP_HZ");
-            return e ? atof(e) : 0.0;
+            if (!e || !*e) return 0.0;
+            char* fin = nullptr;
+            const double x = strtod(e, &fin);   // strict : atof acceptait un préfixe numérique (« 60xyz »), inf et nan
+            if (fin == e || *fin || !std::isfinite(x) || x <= 0.0 || x > 1000.0) {
+                HLOG("nvn", "RECOMP_FRAME_CAP_HZ=%s ignored: use a finite positive cap in Hz (<= 1000)", e);
+                return 0.0;
+            }
+            return x;
         }();
         if (cap_hz > 0) {
             static uint64_t next_tick = 0;   // échéance cntvct de fin de la présente image (fil du jeu)
