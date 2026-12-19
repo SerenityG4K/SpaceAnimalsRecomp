@@ -413,6 +413,7 @@ void run_profile(double start, double dur, int period_ms = 1) {
     period_ms = std::max(1, period_ms);
     HLOG("prof", "profile: %.2f s of sampling every %d ms", dur, period_ms);
     std::map<uint64_t, std::map<uint64_t, uint64_t>> per;   // thread → clé → n
+    std::map<uint64_t, std::map<uint64_t, std::map<uint64_t, uint64_t>>> tranches;   // thread → tranche 40 ms → clé → n
     std::map<uint64_t, uint64_t> rt_rips;                    // RIP du runtime → n
     std::map<uint64_t, std::string> noms_threads;
     const uint64_t K_SYS = 1, K_RT = 2;
@@ -463,9 +464,14 @@ void run_profile(double start, double dur, int period_ms = 1) {
     rafraichir_fils();
     auto prochain_rafr = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
 #endif
-    auto t_end = std::chrono::steady_clock::now() + std::chrono::duration<double>(dur);
+    const auto t_debut = std::chrono::steady_clock::now();
+    const auto t_end = t_debut + std::chrono::duration<double>(dur);
+    const uint64_t tranche_ms = 40;
     uint64_t total = 0;
-    while (std::chrono::steady_clock::now() < t_end) {
+    for (;;) {
+        const auto cycle_debut = std::chrono::steady_clock::now();
+        if (!(cycle_debut < t_end)) break;
+        const uint64_t tranche = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(cycle_debut - t_debut).count() / tranche_ms;
 #ifdef _WIN32
         for (auto& [id, h] : kernel_thread_list()) {
             HANDLE th = (HANDLE)h;
@@ -520,6 +526,7 @@ void run_profile(double start, double dur, int period_ms = 1) {
 #endif
             }
             per[id][key]++;
+            tranches[id][tranche][key]++;
             total++;
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(period_ms));
@@ -539,6 +546,31 @@ void run_profile(double start, double dur, int period_ms = 1) {
         if (id & 0x8000000000000000ull) r += " [host]";
         return r;
     };
+    HLOG("prof", "timeline (%llu ms buckets from trigger; non-system samples only):", (unsigned long long)tranche_ms);
+    for (auto& [id, par_tranche] : tranches) {
+        bool actif = false;
+        for (auto& [tr, m] : par_tranche)
+            for (auto& [k, v] : m)
+                if (k != K_SYS && v) actif = true;
+        if (!actif) continue;
+        for (auto& [tr, m] : par_tranche) {
+            uint64_t n = 0, busy = 0;
+            for (auto& [k, v] : m) { n += v; if (k != K_SYS) busy += v; }
+            if (!busy) continue;
+            std::vector<std::pair<uint64_t, uint64_t>> tv(m.begin(), m.end());
+            std::sort(tv.begin(), tv.end(), [](auto& a, auto& b) { return a.second > b.second; });
+            std::string detail;
+            size_t montrees = 0;
+            for (auto& [k, v] : tv) {
+                if (k == K_SYS || !v) continue;
+                if (montrees++ >= 3) break;
+                detail += " " + name(k) + " x" + std::to_string((unsigned long long)v);
+            }
+            HLOG("prof", "  t+%llu-%llu thread %llu%s busy %llu/%llu:%s",
+                 (unsigned long long)(tr * tranche_ms), (unsigned long long)((tr + 1) * tranche_ms),
+                 (unsigned long long)id, nom_thread(id).c_str(), (unsigned long long)busy, (unsigned long long)n, detail.c_str());
+        }
+    }
     std::map<uint64_t, uint64_t> glob;
     for (auto& [id, m] : per) {
         uint64_t n = 0, busy = 0;
