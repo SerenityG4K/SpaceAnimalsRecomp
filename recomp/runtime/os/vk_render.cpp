@@ -144,6 +144,7 @@ struct FrameWork {
     // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
     // différence avec l'intervalle (colonne dérivée à l'analyse, honnêtement non mesurée).
     double submit_call_ms = 0, acquire_ms = 0, present_call_ms = 0, gpu_wait_ms = 0, lock_ms = 0;
+    uint64_t bar_total = 0, bar_elided = 0;   // barrières du jeu : élidées par continuité de passe (RECOMP_BARRIER_ELIDE)
 };
 FrameWork g_fw, g_fw_last;
 
@@ -3199,6 +3200,85 @@ void ft_end(bool present, uint64_t frame) {
     (void)frame;   // l'image est estampillée au début de l'enregistrement (ft_start)
 }
 
+// ---- RECOMP_PASS_TS=N (diagnostic, inactif par défaut) : horodatages GPU par passe de l'image N.
+// Même mécanisme que ft (vkCmdWriteTimestamp2, éprouvé sur MoltenVK ici) mais un horodatage au début de
+// chaque enregistrement et un après les barrières de chaque fin de passe : la différence de deux
+// horodatages consécutifs donne le coût GPU de la passe + ses barrières + le travail hors passe
+// intercalé. Les requêtes ne sont écrites que pour l'image N ; relecture sans attente quelques
+// images plus tard, lignes [passts].
+static VkQueryPool g_ptspool = VK_NULL_HANDLE;
+constexpr uint32_t PTS_MAX = 192;
+struct PtsRec {
+    uint8_t kind = 0;          // 0 début d'enregistrement, 1 fin de passe
+    uint64_t seg = 0, draws = 0, depth_key = 0, rt0 = 0;
+    int dw = 0, dh = 0, dfmt = -1, nrt = 0, why = 0;
+};
+static std::vector<PtsRec> g_pts_recs;
+static uint32_t g_pts_n = 0;
+static uint64_t g_pts_frame = 0;
+static bool g_pts_done = false;
+static PtsRec g_pts_pending;
+static long passts_frame() {
+    static const long v = getenv("RECOMP_PASS_TS") ? atol(getenv("RECOMP_PASS_TS")) : -1;
+    return v;
+}
+static bool passts_active() {
+    const long f = passts_frame();
+    return f >= 0 && (long)g.cur_frame + 1 == f;
+}
+static void passts_write(uint8_t kind) {
+    if (!passts_active()) return;
+    if (!g_ptspool) {
+        VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
+        qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
+        qi.queryCount = PTS_MAX;
+        if (vkCreateQueryPool(g.dev, &qi, nullptr, &g_ptspool) != VK_SUCCESS) {
+            g_ptspool = VK_NULL_HANDLE;
+            HLOG("passts", "query pool creation failed");
+            return;
+        }
+        vkResetQueryPool(g.dev, g_ptspool, 0, PTS_MAX);
+    }
+    if ((long)g_pts_frame != (long)g.cur_frame + 1) {
+        g_pts_frame = g.cur_frame + 1;
+        g_pts_n = 0;
+        g_pts_recs.clear();
+        g_pts_done = false;
+    }
+    if (g_pts_n >= PTS_MAX) return;
+    vkCmdWriteTimestamp2(g.cb, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, g_ptspool, g_pts_n);
+    PtsRec r = g_pts_pending;
+    r.kind = kind;
+    g_pts_recs.push_back(r);
+    g_pts_n++;
+    g_pts_pending = PtsRec{};
+}
+// relecture différée (sans attente) une fois l'image instrumentée finie sur le GPU ; appelée à chaque begin_frame
+static void passts_collect() {
+    if (!g_ptspool || !g_pts_n || g_pts_done) return;
+    const long f = passts_frame();
+    if (f < 0 || (long)g.cur_frame < f + 2) return;
+    if ((long)g.cur_frame > f + 10) { g_pts_done = true; HLOG("passts", "f%ld results never ready, giving up", f); return; }
+    std::vector<uint64_t> ts(g_pts_n);
+    if (vkGetQueryPoolResults(g.dev, g_ptspool, 0, g_pts_n, ts.size() * 8, ts.data(), 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+        return;
+    g_pts_done = true;
+    double total = 0;
+    for (uint32_t i = 1; i < g_pts_n; i++) {
+        const double us = (double)(ts[i] - ts[i - 1]) * g.ts_period * 1e-3;
+        total += us;
+        const PtsRec& r = g_pts_recs[i];
+        if (r.kind == 1)
+            HLOG("passts", "f%llu q%u pass %+.0fus draws %llu why %d depth %llx %dx%d fmt %d nrt %d rt0 %llx seg %llu",
+                 (unsigned long long)g_pts_frame, i, us, (unsigned long long)r.draws, r.why,
+                 (unsigned long long)r.depth_key, r.dw, r.dh, r.dfmt, r.nrt, (unsigned long long)r.rt0,
+                 (unsigned long long)r.seg);
+        else
+            HLOG("passts", "f%llu q%u recstart %+.0fus", (unsigned long long)g_pts_frame, i, us);
+    }
+    HLOG("passts", "f%llu total pass-chain %.0f us over %u timestamps", (unsigned long long)g_pts_frame, total, g_pts_n);
+}
+
 // ---- blocs de mémoire vidéo des textures (2026-11-18, runs 22-24)
 // Un vkAllocateMemory par image coûtait ≈ 0,1 à 2 ms (5 à 28 ms par changement de scène, 82 images à ≈ 48 s). Les
 // textures du jeu (packagées ou compressées, 16 Mo au plus) sont taillées dans des blocs de 64 Mo : premier trou
@@ -3395,6 +3475,8 @@ void begin_frame() {
     barrier_all();
     if (vbv_actif()) vbw_copier();   // RECOMP_VB_VRAM : morceaux demandés, avant tout dessin
     ft_start();   // RECOMP_PERF : temps GPU de l'image (après la barrière : le travail précédent est fini)
+    passts_collect();
+    passts_write(0);   // RECOMP_PASS_TS : borne de début d'enregistrement
 #ifndef __APPLE__
     if (!g.dummies) {
         g.dummies = true;
@@ -3529,6 +3611,15 @@ static bool passlog_on() {
 }
 void end_render(int why) {
     if (!g.in_render) return;
+    g_pts_pending.seg = g_seg.idx;
+    g_pts_pending.draws = g.frame_draws - g_seg.draws0;
+    g_pts_pending.depth_key = g_seg.depth_key;
+    g_pts_pending.rt0 = g_seg.rt0;
+    g_pts_pending.dw = g_seg.dw;
+    g_pts_pending.dh = g_seg.dh;
+    g_pts_pending.dfmt = g_seg.dfmt;
+    g_pts_pending.nrt = g_seg.nrt;
+    g_pts_pending.why = why;
     vkCmdEndRendering(g.cb);
     g.in_render = false;
     g_fw.passes++;
@@ -3637,6 +3728,7 @@ void end_render(int why) {
     vkCmdPipelineBarrier2(g.cb, &di);
     if (vs_rt_all) g.vs_rt_epoch++;
     g.att.clear();
+    passts_write(1);   // RECOMP_PASS_TS : borne de fin de passe (après l'émission des barrières)
 }
 
 // ---------------------------------------------------------------- textures du jeu (block-linear)
@@ -9372,7 +9464,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             ds->ever_rt = true;
         }
         memcpy(g.cur_rt, rtkey, sizeof rtkey);
-        if (passlog_frame() >= 0) {
+        if (true) {   // g_seg sert aussi à RECOMP_PASS_TS : capture inconditionnelle (coût négligeable)
             g_seg.open = true;
             g_seg.depth_key = s.depth;
             g_seg.dw = ds ? (int)ds->w : 0;
@@ -10653,9 +10745,18 @@ void when_done(uint64_t serial, std::function<void()> fn) {
     g_cq_cv.notify_one();
 }
 
-void barrier() {
+void barrier(bool elide) {
     std::lock_guard<std::mutex> lk(g_vk_lk);
     if (!g.ok || !g.recording) return;
+    g_fw.bar_total++;
+    // Élision par continuité (RECOMP_BARRIER_ELIDE, preuve par analyse du flux dans nvn_execute) : la passe se
+    // poursuit sur les mêmes cibles sans qu'aucune lecture d'une cible écrite, copie, calcul ou vidage ne sépare
+    // les dessins — l'ordre de rastérisation à l'intérieur de la passe couvre déjà les écritures de cibles, et les
+    // lectures antérieures des autres ressources sont ordonnancées par les fins de passe/copies où elles ont lieu.
+    if (elide && g.in_render) {
+        g_fw.bar_elided++;
+        return;
+    }
     end_render(3);
     barrier_all();
 }

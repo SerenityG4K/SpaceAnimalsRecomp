@@ -50,7 +50,7 @@ void probe_tex_init(uint64_t addr);
 // l'utilise, au-delà d'un cache de réemploi plafonné)
 void texture_released(uint64_t texkey);
 void draw(const DrawCall& d);
-void barrier();
+void barrier(bool elide = false);
 void flush();   // soumet le travail enregistré et attend que le GPU ait tout fini (nvnQueueFinish)
 // Soumet le travail enregistré sans attendre le GPU (FenceSync) ; rend la valeur chronologique qui couvre
 // tout le travail soumis jusque-là (0 : rien n'a jamais été soumis)

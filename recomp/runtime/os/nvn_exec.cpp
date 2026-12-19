@@ -204,6 +204,234 @@ void nvn_execute(const std::vector<Op>& ops) {
     const bool snap_sub = rt_snap >= 0 && snap_frame >= (uint64_t)rt_snap && snap_frame < (uint64_t)(rt_snap + rt_count);
     int idx = 0;
     static const bool perf = getenv("RECOMP_PERF") != nullptr;
+
+    // RECOMP_BARRIER_ELIDE=1 (attaque du coût fixe par passe, inactif par défaut) : pré-analyse du lot.
+    // Pour chaque op Barrier pendant qu'une passe profondeur-seule est ouverte, balayage en avant dans le
+    // lot : si rien ne vient lire une cible écrite, copier, calculer ou vider avant le prochain changement
+    // de cibles (ou la fin du lot), la barrière ne commande rien que l'ordre de rastérisation interne de
+    // la passe ne couvre déjà — vkr::barrier ne fait alors rien du tout (la passe se poursuit, sans fin
+    // ni barrière, donc sans les allers-retours de mémoire de tuiles qu'ils imposent).
+    // Représentations : les cibles (s.rt/s.depth) sont des clés d'objets ; les liaisons tex/img/septex sont
+    // des poignées NVN résolues en clés d'objet par la table de pool (id = poignée & 0xfffff, comme dans
+    // bind_tex_id de vk_render.cpp). La comparaison de cibles inclut niveau et couche de la vue : deux
+    // passes sur des couches distinctes d'une même texture ne fusionnent jamais.
+    // Limité aux passes profondeur-seule (nrt == 0) : surface de risque minimale (pas de fusion, pas de
+    // couleur), cible = les cascades d'ombre fragmentées par les barrières du jeu. Conservateur : toute
+    // liaison d'image de stockage (insoluble en écriture), toute résolution de poignée introuvable, tout
+    // calcul/copie/effacement de mémoire dans la fenêtre, toute lecture de la cible profondeur — danger.
+    // Risque résiduel documenté : une écriture de SSBO en passe graphique ne serait pas vue par le
+    // balayage — aucun shader profondeur-seule n'en produit.
+    // RECOMP_ELIDE_LOG=N : journalise chaque décision de la fenêtre de l'image N ([elide]).
+    static const bool elide_barriers = getenv("RECOMP_BARRIER_ELIDE") != nullptr;
+    static const long elide_log = getenv("RECOMP_ELIDE_LOG") ? atol(getenv("RECOMP_ELIDE_LOG")) : -1;
+    std::vector<uint8_t> bar_elide;
+    if (elide_barriers) {
+        bar_elide.assign(ops.size() + 1, 0);
+        const bool elog = elide_log >= 0 && (long)g_frame.load() + 1 == elide_log;
+        // état simulé du flux : cibles courantes (clés + vues), pool de textures, liaisons (poignées)
+        uint64_t c_rt[8] = {}, c_depth = 0;
+        uint32_t c_rt_level[8] = {}, c_rt_layer[8] = {}, c_dlevel = 0, c_dlayer = 0;
+        int c_nrt = 0;
+        uint64_t c_pool = s.texpool;
+        uint64_t c_tex[6][64] = {}, c_img[6][64] = {}, c_sep[6][64] = {};
+        memcpy(c_rt, s.rt, sizeof c_rt);
+        memcpy(c_rt_level, s.rt_level, sizeof c_rt_level);
+        memcpy(c_rt_layer, s.rt_layer, sizeof c_rt_layer);
+        c_nrt = s.nrt;
+        c_depth = s.depth;
+        c_dlevel = s.depth_level;
+        c_dlayer = s.depth_layer;
+        memcpy(c_tex, s.tex, sizeof c_tex);
+        memcpy(c_img, s.img, sizeof c_img);
+        memcpy(c_sep, s.septex, sizeof c_sep);
+        bool pass_open = false;   // une passe ne franchit jamais une soumission : fermée à l'entrée du lot
+        // cache de résolution poignée → clé d'objet, vidé au changement de pool (les poignées se répètent
+        // massivement d'un dessin à l'autre)
+        std::unordered_map<uint64_t, uint64_t> rcache;
+        auto resolve = [&](uint64_t handle, uint64_t poolkey) -> uint64_t {
+            if (!handle) return 0;
+            auto it = rcache.find(handle);
+            if (it != rcache.end()) return it->second;
+            const uint32_t tid = (uint32_t)(handle & 0xfffff);
+            uint64_t key = UINT64_MAX;   // insoluble : poignée absente du pool (conservateur)
+            {
+                std::lock_guard<std::mutex> dl(g_desc_lk);
+                g_texpool.with_key(poolkey, [&](const TexPool& p) {
+                    auto pi = p.desc.find(tid);
+                    if (pi != p.desc.end()) key = pi->second.tex;
+                });
+            }
+            rcache[handle] = key;
+            return key;
+        };
+        auto any_img = [&](uint64_t img[6][64]) {
+            for (int st2 = 0; st2 < 6; st2++)
+                for (int sl = 0; sl < 64; sl++)
+                    if (img[st2][sl]) return true;
+            return false;
+        };
+        for (size_t i = 0; i < ops.size(); i++) {
+            const Op& o = ops[i];
+            const uint64_t* a = o.a;
+            switch (o.t) {
+            case OpType::RenderTargets: {
+                const uint64_t* b = (const uint64_t*)o.blob.data();
+                const uint32_t* ll = o.blob.size() >= 8 * 2 * 9 + 8 * 9 ? (const uint32_t*)(o.blob.data() + 8 * 2 * 9) : nullptr;
+                c_nrt = 0;
+                for (int k = 0; k < 8; k++) {
+                    c_rt[k] = obj_key(b[k]);
+                    c_rt_level[k] = ll ? ll[2 * k] : 0;
+                    c_rt_layer[k] = ll ? ll[2 * k + 1] : 0;
+                    if (b[k]) c_nrt = k + 1;
+                }
+                c_depth = obj_key(b[8]);
+                c_dlevel = ll ? ll[16] : 0;
+                c_dlayer = ll ? ll[17] : 0;
+                pass_open = false;
+                break;
+            }
+            case OpType::DrawArrays: case OpType::DrawArraysInstanced:
+            case OpType::DrawElements: case OpType::DrawElementsInstanced: case OpType::DrawIndirect:
+            case OpType::ClearColor: case OpType::ClearDepthStencil:
+                if (c_depth || c_nrt) pass_open = true;
+                break;
+            case OpType::TexturePool: c_pool = a[0]; rcache.clear(); break;
+            case OpType::Texture: if (a[0] < 6 && a[1] < 64) c_tex[a[0]][a[1]] = a[2]; break;
+            case OpType::Textures:
+                for (uint64_t k = 0; k < a[2] && a[0] < 6 && a[1] + k < 64 && 8 * (k + 1) <= o.blob.size(); k++)
+                    c_tex[a[0]][a[1] + k] = ((const uint64_t*)o.blob.data())[k];
+                break;
+            case OpType::Image: if (a[0] < 6 && a[1] < 64) c_img[a[0]][a[1]] = a[2]; break;
+            case OpType::Images:
+                for (uint64_t k = 0; k < a[2] && a[0] < 6 && a[1] + k < 64 && 8 * (k + 1) <= o.blob.size(); k++)
+                    c_img[a[0]][a[1] + k] = ((const uint64_t*)o.blob.data())[k];
+                break;
+            case OpType::SepTextures:
+                for (uint64_t k = 0; k < a[2] && a[0] < 6 && a[1] + k < 64 && 8 * (k + 1) <= o.blob.size(); k++)
+                    c_sep[a[0]][a[1] + k] = ((const uint64_t*)o.blob.data())[k];
+                break;
+            case OpType::Dispatch: case OpType::DispatchIndirect:
+            case OpType::CopyBufferToTexture: case OpType::CopyTextureToBuffer:
+            case OpType::CopyTextureToTexture: case OpType::CopyBufferToBuffer:
+            case OpType::ClearBuffer: case OpType::ClearTexture:
+            case OpType::FenceSync:
+                pass_open = false;
+                break;
+            case OpType::Barrier: {
+                if (!pass_open || c_nrt != 0 || !c_depth) {
+                    if (elog) HLOG("elide", "op %zu: non (pas de passe profondeur-seule ouverte : open %d nrt %d depth %llx)", i,
+                                   (int)pass_open, c_nrt, (unsigned long long)c_depth);
+                    break;
+                }
+                if (any_img(c_img)) {
+                    if (elog) HLOG("elide", "op %zu: non (liaisons d'images de stockage actives avant la barrière)", i);
+                    break;
+                }
+                // balayage en avant : danger si une lecture d'une cible, un calcul, une copie ou une
+                // liaison insoluble intervient avant la fin de la fenêtre (changement de cibles,
+                // vidage ou fin du lot)
+                uint64_t f_tex[6][64], f_img[6][64], f_sep[6][64];
+                memcpy(f_tex, c_tex, sizeof f_tex);
+                memcpy(f_img, c_img, sizeof f_img);
+                memcpy(f_sep, c_sep, sizeof f_sep);
+                uint64_t f_pool = c_pool;
+                std::unordered_map<uint64_t, uint64_t> fcache;
+                auto fresolve = [&](uint64_t handle) -> uint64_t {
+                    if (!handle) return 0;
+                    auto it = fcache.find(handle);
+                    if (it != fcache.end()) return it->second;
+                    const uint32_t tid = (uint32_t)(handle & 0xfffff);
+                    uint64_t key = UINT64_MAX;
+                    {
+                        std::lock_guard<std::mutex> dl(g_desc_lk);
+                        g_texpool.with_key(f_pool, [&](const TexPool& p) {
+                            auto pi = p.desc.find(tid);
+                            if (pi != p.desc.end()) key = pi->second.tex;
+                        });
+                    }
+                    fcache[handle] = key;
+                    return key;
+                };
+                bool hazard = false, stop = false;
+                const char* why_not = nullptr;
+                size_t j = i + 1;
+                for (; j < ops.size() && !stop && !hazard; j++) {
+                    const Op& q = ops[j];
+                    const uint64_t* qa = q.a;
+                    switch (q.t) {
+                    case OpType::RenderTargets: {
+                        const uint64_t* b = (const uint64_t*)q.blob.data();
+                        const uint32_t* ll = q.blob.size() >= 8 * 2 * 9 + 8 * 9 ? (const uint32_t*)(q.blob.data() + 8 * 2 * 9) : nullptr;
+                        bool same = obj_key(b[8]) == c_depth &&
+                                    (ll ? ll[16] : 0) == c_dlevel && (ll ? ll[17] : 0) == c_dlayer;
+                        if (same)
+                            for (int k = 0; k < 8; k++)
+                                if (obj_key(b[k]) != 0) { same = false; break; }   // passe profondeur-seule : aucune cible couleur
+                        if (!same) stop = true;   // les cibles changent : la passe finit là de toute façon
+                        break;
+                    }
+                    case OpType::DrawArrays: case OpType::DrawArraysInstanced:
+                    case OpType::DrawElements: case OpType::DrawElementsInstanced: case OpType::DrawIndirect: {
+                        for (int st2 = 0; st2 < 6 && !hazard; st2++)
+                            for (int sl = 0; sl < 64; sl++) {
+                                if (f_tex[st2][sl] && fresolve(f_tex[st2][sl]) != 0) {
+                                    const uint64_t k2 = fresolve(f_tex[st2][sl]);
+                                    if (k2 == c_depth) { hazard = true; why_not = "lecture de la cible (texture)"; break; }
+                                    if (k2 == UINT64_MAX) { hazard = true; why_not = "poignée de texture insoluble"; break; }
+                                }
+                                if (f_sep[st2][sl]) {
+                                    const uint64_t k2 = fresolve(f_sep[st2][sl]);
+                                    if (k2 == c_depth) { hazard = true; why_not = "lecture de la cible (texture séparée)"; break; }
+                                    if (k2 == UINT64_MAX) { hazard = true; why_not = "poignée séparée insoluble"; break; }
+                                }
+                                if (f_img[st2][sl]) { hazard = true; why_not = "liaison d'image de stockage"; break; }
+                            }
+                        break;
+                    }
+                    case OpType::TexturePool: f_pool = qa[0]; fcache.clear(); break;
+                    case OpType::Texture: if (qa[0] < 6 && qa[1] < 64) f_tex[qa[0]][qa[1]] = qa[2]; break;
+                    case OpType::Textures:
+                        for (uint64_t k = 0; k < qa[2] && qa[0] < 6 && qa[1] + k < 64 && 8 * (k + 1) <= q.blob.size(); k++)
+                            f_tex[qa[0]][qa[1] + k] = ((const uint64_t*)q.blob.data())[k];
+                        break;
+                    case OpType::Image: if (qa[0] < 6 && qa[1] < 64) f_img[qa[0]][qa[1]] = qa[2]; break;
+                    case OpType::Images:
+                        for (uint64_t k = 0; k < qa[2] && qa[0] < 6 && qa[1] + k < 64 && 8 * (k + 1) <= q.blob.size(); k++)
+                            f_img[qa[0]][qa[1] + k] = ((const uint64_t*)q.blob.data())[k];
+                        break;
+                    case OpType::SepTextures:
+                        for (uint64_t k = 0; k < qa[2] && qa[0] < 6 && qa[1] + k < 64 && 8 * (k + 1) <= q.blob.size(); k++)
+                            f_sep[qa[0]][qa[1] + k] = ((const uint64_t*)q.blob.data())[k];
+                        break;
+                    case OpType::Dispatch: case OpType::DispatchIndirect:
+                        hazard = true; why_not = "calcul"; break;
+                    case OpType::CopyBufferToTexture: case OpType::CopyTextureToBuffer:
+                    case OpType::CopyTextureToTexture: case OpType::CopyBufferToBuffer:
+                    case OpType::ClearBuffer: case OpType::ClearTexture: case OpType::UpdateUniformBuffer:
+                        hazard = true; why_not = "copie/effacement mémoire"; break;
+                    case OpType::ReportCounter: case OpType::ReportValue:
+                        hazard = true; why_not = "compteur"; break;
+                    case OpType::FenceSync: case OpType::WaitSync:
+                        stop = true;   // fin de soumission / synchronisation : fin de fenêtre
+                        break;
+                    default:
+                        break;   // état sans effet mémoire, dessins couverts, effacements de cibles : sûrs
+                    }
+                }
+                if (!hazard) {
+                    bar_elide[i] = 1;
+                    if (elog) HLOG("elide", "op %zu: OUI depth %llx niv %u couche %u (fenêtre %zu ops%s)", i,
+                                   (unsigned long long)c_depth, c_dlevel, c_dlayer, j - i - 1, stop ? ", fin de fenêtre" : ", fin du lot");
+                } else if (elog)
+                    HLOG("elide", "op %zu: non (%s, op %zu)", i, why_not ? why_not : "?", j);
+                break;
+            }
+            default:
+                break;
+            }
+        }
+    }
+
     for (const Op& o : ops) {
         idx++;
         auto t_op = perf ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -335,7 +563,7 @@ void nvn_execute(const std::vector<Op>& ops) {
         case OpType::StencilMask: s.stencil_wmask = (uint32_t)a[1]; break;
         case OpType::BlendColor: if (o.blob.size() >= 16) memcpy(s.blend_color, o.blob.data(), 16); break;
         case OpType::PolygonOffset: s.poly_offset[0] = o.f[0], s.poly_offset[1] = o.f[1], s.poly_offset[2] = o.f[2]; break;
-        case OpType::Barrier: vkr::barrier(); break;
+        case OpType::Barrier: vkr::barrier(!bar_elide.empty() && (size_t)(idx - 1) < bar_elide.size() && bar_elide[idx - 1] != 0); break;
         case OpType::FenceSync: {   // (sync, condition, flags) : signalé quand le GPU a fini le travail précédent
             // soumission sans attente : le sync est signalé par le fil de complétion (vk_render.cpp)
             const uint64_t v = vkr::flush_async();
