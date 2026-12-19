@@ -1,5 +1,36 @@
 # GPU Busy/Idle Decomposition Verdict
 
+> # RETRACTED — 2026-12-19
+>
+> **This document is retracted.** Per the external adversarial review
+> (`docs/plans/agy-review-2026-12-19.md` §1 and §5), all three profiling runs it relies on
+> (`gpuprof2000-20261218T230435Z`, `xcearly-20261218T231328Z`, `mvkperf180-20261218T225203Z`)
+> ran binary `6dd7c4f4ed690c91` — built from the broken, later-reverted dirty commit
+> `7499cb8` — and every one of them died with `DEVICE LOST (reuse of a slot)`, at frames
+> **398**, **478** and **662** respectively (verified in the run logs, re-verified
+> 2026-12-19). Once the device dies, `ft_collect()` stops updating `g_ft_last_frame`, so
+> every subsequent `trace.csv` row is a frozen artifact of the last pre-death timestamp.
+> The "Postmortem of Measurement Failures" below therefore measures a dead GPU, not
+> MoltenVK behavior: postmortem #1 ("`gpu_ms` is void, stuck at 2.6243 ms") is that freeze
+> artifact itself, and postmortem #2 ("`RECOMP_GPU_PROFILE=2000` silently fails") is
+> unproven because frame 2000 never executed on a live GPU.
+>
+> **The headline conclusions are invalid.** "Heavy frames genuinely require >16.6 ms" and
+> "no slack without attacking the 8192×8192 shadow atlas" are refuted by the later
+> pass-merge work: removing phantom pass-end barriers alone dropped canon heavy frames
+> f1900–2100 to **9.59 ms GPU median** (`16.67 ms` interval) without touching the shadow
+> atlas — see `docs/plans/precise-hazard-verdict.md`. The 130 MiB 8192×8192 attribution
+> for heavy frames was speculation extrapolated from boot frames.
+>
+> **The one item that remains valid:** `xccap-20261218T232203Z` really did hit `svcBreak`
+> in `uniform_int_distribution` at ~76.8 s under `MTL_CAPTURE_ENABLED=1` — the Metal
+> capture layer genuinely interferes with this recomp environment — and `xcearly` really
+> captured boot frames 2–8 before dying at frame 478.
+>
+> The body below is kept for the record only. **Do not cite it as evidence.** A rerun of
+> `RECOMP_GPU_PROFILE` on a live binary is required before any per-pass GPU-cost claim.
+
+
 **Date:** 2026-12-18
 **Worktree head:** `7499cb8` (`port/macos-arm64`)
 **Host:** macOS 27, Apple M2 Pro, MoltenVK 1.4.2

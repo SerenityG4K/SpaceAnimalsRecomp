@@ -107,9 +107,14 @@ almost exactly. Total frame passes would fall 456 → ~185.
 
 A secondary observation for the cost model: each pass end currently also emits the
 end-of-pass barrier set (1 memory barrier + up to 9 image barriers, `vk_render.cpp:3511+`)
-and each reopen the GENERAL→optimal layout transitions plus a tile reload of a
-4096×4096 D16 target — consistent with the ≈54 µs/pass cost implied by the probe's
-14.65 ms / 272 passes.
+and each reopen pays a tile reload of a
+4096×4096 D16 target. Corrected 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §5): the
+original text here attributed part of the cost to "GENERAL→optimal layout transitions" —
+that is false under defaults, because `optimal_layouts = false` in `settings.h`, so render
+targets stay in `VK_IMAGE_LAYOUT_GENERAL` throughout (GENERAL→GENERAL, no transition cost).
+The ≈54 µs/pass cost implied by the probe's
+14.65 ms / 272 passes is therefore attributable to the end-of-pass barrier set itself plus
+the TBDR tile store/reload round trip on the 4096×4096 D16 target, not to layout transitions.
 
 ## Verdict
 

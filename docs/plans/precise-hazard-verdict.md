@@ -14,13 +14,19 @@ fragmentation class in the canonical heavy scene, for depth-only **and** color p
 - precise: **40 passes/frame**, **9.5894 ms gpu_ms** median;
 - delta: **−419 passes/frame (−91.3 %)**, **−24.3226 ms gpu_ms (−71.7 %)**;
 - `submit_call_ms` falls from **30.6453 ms to 0.9135 ms**; `interval_ms` falls from
-  **34.0804 ms to 16.6672 ms**, i.e. the heavy scene reaches the 60 Hz presentation floor.
+  **34.0804 ms to 16.6672 ms**, i.e. the canon heavy gameplay scene reaches the 60 Hz
+  presentation floor. This floor result is scoped to canon heavy gameplay only: the intro
+  cutscene inside the same run still medians 25.82 ms interval / 26.05 ms gpu (see
+  residual-risk item 6, corrected 2026-12-19).
 
 The 40-pass floor is explained exactly by the frame structure: the diagnostic control run had
 418 `why=2` phantom-hazard pass endings per heavy frame (272 depth-only + 146 color), while
-the precise PASSLOG run had zero `why=2` endings and retained the 7 game-barrier (`why=3`)
-passes. The remaining ~33 passes in the frame-level counter are outside that draw-path PASSLOG
-population. This is the complete consolidation predicted by the fragmentation analysis.
+the precise PASSLOG run had zero `why=2` endings and retained 38 game-barrier (`why=3`)
+passes per frame — of which only 7 are depth-bearing draw-path passes, the other 31 being
+trivial color-only `depth==0` passes (mostly one draw each; corrected 2026-12-19, see the
+PASSLOG section). The remaining ~2 passes in the frame-level counter are outside that
+draw-path PASSLOG population. This is the complete consolidation predicted by the
+fragmentation analysis.
 
 Compared with the prior blunt depth-only experiment (`RECOMP_PASS_MERGE`, gpu_ms 17.5033,
 184 passes), the precise depth+color rule is another **−7.9139 ms gpu_ms** and **−144 passes**.
@@ -53,8 +59,9 @@ The scanner records `(constant bank, byte offset)` pairs for the handle table en
 by texture accesses. It intentionally does **not** try to prove the final texture object id; the
 hazard being decided is positional: which NVN binding-table slots the vertex shader can consume.
 
-The runtime then cross-checks the scanner result against the independent `.meta texh` line and
-maps bank-2 offsets onto binding slots:
+The runtime then cross-checks the scanner result against the `.meta texh` line (not independent —
+both are emitted in the same `glsl.py` code path; corrected 2026-12-19, see residual-risk item 4)
+and maps bank-2 offsets onto binding slots:
 
 | table | bank-2 byte offset | runtime slots |
 |---|---|---|
@@ -128,7 +135,12 @@ programs seen in the hazard window have exactly the masks implied by their texh 
 and `e798be0a9c6de534` `tmask=0x1` (slot 0).
 
 Only vertex precision matters for this hazard because the guarded dependency is the vertex-shader
-RAW hazard. Fragment/compute scanning remains irrelevant to the correctness decision.
+RAW hazard. Corrected 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §5): the original second
+sentence here — "Fragment/compute scanning remains irrelevant to the correctness decision" — was
+an overclaim and is withdrawn. Merging packs up to 173 draws into single color passes without any
+fragment-shader audit of in-pass RT reads, and the NVN explicit-barrier expectation was never
+verified; see residual-risk item 5. Compute remains outside this hazard class, but fragment
+scanning is an open exposure, not an irrelevance.
 
 This audit is also the bridge between measurement binaries: the hardening commit changed no
 classification on any cached vertex module, so PASSLOG/tamper evidence gathered before that
@@ -161,6 +173,14 @@ appropriate control: the hardening only affects scanner classification, the scan
 when the precise env is set, and the tamper branch is inert when both precise and tamper envs are
 absent.
 
+Caveat added 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §5): appropriate or not, this is
+still not a same-binary counterbalanced A/B — control and final ran different binary SHAs
+(`ce436db9` vs `4ad8740b`) at different wall-clock cadences, and the capture-side scene
+classifier rejected the precise runs (`scene_match: reject`) because its pass-count heuristic
+misfires when passes drop ~91 %. The directional win is indisputable (the precise arm was
+*heavier* in the aligned heavy prefix yet ~3.7× faster), but exact deltas are confounded by
+cadence drift and binary differences at the ±1–2 ms level.
+
 ## Canon heavy performance, frames 1900-2100 inclusive
 
 201 frames per arm.
@@ -187,14 +207,26 @@ Baseline diagnostic run: `passdiag-20261219T000703Z`, PASSLOG window frames 1995
 (30 consecutive heavy frames). Precise validation run: `ph-precise-passlog-20261219T013511Z`,
 same PASSLOG window.
 
-| PASSLOG median per frame | baseline | precise | delta |
+| PASSLOG median per frame, depth-bearing passes only (FILTERED view — see correction below) | baseline | precise | delta |
 |---|---:|---:|---:|
-| logged draw-path passes | 425 | 7 | −418 |
+| logged depth-bearing draw-path passes | 425 | 7 | −418 |
 | `why=2` total (`need_vs_sync`) | 418 | **0** | **−418** |
 | `why=2`, depth-only (`nrt=0`) | 272 | **0** | **−272** |
 | `why=2`, color (`nrt>0`) | 146 | **0** | **−146** |
 | `why=3`, game NVN barrier | 7 | 7 | 0 |
-| draws represented | 501 | 501 | 0 |
+| draws represented in depth-bearing passes | 501 | 501 | 0 |
+
+**Correction 2026-12-19** (`docs/plans/agy-review-2026-12-19.md` §5): the table above is a
+*filtered* view counting only passes that carry a depth target, and was originally presented
+here without that label as if it were the raw totals — it is not. Raw PASSLOG medians per
+frame over the same window are: total passes **456 → 38** (46/frame in precise f1995–2000,
+which carry an extra `1024×1024` 418-draw pass population), `why=3` **38 → 38**, `why=2`
+418 → 0, draws **577 → 540** (range **534–958** across frames). The filter drops 31
+color-only `depth==0` `why=3` passes per frame in both arms (30 single-draw passes plus one
+small multi-draw color pass, verified in raw logs 2026-12-19); those passes are unchanged by
+the feature and are not part of the phantom-hazard class, so the class arithmetic of the
+central result is unaffected — but `why=3` was never 7 in raw terms, it is 7 only within the
+depth-bearing subset.
 
 This is the central structural result. Every phantom `why=2` pass end disappeared; the real
 game-imposed barriers did not.
@@ -262,8 +294,15 @@ also returned to control-like performance/pass counts (gpu_ms median 34.037, pas
 which independently confirms that the precise mode's performance win comes from suppressing
 those hazard pass ends rather than from skipping draws or disabling work.
 
-What this proves: the real-hazard branch is wired and non-vacuous. What it does not prove: that a
-genuine overlapping game hazard exists in canon. None was observed.
+What this proves — scoped 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §3, §5): only that
+the final `if (phantom)` branch is wired and not dead-code-eliminated. The fault injection is
+nearly circular as a validation of the hazard proof: the tamper overwrites `slot_read = true`
+*after* the mask bit-test, so mask-construction or lookup mutations (swapped `tmask`/`smask`,
+broken `(off − 0x20)/8` or `(off − 0x168)/8` arithmetic, off-by-one shifts, or both masks zero)
+would still pass this arm identically. It also never exercises the `wideopen` conservative
+fallback (`wideopen = 0` across all `vshazsum` frames in every precise run), tests no scanner
+rejection path, and captured zero pixels. "Non-vacuous" therefore means branch liveness only.
+What it does not prove: that a genuine overlapping game hazard exists in canon. None was observed.
 
 ## Capture and stability review
 
@@ -293,8 +332,10 @@ in precise runs.
 
 Proven:
 
-1. The scanner exactly reproduces the independent texture-handle metadata for every cached
+1. The scanner exactly reproduces the `.meta texh` texture-handle metadata for every cached
    vertex shader, with zero unknown/dynamic cases in the population used for this hazard.
+   (Wording corrected 2026-12-19: the metadata is not *independent* — same `glsl.py` emit path,
+   see residual-risk item 4 — so this proves scanner/glsl.py agreement, not toolchain correctness.)
 2. All canon-heavy `why=2` pass ends suppressed by precise mode were phantom by static slot
    evidence.
 3. The split path is still live when the classifier says “real”, proven by fault injection.
@@ -316,14 +357,33 @@ Not proven / residual risks:
 3. **The proof is ABI-specific.** It relies on the shader-cache compiler's fixed descriptor/bank
    ABI and the established bank-2 layout. New compiler forms are safe only because they become
    wide-open; they will not benefit until the scanner is extended.
-4. **Common-mode scanner/compiler failure cannot be fully excluded.** `.meta texh` is an
-   independent cross-check, but both artifacts originate from the same shader-cache toolchain.
-   The direct SPIR-V scan is the primary evidence; the metadata exactness check is a strong but
-   not logically independent-proof-generating invariant.
-5. **Only the vertex-shader hazard class is covered.** Fragment/compute synchronization and any
-   non-positional texture abuse are outside scope.
-6. **Other scenes are unmeasured.** Canon heavy is the mandated worst known fragmentation case;
-   a different scene could expose wide-open shaders or real hazards and therefore benefit less.
+4. **Common-mode scanner/compiler failure cannot be fully excluded — and `.meta texh` is not
+   independent.** Corrected 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §2 item 7, §5):
+   `texh` is emitted by `glsl.py` in the exact same `emit_tex`/`emit_txd` code path that emits
+   the `cb(...)` constant-bank writes themselves. The exactness check therefore cross-checks
+   the C++ scanner against `glsl.py`, but provides **zero defense against `glsl.py` omitting
+   a handle** (bindless, `ur`, or a miscalculated offset): any such omission is invisible in
+   both artifacts at once. The direct SPIR-V scan is the primary evidence; the metadata
+   exactness check catches C++-scanner divergence only.
+5. **Only the vertex-shader hazard class is covered; fragment shaders are an open, unmeasured
+   exposure.** Corrected 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §2 item 5, §5):
+   merging packs up to **173 draws into a single color pass** (e.g. `seg50878` at f2000,
+   `2193×918 nrt=2`) where the phantom `why=2` splits previously placed full `end_render()`
+   barriers between consecutive draws. No fragment shader in those draws was ever audited
+   for in-pass reads of `rts[]`/`ds` (slots 13/15/s22), and the expectation that NVN content
+   uses explicit barriers for true FS RAW hazards was never verified — no validation-layer
+   run exists. FS auditing is required before enabling by default.
+6. **Cutscene cost is measured and remains high; non-canon scenes are unmeasured.**
+   Corrected 2026-12-19 — the earlier text here ("Other scenes are unmeasured") was false
+   (`docs/plans/agy-review-2026-12-19.md` §4A, §5): inside `ph-final`'s own `trace.csv`,
+   the intro cutscene (frames 1100–1899, `desc_writes` ≥ 1500, n=288) medians are
+   **gpu_ms 26.05 / interval_ms 25.82 / submit_call_ms 23.28 / passes 44**, versus control2
+   cutscene (n=266) **gpu_ms 27.62 / passes 49** (independently re-verified against the raw
+   CSVs 2026-12-19). Pass merging barely touches the cutscene (only ~2 `vshazsum`
+   events/frame), whose 44–47 passes burn ~600 µs/pass — a different, non-pass-count
+   workload. The 60 Hz floor result in the bottom line is therefore strictly scoped to canon
+   heavy gameplay. Non-canon scenes could additionally expose wide-open shaders or real
+   hazards and therefore benefit less.
 
 ## Recommendation
 

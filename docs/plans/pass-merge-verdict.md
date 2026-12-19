@@ -55,8 +55,11 @@ Consistency checks:
   4096×4096 D16 tile plus the end-of-pass barrier drain.
 - The merge saving (−15.48 ms) is *larger* than the ShadowProbe big-depth skip saving
   (−14.65 ms). That ordering is impossible within a single experiment (skipping the work
-  must save at least as much as merging its passes). The two experiments were run
-  days apart with different scene stochasticity and slightly different baselines
+  must save at least as much as merging its passes). Corrected 2026-12-19
+  (`docs/plans/agy-review-2026-12-19.md` §5): the two experiments were run **~35 minutes
+  apart**, not "days apart" as originally written here — `shadowskip-20261218T234437Z`
+  (utc_start 23:44Z) versus `pmmerge2-20261219T001925Z` (utc_start 00:19Z) — with different
+  scene stochasticity and slightly different baselines
   (control 33.86 then vs 32.99 now); treat the cross-experiment comparison as noise-level
   and rely only on the same-day pmctl/pmmerge2 pair above, which is internally consistent.
 - pmmerge2's arm exit was 2 with status ok — the scene classifier's pass-count heuristic
@@ -64,7 +67,14 @@ Consistency checks:
   the shadowskip probe, not a failure of the run.
 - Prior belief "GPU busy is pass-count-independent" is **refuted** by this measurement:
   gpu_ms tracks pass count almost linearly here (~56 µs/pass). The earlier claim was an
-  artifact of comparing runs whose pass counts barely moved.
+  artifact of comparing runs whose pass counts barely moved. Scoped 2026-12-19
+  (`docs/plans/agy-review-2026-12-19.md` §4A, §5): that linearity holds only within the
+  phantom-split heavy `f1900+` scene, where the eliminated passes were self-sustaining
+  `need_vs_sync` barrier+store/load round trips. It is not a general per-pass cost law:
+  the intro cutscene inside the later `ph-final` run burns ~600 µs/pass (44–47 passes at
+  26–30 ms GPU) — a completely different, non-pass-count workload — and within heavy
+  gameplay itself, frames swing 30 ms → 11 ms at the *same* 46–47 pass count. Do not
+  extrapolate µs/pass across scene types.
 
 ## Oracle results
 
@@ -87,8 +97,16 @@ simulation divergence — and the following evidence decides it wholly in favor 
    input-per-frame sequences and the trajectories diverge within seconds. This is the
    documented lane-misuse hazard: lane-a cannot validate any probe that changes frame rate.
 2. **Visual proof.** Golden `swap_2050_before.png` shows the intro dialogue "Welcome to the
-   Arwing's introductory training module"; probe `swap_2050_before.png` shows the *later*
-   scripted beat "TRAINING INITIATED". Both frames are well-formed, correctly shaded,
+   Arwing's introductory training module"; probe `swap_2050_before.png` shows the
+   scripted beat "TRAINING INITIATED". Corrected 2026-12-19
+   (`docs/plans/agy-review-2026-12-19.md` §5): the original text here called "TRAINING
+   INITIATED" the *later* beat — that was backwards. Visual re-verification against
+   `goldenfreeze/oracle/sc/swap_2050_before.png` shows the probe capture lacks the
+   `MISSION 000`/bomb/dialogue elements the golden has: **"TRAINING INITIATED" is the
+   earlier beat, and the probe frame is earlier in the training intro than the golden
+   frame** — exactly what wall-clock quantization predicts, since probe frame 2050 at
+   ~18 ms/frame is only ~37 wall-clock seconds into the run versus ~68 s for the golden
+   at ~33 ms/frame. Both frames are well-formed, correctly shaded,
    artifact-free renderings — different sim states, not broken pixels.
 3. **Structural proof in capture keys.** The probe's s05 target-switch lands at op244 where
    the golden's is op258 — the NVN command stream itself differs, which only the game (not
@@ -96,12 +114,23 @@ simulation divergence — and the following evidence decides it wholly in favor 
    in frame 2051 in the probe vs 2050 in the golden — a one-frame boundary shift.
 4. **Capture-count collapse.** The probe collected only 15 RT captures vs the golden's 63,
    and 51 keys are missing outright: submissions s06-s11 simply do not exist in the probe's
-   frames 2050-2052 because the probe is still in the intro cutscene while the golden is in
-   gameplay. The oracle itself flagged it: "probe rt capture set too small — capture
+   frames 2050-2052 because the probe is still early in the training intro while the golden
+   has progressed further through it. Corrected 2026-12-19
+   (`docs/plans/agy-review-2026-12-19.md` §5): the original text said "the probe is still in
+   the intro cutscene while the golden is in gameplay", which contradicted item 2 — both
+   frames are inside the training intro; the probe is simply at an earlier beat. The oracle
+   itself flagged it: "probe rt capture set too small — capture
    machinery broken?" — no, the scene beat never reached the capture-bearing submissions.
 5. **The single content-failure is the scene-dependent depth prefill**
    (`s04_op3_prof_f54`: mean 5.68, brightness ratio 0.14) — exactly what a camera/scene
-   difference produces. Of the 12 shared keys, 7 compare **byte-exact** and 4 noisy-pass —
+   difference produces. Caveat added 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §5):
+   this dismissal is itself fragile, because the depth comparison is min-max stretched —
+   the PASSING control run `lane-a-004610` had nearly the same shifted depth minimum
+   (`0.010082` vs `pmoracle` `0.009934`, golden `0.000121`). If a shifted min passes in the
+   control, the stretch normalization is too fragile for either the pass or this fail to be
+   strong depth evidence; treat the ratio-0.14 item as oracle noise until a
+   non-min-max-stretched depth oracle exists. Of the 12 shared keys, 7 compare
+   **byte-exact** and 4 noisy-pass —
    including `s04_op3_rt1` (the motion-vector target), which is byte-identical across the
    merger boundary. Where the scenes overlap, pixels match.
 
@@ -143,9 +172,14 @@ Residual risks, honestly stated:
   the pattern is engine-wide; but this is an inference, not a measurement.
 - **Vulkan feedback-loop legality**: a merged pass has the depth image bound as a texture
   (in unread slots) while using it as the depth attachment. Because no shader dynamically
-  reads it, this is not a feedback loop in the Vulkan sense (dynamic usage is what matters);
-  MoltenVK validation is silent and frames render correctly. A validation-enabled run on
-  content beyond the canon window would cheaply strengthen this.
+  reads it, this is not a feedback loop in the Vulkan sense (dynamic usage is what matters).
+  Corrected 2026-12-19 (`docs/plans/agy-review-2026-12-19.md` §4B, §5): the original claim
+  here that "MoltenVK validation is silent" is vacuous and is withdrawn — **zero runs in the
+  entire `work/perf/runs/` directory ever enabled `VK_LAYER_KHRONOS_validation` or
+  `MTL_DEBUG_LAYER=1`**, so there was no validation layer present that could have spoken.
+  Frames do render correctly in the reviewed captures, but validation silence is unmeasured,
+  not evidence. A validation-enabled run on
+  content beyond the canon window remains an open requirement, not a strengthening footnote.
 - If a future/content-specific vertex shader *does* read its own depth target in-pass, the
   merged behavior diverges from the split behavior (in-flight vs ordered depth) — undefined
   by both NVN and Vulkan semantics on tilers, so no correct content can depend on it.
