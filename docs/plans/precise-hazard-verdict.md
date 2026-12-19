@@ -120,6 +120,13 @@ Offline audit of the shipped shader cache after the hardening commit:
 | vertex metadata texture-use / zero-access mismatches | 0 |
 | vertex unknown/dynamic/malformed/mismatch cases | 0 |
 
+The mask audit is non-vacuous in the positive direction as well: all 462 texture-reading vertex
+modules produce a nonzero combined-slot mask (195 read one slot, 168 read two, 51 read three,
+36 read four, 6 read five, 6 read six); none reads a separate-texture slot in this cache. The three
+programs seen in the hazard window have exactly the masks implied by their texh lines:
+`7f3471f3fcda1e01` `tmask=0xf` (combined slots 0-3), `879e09929cbfd9a8` `tmask=0x4` (slot 2),
+and `e798be0a9c6de534` `tmask=0x1` (slot 0).
+
 Only vertex precision matters for this hazard because the guarded dependency is the vertex-shader
 RAW hazard. Fragment/compute scanning remains irrelevant to the correctness decision.
 
