@@ -57,6 +57,7 @@ inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); 
 #include "gfx.h"
 #include "nvn_exec.h"
 #include "vk_render.h"
+#include "spirv_texture_scan.h"
 #ifdef __APPLE__
 #include "spirv_contract.h"
 #endif
@@ -129,6 +130,12 @@ struct FrameWork {
     uint64_t bank_b2_hits = 0, bank_b2_misses = 0, bank_pilot_hits = 0, bank_pilot_misses = 0;
     uint64_t ideal_shader_hits = 0, ideal_shader_misses = 0, ideal_content_hits = 0, ideal_content_misses = 0;
     uint64_t ideal_dyn_hits = 0, ideal_dyn_misses = 0;
+    // dangers VS texture/cible sous RECOMP_PASS_MERGE_PRECISE : événements liés, puis verdict retenu.
+    // depthpass/colorpass classent la passe en cours (nrt==0 ou non), pas le format de la texture.
+    uint64_t vshaz_events = 0, vshaz_real = 0, vshaz_phantom = 0;
+    uint64_t vshaz_real_depthpass = 0, vshaz_real_colorpass = 0;
+    uint64_t vshaz_phantom_depthpass = 0, vshaz_phantom_colorpass = 0;
+    uint64_t vshaz_slotread = 0, vshaz_wideopen = 0;
     // temps par image (ms, P0-T3) : submit_call = dans vkQueueSubmit même (le marqueur de régime,
     // toutes soumissions) ; gpu_wait = attentes du GPU (wait_serial) ; lock/acquire/present_call :
     // chemin de présentation. La traduction/enregistrement n'est pas isolée : elle se déduit par
@@ -257,6 +264,13 @@ struct ShaderMod {
     struct ImgHandle { int bank; uint32_t off; std::string dim; };
     std::vector<ImgHandle> img;                 // poignées d'images lues par le shader
     std::vector<std::pair<int, uint32_t>> texh; // poignées de textures lues en banque constante (banque, déplacement)
+    // RECOMP_PASS_MERGE_PRECISE : empreinte statique des logements de textures réellement lus par un VS.
+    // Les masques sont indexés par logement de liaison NVN ; precise=false impose le comportement conservateur.
+    bool texscan_scanned = false, texscan_precise = false, texscan_meta_match = false;
+    uint32_t texscan_accesses = 0, texscan_unknown = 0;
+    uint32_t texscan_tmask = 0;    // textures combinées, logements 0-31 de la banque 2
+    uint64_t texscan_smask = 0;    // textures séparées, logements 0-63 de la banque 2
+    const char* texscan_reason = nullptr;
     // calcul (section de contrôle) : nombres de tampons uniformes, textures, images, mots de données en
     // ligne (octet 0xa9) et tampons de stockage (octet 0xb2) ; les deux derniers absents des anciens .meta
     // + textures et échantillonneurs séparés (octets 0xb4, 0xb5), entre les textures et les images
@@ -5662,6 +5676,54 @@ void spirv_fp16(std::vector<char>& code) {
     if (insere) code.assign((const char*)out.data(), (const char*)out.data() + out.size() * 4);
 }
 
+// Empreinte statique des textures lues par un shader de sommets (RECOMP_PASS_MERGE_PRECISE).
+// La preuve n'est acceptée que si le scanner SPIR-V et la ligne texh du compilateur disent exactement
+// la même chose ; tout écart, dynamisme ou déplacement hors de la table de liaison rend le shader wide-open.
+void scan_precise_texture_footprint(ShaderMod& sm, const std::vector<char>& code) {
+    static const bool enabled = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
+    if (!enabled || spirv_model(code) != 0) return;   // le danger tranché ici ne concerne que le VS
+    sm.texscan_scanned = true;
+    const auto r = hos::vkr::spvtex::scan_texture_handles(code.data(), code.size());
+    sm.texscan_accesses = r.accesses;
+    sm.texscan_unknown = r.unknown;
+
+    std::set<std::pair<uint32_t, uint32_t>> meta;
+    for (const auto& e : sm.texh) meta.insert({(uint32_t)e.first, e.second});
+    const bool exact = !r.malformed && r.unknown == 0 && r.refs == meta;
+    sm.texscan_meta_match = exact;
+
+    bool mapped = true;
+    for (const auto& bw : r.refs) {
+        const uint32_t bank = bw.first, off = bw.second;
+        bool ok = false;
+        if (bank == 2) {
+            if (off >= 0x20 && off < 0x120 && (off - 0x20) % 8 == 0) {
+                const uint32_t slot = (off - 0x20) / 8;
+                if (slot < 32) {
+                    sm.texscan_tmask |= 1u << slot;
+                    ok = true;
+                }
+            } else if (off >= 0x168 && off < 0x168 + 64 * 8 && (off - 0x168) % 8 == 0) {
+                const uint32_t slot = (off - 0x168) / 8;
+                sm.texscan_smask |= 1ull << slot;
+                ok = true;
+            }
+        }
+        if (!ok) mapped = false;
+    }
+    sm.texscan_precise = exact && mapped;
+    sm.texscan_reason = r.malformed ? (r.reason ? r.reason : "malformed-spirv")
+                      : r.unknown ? (r.reason ? r.reason : "unknown-texture-handle")
+                      : !exact ? "texh-mismatch"
+                      : !mapped ? "handle-outside-texture-table"
+                      : nullptr;
+    if (!sm.texscan_precise) {
+        HLOG("texscan", "prog %s wide-open acc %u unk %u refs %zu meta %zu tmask %x smask %llx why %s",
+             sm.hash.c_str(), sm.texscan_accesses, sm.texscan_unknown, r.refs.size(), meta.size(),
+             sm.texscan_tmask, (unsigned long long)sm.texscan_smask, sm.texscan_reason ? sm.texscan_reason : "?");
+    }
+}
+
 ShaderMod* get_shader(const std::string& hash) {
     auto it = g.shaders.find(hash);
     if (it != g.shaders.end()) return it->second.ok ? &it->second : nullptr;
@@ -5725,6 +5787,7 @@ ShaderMod* get_shader(const std::string& hash) {
                                   v.substr(b + 1)});
             }
     }
+    scan_precise_texture_footprint(sm, code);
     if (!g.quad_control) spirv_sans_quad_control(code);
     {
         static const bool sans_nan = getenv("RECOMP_NAN_MINMAX") != nullptr;   // essai, désactivé par défaut
@@ -9063,13 +9126,37 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             // par OpType::Barrier, qui continue de fermer la passe) et fragmentait la cascade en une passe
             // par dessin (272 fins why=2 pour 282 dessins sur la même cible 4096², image témoin 1995-2024).
             static const bool pass_merge = getenv("RECOMP_PASS_MERGE") != nullptr;
+            // RECOMP_PASS_MERGE_PRECISE=1 (essai, inactif par défaut) : ne supprime une fin why=2 que
+            // lorsque l'empreinte statique du VS prouve qu'aucune lecture possible n'occupe ce logement.
+            // Contrairement à l'essai brutal ci-dessus, la règle vaut donc aussi pour les cibles couleur.
+            static const bool pass_precise = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
             auto note_tex = [&](Image* im, int slot, bool sep) {
                 if (si == 0 && im && im->ever_rt) {
                     any_rt_tex = true;
                     if (im->rt_epoch == g.vs_rt_epoch) {
+                        bool slot_read = false;
+                        if (pass_precise && sm->texscan_precise) {
+                            if (sep) slot_read = slot < 64 && ((sm->texscan_smask >> slot) & 1) != 0;
+                            else slot_read = slot < 32 && ((sm->texscan_tmask >> slot) & 1) != 0;
+                        }
+                        const bool phantom = pass_precise && sm->texscan_precise && !slot_read;
+                        const bool legacy_merge = !pass_precise && pass_merge && nrt == 0 && im == ds;
+                        if (pass_precise) {
+                            g_fw.vshaz_events++;
+                            if (phantom) {
+                                g_fw.vshaz_phantom++;
+                                if (nrt == 0) g_fw.vshaz_phantom_depthpass++; else g_fw.vshaz_phantom_colorpass++;
+                            } else {
+                                g_fw.vshaz_real++;
+                                if (nrt == 0) g_fw.vshaz_real_depthpass++; else g_fw.vshaz_real_colorpass++;
+                                if (!sm->texscan_precise) g_fw.vshaz_wideopen++;
+                                else if (slot_read) g_fw.vshaz_slotread++;
+                            }
+                        }
                         // vshaz (diagnostic, fenêtre RECOMP_PASSLOG) : une ligne par couple (shader, logement)
-                        // dont la liaison déclenche le danger VS — recoupement hors ligne avec l'empreinte
-                        // tex/texh du .meta pour décider si le shader lit vraiment cette texture (vacuité).
+                        // dont la liaison déclenche le danger VS. scan=1 : empreinte exacte ; read=1 : ce
+                        // logement y figure ; act dit si la fin de passe est retenue, fusionnée par preuve,
+                        // ou fusionnée par l'ancien essai brutal depth-only.
                         if (passlog_on()) {
                             static std::set<std::string> vshaz_seen;
                             std::string key = sm->hash + "|" + (sep ? "s" : "t") + std::to_string(slot) + "|" + std::to_string((uintptr_t)im);
@@ -9077,11 +9164,13 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                                 std::string th, tt;
                                 for (auto& e : sm->texh) { char b[32]; snprintf(b, sizeof b, "%d:%x,", e.first, e.second); th += b; }
                                 for (auto& t : sm->tex) tt += t + ",";
-                                HLOG("vshaz", "prog %s slot %s%d imds %d nrt %d tex %s texh %s",
-                                     sm->hash.c_str(), sep ? "s" : "", slot, im == ds ? 1 : 0, nrt, tt.c_str(), th.c_str());
+                                const char* act = phantom ? "phantom" : legacy_merge ? "legacy" : "split";
+                                HLOG("vshaz", "prog %s slot %s%d imds %d nrt %d tex %s texh %s scan %d read %d act %s",
+                                     sm->hash.c_str(), sep ? "s" : "", slot, im == ds ? 1 : 0, nrt, tt.c_str(), th.c_str(),
+                                     sm->texscan_precise ? 1 : 0, slot_read ? 1 : 0, act);
                             }
                         }
-                        if (pass_merge && nrt == 0 && im == ds) return;
+                        if (phantom || legacy_merge) return;
                         need_vs_sync = true;
                     }
                 }
@@ -11333,6 +11422,22 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     // ligne porte les compteurs de CETTE image (la remise à zéro a lieu tout de suite après — le peu
     // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
     g_fw_last = g_fw, g_fw = FrameWork();
+    {
+        static const bool precise_haz = getenv("RECOMP_PASS_MERGE_PRECISE") != nullptr;
+        if (precise_haz && g_fw_last.vshaz_events) {
+            HLOG("vshazsum", "frame %llu events %llu real %llu phantom %llu real_d %llu real_c %llu phantom_d %llu phantom_c %llu slotread %llu wideopen %llu",
+                 (unsigned long long)frame,
+                 (unsigned long long)g_fw_last.vshaz_events,
+                 (unsigned long long)g_fw_last.vshaz_real,
+                 (unsigned long long)g_fw_last.vshaz_phantom,
+                 (unsigned long long)g_fw_last.vshaz_real_depthpass,
+                 (unsigned long long)g_fw_last.vshaz_real_colorpass,
+                 (unsigned long long)g_fw_last.vshaz_phantom_depthpass,
+                 (unsigned long long)g_fw_last.vshaz_phantom_colorpass,
+                 (unsigned long long)g_fw_last.vshaz_slotread,
+                 (unsigned long long)g_fw_last.vshaz_wideopen);
+        }
+    }
     {
         static const bool bank_stats = getenv("RECOMP_BANK_CACHE_STATS") != nullptr;
         if (bank_stats) {
