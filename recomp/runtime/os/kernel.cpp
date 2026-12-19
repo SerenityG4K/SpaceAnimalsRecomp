@@ -675,6 +675,27 @@ void svc_dispatch(CPUState* ctx, uint32_t imm, uint64_t pc) {
             chain += " ← " + symbolize(ra);
             fp = *guest_ptr<const uint64_t>(fp);
         }
+        // Pendant la fenêtre RECOMP_FRAME_TRACE, les primitives de synchronisation sont aussi journalisées
+        // à l'entrée/sortie (même rapides) : les signaux svc 0x1D/0x35 ne dépassent pas le seuil de durée,
+        // mais ce sont eux qui établissent le graphe d'attente. Pour l'arbitre d'adresses, le mot invité
+        // avant/après permet de vérifier le protocole exact de l'SDK.
+        const bool sync_detail = imm == 0x0b || imm == 0x18 || imm == 0x1a || imm == 0x1b ||
+                                 imm == 0x1c || imm == 0x1d || imm == 0x34 || imm == 0x35;
+        const bool arb = imm == 0x34 || imm == 0x35;
+        bool memok = false;
+        uint32_t mem32_before = 0;
+        uint64_t mem64_before = 0;
+        if (arb && mem_valid(a0, (uint32_t)a1 == 3 ? 8 : 4)) {
+            memok = true;
+            mem32_before = atomic_load32(a0);
+            if ((uint32_t)a1 == 3) mem64_before = atomic_load64(a0);
+        }
+        if (sync_detail)
+            HLOG("ftrace", "sync enter thread %llu svc 0x%02x (%llx %llx %llx %llx)%s pc=%s lr=%s%s",
+                 (unsigned long long)current_thread_id(), imm, (unsigned long long)a0, (unsigned long long)a1,
+                 (unsigned long long)a2, (unsigned long long)a3,
+                 memok ? (uint32_t)a1 == 3 ? " mem64" : " mem32" : "", symbolize(pc).c_str(),
+                 symbolize(lr).c_str(), chain.c_str());
         auto t0 = std::chrono::steady_clock::now();
         svc_dispatch_impl(ctx, imm, pc);
         double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -683,6 +704,22 @@ void svc_dispatch(CPUState* ctx, uint32_t imm, uint64_t pc) {
             HLOG("ftrace", "thread %llu svc 0x%02x (%llx %llx %llx %llx) %.2f ms ← %s%s", (unsigned long long)current_thread_id(),
                  imm, (unsigned long long)a0, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3, ms,
                  symbolize(lr).c_str(), chain.c_str());
+        if (sync_detail) {
+            if (memok) {
+                if ((uint32_t)a1 == 3)
+                    HLOG("ftrace", "sync exit thread %llu svc 0x%02x %.2f ms res=%x out1=%llx mem64=%llx->%llx",
+                         (unsigned long long)current_thread_id(), imm, ms, (unsigned int)(uint32_t)ctx->x[0],
+                         (unsigned long long)ctx->x[1], (unsigned long long)mem64_before, (unsigned long long)atomic_load64(a0));
+                else
+                    HLOG("ftrace", "sync exit thread %llu svc 0x%02x %.2f ms res=%x out1=%llx mem32=%x->%x",
+                         (unsigned long long)current_thread_id(), imm, ms, (unsigned int)(uint32_t)ctx->x[0],
+                         (unsigned long long)ctx->x[1], (unsigned int)mem32_before, (unsigned int)atomic_load32(a0));
+            } else {
+                HLOG("ftrace", "sync exit thread %llu svc 0x%02x %.2f ms res=%x out1=%llx",
+                     (unsigned long long)current_thread_id(), imm, ms, (unsigned int)(uint32_t)ctx->x[0],
+                     (unsigned long long)ctx->x[1]);
+            }
+        }
     }
     if (t_cur) t_cur->last_result = (uint32_t)ctx->x[0], t_cur->last_out1 = ctx->x[1];
 }
