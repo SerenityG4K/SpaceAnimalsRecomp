@@ -81,6 +81,7 @@ uint64_t rt_stall_cache_ms();
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <condition_variable>
 #include <deque>
 #include <fstream>
@@ -214,6 +215,11 @@ struct Image {
     VkFormat fmt = VK_FORMAT_UNDEFINED;
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
     uint32_t w = 1, h = 1, layers = 1, levels = 1, nvnfmt = 0, target = 1, depth = 1;   // depth : volumes 3D (promotion)
+    // Dimensions demandées par le jeu quand l'image Vulkan est une version réduite (RECOMP_SHADOW_SCALE).
+    // Hors réduction elles valent w/h ; scale_x/scale_y convertissent les coordonnées invitées en physiques.
+    uint32_t guest_w = 1, guest_h = 1;
+    float scale_x = 1.0f, scale_y = 1.0f;
+    bool shadow_scaled = false;
     uint64_t rt_epoch = 0;   // époque (g.vs_rt_epoch) de la dernière écriture comme cible (revue agy)
     uint64_t att_pass_serial = 0;   // numéro de la passe dynamique où l'image est cible en ce moment (audit FS)
     bool ever_rt = false;
@@ -5050,6 +5056,38 @@ void dbg_tex_dump(uint32_t tid, uint64_t texkey, Image* im) {
     }
 }
 
+// RECOMP_SHADOW_SCALE=0.5/0.25/… : réduction volontaire des grandes textures d'ombre. Les dimensions sont des
+// puissances de deux ≥1024 et les copies d'atlas sont en coordonnées entières ; exiger un multiple de 1/1024
+// conserve cette grille au lieu d'introduire des blits rééchantillonnés. Hors plage ou non numérique : 1.0.
+static float shadow_scale() {
+    static const float v = [] {
+        const char* e = getenv("RECOMP_SHADOW_SCALE");
+        if (!e || !*e) return 1.0f;
+        char* fin = nullptr;
+        const double x = strtod(e, &fin);
+        const double q = x * 1024.0;
+        if (fin == e || *fin || !std::isfinite(x) || x <= 0.0 || x > 1.0 || std::fabs(q - std::round(q)) > 1e-6) {
+            HLOG("vk", "RECOMP_SHADOW_SCALE=%s ignored: use a positive reduction factor ≤1 aligned to 1/1024 (0.5, 0.25, …)", e);
+            return 1.0f;
+        }
+        return (float)x;
+    }();
+    return v;
+}
+
+static bool power_of_two(uint32_t x) { return x && !(x & (x - 1)); }
+
+// Cibles d'ombre pures : D16/D32 sans stencil, 2D, un niveau/une couche, grandes puissances de deux, carrées ou
+// atlas 2:1. La profondeur de scène (format avec stencil, dimensions d'écran non puissances de deux) est exclue.
+static bool shadow_scale_candidate(uint32_t w, uint32_t h, uint32_t levels, uint32_t layers, uint32_t depth,
+                                   uint32_t target, VkFormat fmt, bool packaged) {
+    if (shadow_scale() >= 1.0f || packaged) return false;
+    if (fmt != VK_FORMAT_D16_UNORM && fmt != VK_FORMAT_D32_SFLOAT) return false;
+    if (target != 1 || levels != 1 || layers != 1 || depth != 1) return false;
+    if (w < 1024 || h < 1024 || !power_of_two(w) || !power_of_two(h)) return false;
+    return w == h || w == 2 * h;
+}
+
 Image* get_image(uint64_t texkey) {
     if (!texkey) return nullptr;
     auto it = g.images.find(texkey);
@@ -5079,7 +5117,7 @@ Image* get_image(uint64_t texkey) {
             if (oit == g.images.end()) continue;
             Image& o = oit->second;
             const bool same_shape =
-                o.w == (uint32_t)std::max(1, t.b.w) && o.h == (uint32_t)std::max(1, t.b.h) && o.target == t.b.target;
+                o.guest_w == (uint32_t)std::max(1, t.b.w) && o.guest_h == (uint32_t)std::max(1, t.b.h) && o.target == t.b.target;
             if (!same_shape) continue;
             // Deux textures « packagées » (contenu écrit par le processeur) à la même adresse sont deux contenus
             // successifs : le jeu a déchargé un paquet et chargé le suivant dans la même mémoire. Les partager
@@ -5146,6 +5184,19 @@ Image* get_image(uint64_t texkey) {
     if (t.b.target == 8) im.layers = 6;
     im.depth = is3d ? (uint32_t)std::max(1, t.b.d) : 1u;
     im.levels = std::max(1u, std::min<uint32_t>(t.b.levels, 16));
+    im.guest_w = im.w, im.guest_h = im.h;
+    if (shadow_scale_candidate(im.guest_w, im.guest_h, im.levels, im.layers, im.depth, im.target, fi.vk, im.packaged)) {
+        const float sc = shadow_scale();
+        im.w = std::max(1u, (uint32_t)std::lrint((double)im.guest_w * sc));
+        im.h = std::max(1u, (uint32_t)std::lrint((double)im.guest_h * sc));
+        im.scale_x = (float)im.w / (float)im.guest_w;
+        im.scale_y = (float)im.h / (float)im.guest_h;
+        im.shadow_scaled = true;
+        static std::set<std::array<uint32_t, 3>> shapes;
+        if (shapes.insert({im.guest_w, im.guest_h, im.nvnfmt}).second)
+            HLOG("vk", "RECOMP_SHADOW_SCALE=%g: shadow image %ux%u fmt %u created at %ux%u", (double)sc,
+                 im.guest_w, im.guest_h, im.nvnfmt, im.w, im.h);
+    }
     im.addr = t.addr;
     im.packaged = t.b.packaged;
     im.layout0 = t.b.layout[0];
@@ -8755,7 +8806,7 @@ VkFormat peek_rt_format(uint64_t texkey) {
                 auto oit = g.images.find(bai->second[ci]);
                 if (oit == g.images.end()) continue;
                 const Image& o = oit->second;
-                if (o.w == (uint32_t)std::max(1, t.b.w) && o.h == (uint32_t)std::max(1, t.b.h) &&
+                if (o.guest_w == (uint32_t)std::max(1, t.b.w) && o.guest_h == (uint32_t)std::max(1, t.b.h) &&
                     o.target == t.b.target && !o.packaged && same_layout(o.fmt, nf))
                     return o.fmt;
             }
@@ -9170,6 +9221,30 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     const uint32_t lv0 = rts[0] ? s.rt_level[0] : s.depth_level;
     uint32_t W = rts[0] ? rts[0]->w : (ds ? ds->w : 1), H = rts[0] ? rts[0]->h : (ds ? ds->h : 1);
     W = std::max(1u, W >> lv0), H = std::max(1u, H >> lv0);
+    // Cibles d'ombre réduites : les coordonnées viewport/scissor/copies arrivent dans la grille invitée.
+    // Toutes les cibles réduites d'un dessin partagent normalement le même facteur ; le premier sert de
+    // conversion, et une combinaison mixte est journalisée (elle n'apparaît pas dans les passes d'ombre).
+    float rt_scale = 1.0f;
+    bool rt_scale_found = false, rt_scale_mixed = false;
+    auto note_scale = [&](const Image* im) {
+        if (!im || !im->shadow_scaled) return;
+        if (!rt_scale_found) rt_scale = im->scale_x, rt_scale_found = true;
+        else if (std::fabs(im->scale_x - rt_scale) > 1e-6f || std::fabs(im->scale_y - rt_scale) > 1e-6f)
+            rt_scale_mixed = true;
+    };
+    note_scale(ds);
+    for (int i = 0; i < nrt; i++) note_scale(rts[i]);
+    if (rt_scale_mixed) {
+        static bool dit = false;
+        if (!dit) {
+            HLOG("vk", "RECOMP_SHADOW_SCALE: mixed scaled/unscaled render target scales in one draw; using the first");
+            dit = true;
+        }
+    }
+    float vp_x = (float)s.vp[0] * rt_scale, vp_y = (float)s.vp[1] * rt_scale;
+    float vp_w = (float)s.vp[2] * rt_scale, vp_h = (float)s.vp[3] * rt_scale;
+    if (s.vp[2] <= 0 || s.vp[3] <= 0) vp_w = (float)W, vp_h = (float)H, vp_x = vp_y = 0.0f;
+    auto pix = [](float v) { return (int)std::lrint(v); };
     // RECOMP_PROBE_SKIP_BIGDEPTH=1 (diagnostic différentiel) : saute les dessins profondeur-seule des grandes
     // cibles carrées (cascades 4096²). Les deux dimensions doivent passer le seuil : la prépasse principale
     // 2580×1080 dépasse 2048 en largeur, mais n'est pas une cascade. Interception avant liaison/passe ; les
@@ -9911,7 +9986,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 bi = {g.ring, off, SZ};
                 if (surveille && nvst == 1) watch_ring = off;   // relu après le dessin
             } else if (bank == 0x18) {   // constantes pilote : taille de cible, viewport
-                const int32_t vpl[4] = {(int32_t)s.vp[0], (int32_t)s.vp[1], (int32_t)s.vp[2], (int32_t)s.vp[3]};
+                const int32_t vpl[4] = {pix(vp_x), pix(vp_y), pix(vp_w), pix(vp_h)};
                 const uint32_t wh[2] = {(uint32_t)W, (uint32_t)H};
                 uint64_t h = 14695981039346656037ull;
                 h = fnv1a(wh, sizeof wh, h);
@@ -9928,8 +10003,8 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                     int32_t* i = (int32_t*)f;
                     memset(f, 0, 0x100);
                     f[0] = 1.0f / W, f[1] = 1.0f / H, f[2] = (float)W, f[3] = (float)H;
-                    i[0x50 / 4] = s.vp[0], i[0x54 / 4] = s.vp[1];
-                    i[0x58 / 4] = std::max(0, s.vp[2] - 1), i[0x5c / 4] = std::max(0, s.vp[3] - 1);
+                    i[0x50 / 4] = pix(vp_x), i[0x54 / 4] = pix(vp_y);
+                    i[0x58 / 4] = std::max(0, pix(vp_w) - 1), i[0x5c / 4] = std::max(0, pix(vp_h) - 1);
                     pc.wh[0] = wh[0], pc.wh[1] = wh[1];
                     memcpy(pc.vp, vpl, sizeof vpl);
                     pc.gen = g_banques_gen, pc.off = off;
@@ -9948,11 +10023,37 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                 // les deux densités dans une COPIE du tampon (anneau, sans toucher la mémoire invitée) pour que la
                 // porte P0=((0<[151])||(0<[143]))&&(0==[156]) soit fausse. Le brouillard volumétrique actif n'est pas
                 // affecté (on ne copie que si volumetric_fog est coupé). Voir fox-agy-analysis2.md.
-                if (ubo_ok && nvst == 1 && bank == 6 && !settings().volumetric_fog && u.size >= 0x260) {
+                const bool patch_fog = ubo_ok && nvst == 1 && bank == 6 && !settings().volumetric_fog && u.size >= 0x260;
+                // RECOMP_SHADOW_SCALE : cb1_6[84:87] est la taille de la shadowmap puis son inverse (preuve UBO
+                // cinématique : 8192, 8192, 1/8192, 1/8192). Le moteur calcule les positions PCF en texels avec
+                // ces constantes ; sans correction, réduire la texture durcirait le filtre autant que la grille.
+                // Comme le brouillard ci-dessus, on corrige une copie en anneau, jamais la mémoire invitée. La
+                // forme dimension×inverse est exigée avant retouche : un autre contenu de banque n'est pas deviné.
+                const bool patch_shadow = ubo_ok && nvst == 1 && bank == 6 && shadow_scale() < 1.0f && u.size >= 88 * sizeof(float);
+                if (patch_fog || patch_shadow) {
                     uint64_t off = ring_take(u.size);
                     memcpy(g.ringptr + off, (const void*)GPTR(u.addr), u.size);
-                    memset(g.ringptr + off + 143 * 4, 0, 4);
-                    memset(g.ringptr + off + 151 * 4, 0, 4);
+                    if (patch_fog) {
+                        memset(g.ringptr + off + 143 * 4, 0, 4);
+                        memset(g.ringptr + off + 151 * 4, 0, 4);
+                    }
+                    if (patch_shadow) {
+                        float* f = (float*)(g.ringptr + off);
+                        auto inverse_pair = [](float dim, float inv) {
+                            return std::isfinite(dim) && std::isfinite(inv) && dim > 0.0f && inv > 0.0f &&
+                                   std::fabs((double)dim * (double)inv - 1.0) < 1e-3;
+                        };
+                        if (inverse_pair(f[84], f[86]) && inverse_pair(f[85], f[87])) {
+                            const float sc = shadow_scale();
+                            f[84] *= sc, f[85] *= sc;
+                            f[86] /= sc, f[87] /= sc;
+                        } else {
+                            static int nw = 0;
+                            if (nw++ < 4)
+                                HLOG("vk", "RECOMP_SHADOW_SCALE: bank 6 shadow size pair not recognized (%g,%g / %g,%g), constants left unchanged",
+                                     (double)f[84], (double)f[85], (double)f[86], (double)f[87]);
+                        }
+                    }
                     bi = {g.ring, off, u.size};
                 }
                 // Projection (16-31), VP (32-47) et VP précédent (96-111). La taille du descripteur ne
@@ -10151,8 +10252,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     }
     // ---- état dynamique
     VkViewport vp;
-    float vx = (float)s.vp[0], vy = (float)s.vp[1], vw = (float)s.vp[2], vh = (float)s.vp[3];
-    if (vw <= 0 || vh <= 0) vw = (float)W, vh = (float)H, vx = vy = 0;
+    float vx = vp_x, vy = vp_y, vw = vp_w, vh = vp_h;
     // NVN suit glClipControl : en origine haut-gauche, Y normalisé +1 va à la ligne vy (haut), comme en
     // D3D, alors que Vulkan y met -1 → hauteur négative. Établi sur la cinématique : avec une hauteur
     // positive, la scène était rangée à l'envers en mémoire et chaque passe plein écran dont les UV
@@ -10169,8 +10269,10 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     if (!ye.vp_ok || memcmp(&ye.vp, &vp, sizeof vp)) vkCmdSetViewport(g.cb, 0, 1, &vp), ye.vp = vp, ye.vp_ok = true;
     VkRect2D sc;
     if (s.sc[2] > 0 && s.sc[3] > 0) {
-        int sy = nvn::g_origin_upper_left ? s.sc[1] : (int)H - (s.sc[1] + s.sc[3]);
-        sc = {{std::max(0, s.sc[0]), std::max(0, sy)}, {(uint32_t)s.sc[2], (uint32_t)s.sc[3]}};
+        int sy = nvn::g_origin_upper_left ? pix((float)s.sc[1] * rt_scale)
+                                          : (int)H - pix((float)(s.sc[1] + s.sc[3]) * rt_scale);
+        sc = {{std::max(0, pix((float)s.sc[0] * rt_scale)), std::max(0, sy)},
+              {(uint32_t)std::max(1, pix((float)s.sc[2] * rt_scale)), (uint32_t)std::max(1, pix((float)s.sc[3] * rt_scale))}};
     } else {
         sc = {{0, 0}, {W, H}};
     }
@@ -10837,12 +10939,18 @@ static bool copy_region(const Image& im, uint32_t level, uint32_t layer, const i
     *sub = {im.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT ? im.aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT : im.aspect, level,
             arr ? layer + (uint32_t)z : layer, arr ? (uint32_t)d : 1u};
     if (sub->baseArrayLayer + sub->layerCount > im.layers) return false;
-    // région bornée au niveau (une copie hors de l'image fait perdre le périphérique)
+    // région bornée au niveau (une copie hors de l'image fait perdre le périphérique). Pour une image réduite,
+    // la région NVN reste dans la grille invitée : conversion par continuité [x,x+l) → [floor(x s),ceil((x+l) s)),
+    // exacte pour les facteurs alignés sur la grille 1/1024 exigés par RECOMP_SHADOW_SCALE.
     const uint32_t lw = std::max(1u, im.w >> level), lh = std::max(1u, im.h >> level);
-    const uint32_t x = (uint32_t)std::max(0, r[0]), y = (uint32_t)std::max(0, r[1]);
+    const uint32_t gx = (uint32_t)std::max(0, r[0]), gy = (uint32_t)std::max(0, r[1]);
+    const uint32_t x = (uint32_t)std::floor((double)gx * im.scale_x);
+    const uint32_t y = (uint32_t)std::floor((double)gy * im.scale_y);
     if (x >= lw || y >= lh || (!arr && z > 0)) return false;   // volumes 3D : non gérés ici
+    const uint32_t x1 = (uint32_t)std::ceil(((double)gx + (uint32_t)r[3]) * im.scale_x);
+    const uint32_t y1 = (uint32_t)std::ceil(((double)gy + (uint32_t)r[4]) * im.scale_y);
     *off = {(int32_t)x, (int32_t)y, 0};
-    *ext = {std::min((uint32_t)r[3], lw - x), std::min((uint32_t)r[4], lh - y), 1u};
+    *ext = {std::min(std::max(1u, x1 - x), lw - x), std::min(std::max(1u, y1 - y), lh - y), 1u};
     // formats compressés : décalage et étendue en blocs entiers (sauf bord du niveau)
     if (is_compressed(im.fmt) && ((x | y) & 3)) return false;
     return true;
