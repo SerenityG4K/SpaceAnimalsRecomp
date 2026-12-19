@@ -24,6 +24,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <functional>
 #include <thread>
 
 namespace hos {
@@ -61,6 +62,17 @@ std::atomic<uint64_t> g_t_sync{0}, g_t_acq{0}, g_t_busy{0}, g_t_flush{0}, g_n_sy
 inline uint64_t now_us() {
     return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+inline bool trace_on() { return g_svc_timing.load(std::memory_order_relaxed); }
+inline uint64_t trace_tid() {
+    uint64_t id = current_thread_id();
+    if (id) return id;
+    return 0x8000000000000000ull |
+           (uint64_t)(std::hash<std::thread::id>{}(std::this_thread::get_id()) & 0xffffffffu);
+}
+inline const char* item_name(Item::Kind k) {
+    static const char* n[] = {"Cmds", "Present", "Fence", "Wait", "Flush", "PoolReleased", "TextureReleased"};
+    return k >= Item::Cmds && k <= Item::TextureReleased ? n[(int)k] : "?";
 }
 
 // 2 par défaut, sur toutes les plateformes. Les images une sur deux à deux périodes vues à 165 Hz (Meteo) venaient
@@ -122,8 +134,13 @@ void wait_until_tick(uint64_t tick) {
 void signal_done(uint64_t sync, bool force) {
     std::lock_guard<std::mutex> lk(g_sync_lk);
     auto& s = g_syncs[sync];
+    const uint64_t avant_want = s.want, avant_done = s.done;
     if (force) s.done = s.want;
     else if (s.done < s.want) s.done++;
+    if (trace_on())
+        HLOG("gsync", "signal sync %llx force %d want %llu done %llu -> %llu tid %llu",
+             (unsigned long long)sync, force ? 1 : 0, (unsigned long long)avant_want,
+             (unsigned long long)avant_done, (unsigned long long)s.done, (unsigned long long)trace_tid());
     g_sync_cv.notify_all();
 }
 
@@ -246,9 +263,16 @@ void gpu_thread() {
             const size_t done_n = nvn_precompile_batch(ptrs);
             if (done_n > 0) prescanned_until = seqs[std::min(done_n, seqs.size()) - 1];
         }
+        const bool tr_item = trace_on();
+        if (tr_item)
+            HLOG("gpuq", "begin %s seq %llu tid %llu", item_name(it.k), (unsigned long long)it.seq,
+                 (unsigned long long)trace_tid());
         uint64_t t0 = now_us();
         run_item(it);
         const uint64_t dt = now_us() - t0;
+        if (tr_item)
+            HLOG("gpuq", "end %s seq %llu after %.3f ms tid %llu", item_name(it.k),
+                 (unsigned long long)it.seq, dt / 1000.0, (unsigned long long)trace_tid());
         g_t_busy += dt;
         static std::atomic<uint64_t> par_type[7], nb_type[7];   // RECOMP_PERF : temps occupé par type d'élément
         if (it.k >= 0 && it.k < 7) par_type[it.k] += dt, nb_type[it.k]++;
@@ -285,7 +309,13 @@ void push(Item&& it) {
     if (it.k == Item::Present) g_presents++;
     static uint64_t g_next_seq = 1;
     it.seq = g_next_seq++;
+    const Item::Kind kind = it.k;
+    const uint64_t seq = it.seq;
+    const bool tr = trace_on();
     g_q.push_back(std::move(it));
+    if (tr)
+        HLOG("gpuq", "enqueue %s seq %llu qdepth %zu presents %d tid %llu", item_name(kind),
+             (unsigned long long)seq, g_q.size(), g_presents, (unsigned long long)trace_tid());
     g_q_cv.notify_one();
 }
 
@@ -307,12 +337,32 @@ int sync_wait(uint64_t sync, int64_t timeout_ns) {   // NVNsyncWaitResult
     if (ready()) return 0;   // ALREADY_SIGNALED
     if (timeout_ns == 0) return 2;
     uint64_t t0 = now_us();
+    const bool tr = trace_on();
+    if (tr) {
+        auto it = g_syncs.find(sync);
+        const uint64_t want = it == g_syncs.end() ? 0 : it->second.want;
+        const uint64_t done = it == g_syncs.end() ? 0 : it->second.done;
+        HLOG("hwait", "sync_wait enter sync %llx timeout %lld state %llu/%llu tid %llu",
+             (unsigned long long)sync, (long long)timeout_ns, (unsigned long long)done,
+             (unsigned long long)want, (unsigned long long)trace_tid());
+    }
     struct Acc { uint64_t t0; ~Acc() { g_t_sync += now_us() - t0, g_n_sync++; } } acc{t0};
+    int res;
     if (timeout_ns < 0 || (uint64_t)timeout_ns > 3600ull * 1000000000ull) {
         g_sync_cv.wait(lk, ready);
-        return 1;   // CONDITION_SATISFIED
+        res = 1;   // CONDITION_SATISFIED
+    } else {
+        res = g_sync_cv.wait_for(lk, std::chrono::nanoseconds(timeout_ns), ready) ? 1 : 2;
     }
-    return g_sync_cv.wait_for(lk, std::chrono::nanoseconds(timeout_ns), ready) ? 1 : 2;
+    if (tr) {
+        auto it = g_syncs.find(sync);
+        const uint64_t want = it == g_syncs.end() ? 0 : it->second.want;
+        const uint64_t done = it == g_syncs.end() ? 0 : it->second.done;
+        HLOG("hwait", "sync_wait exit sync %llx res %d after %.3f ms state %llu/%llu tid %llu",
+             (unsigned long long)sync, res, (now_us() - t0) / 1000.0, (unsigned long long)done,
+             (unsigned long long)want, (unsigned long long)trace_tid());
+    }
+    return res;
 }
 
 // ---------------------------------------------------------------- file GPU
@@ -369,7 +419,15 @@ void gpu_finish() {
         push(std::move(it));
     }
     std::unique_lock<std::mutex> lk(g_q_lk);
+    const bool tr = trace_on();
+    const uint64_t t0 = tr ? now_us() : 0;
+    if (tr)
+        HLOG("hwait", "gpu_finish wait enter qdepth %zu busy %d tid %llu", g_q.size(), g_busy ? 1 : 0,
+             (unsigned long long)trace_tid());
     g_idle_cv.wait(lk, [] { return g_q.empty() && !g_busy; });
+    if (tr)
+        HLOG("hwait", "gpu_finish wait exit after %.3f ms tid %llu", (now_us() - t0) / 1000.0,
+             (unsigned long long)trace_tid());
 }
 // Pool libéré par le jeu : ses imports Vulkan sont retirés dans l'ordre de la file, après les commandes déjà
 // soumises qui pouvaient encore le lire (vkr::pools_released).
@@ -394,16 +452,34 @@ void gpu_acquire_wait() {
     struct Acc { uint64_t t0; ~Acc() { g_t_acq += now_us() - t0; } } acc{t0};
     for (;;) {
         uint64_t wake = 0;
+        const bool tr = trace_on();
+        uint64_t bloque_ms_x1000 = 0;
         {
             std::unique_lock<std::mutex> lk(g_q_lk);
+            const bool plein = !(g_presents < max_in_flight());
+            const uint64_t t0 = tr && plein ? now_us() : 0;
+            if (tr && plein)
+                HLOG("hwait", "acquire backpressure enter presents %d max %d qdepth %zu busy %d tid %llu",
+                     g_presents, max_in_flight(), g_q.size(), g_busy ? 1 : 0, (unsigned long long)trace_tid());
             g_idle_cv.wait(lk, [] { return g_presents < max_in_flight(); });
+            if (tr && plein)
+                HLOG("hwait", "acquire backpressure exit after %.3f ms tid %llu", (now_us() - t0) / 1000.0,
+                     (unsigned long long)trace_tid());
             if (!vsync) return;
             uint64_t now = rt_cntvct();
             while (!g_disp.empty() && g_disp.front() <= now) g_disp.pop_front();
             if ((int)g_disp.size() + g_presents < max_in_flight()) return;
             wake = g_disp.front();
+            bloque_ms_x1000 = wake > now ? (wake - now) * 1000000 / rt_cntfrq() : 0;
         }
+        if (tr)
+            HLOG("hwait", "acquire vblank enter in %.3f ms disp+presets tid %llu", bloque_ms_x1000 / 1000.0,
+                 (unsigned long long)trace_tid());
+        const uint64_t tv0 = tr ? now_us() : 0;
         wait_until_tick(wake);
+        if (tr)
+            HLOG("hwait", "acquire vblank exit after %.3f ms tid %llu", (now_us() - tv0) / 1000.0,
+                 (unsigned long long)trace_tid());
     }
 }
 

@@ -22,6 +22,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <map>
@@ -33,6 +34,10 @@ namespace hos {
 namespace {
 using namespace nvn;
 
+inline uint64_t htrace_now_us() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 // ================================================================ nn::gs
 void gs_boot(CPUState* ctx) {
@@ -431,9 +436,27 @@ NVN(nvnQueueInitialize) {
 }
 NVN(nvnQueueFinalize) { (void)ctx; }
 NVN(nvnQueueFlush) { (void)ctx; }
-NVN(nvnQueueFinish) { gpu_finish(); }
-NVN(nvnQueueFenceSync) { gpu_fence(A(1)); }   // (queue, sync, condition, flags)
+NVN(nvnQueueFinish) {
+    const bool tr = g_svc_timing.load(std::memory_order_relaxed);
+    const uint64_t t0 = tr ? htrace_now_us() : 0;
+    if (tr)
+        HLOG("hwait", "enter nvnQueueFinish tid %llu lr %s", (unsigned long long)current_thread_id(),
+             symbolize(ctx->x[30]).c_str());
+    gpu_finish();
+    if (tr)
+        HLOG("hwait", "exit nvnQueueFinish tid %llu after %.3f ms", (unsigned long long)current_thread_id(),
+             (htrace_now_us() - t0) / 1000.0);
+}
+NVN(nvnQueueFenceSync) {   // (queue, sync, condition, flags)
+    if (g_svc_timing.load(std::memory_order_relaxed))
+        HLOG("hwait", "nvnQueueFenceSync sync %llx tid %llu lr %s", (unsigned long long)A(1),
+             (unsigned long long)current_thread_id(), symbolize(ctx->x[30]).c_str());
+    gpu_fence(A(1));
+}
 NVN(nvnQueueWaitSync) {                       // (queue, sync)
+    if (g_svc_timing.load(std::memory_order_relaxed))
+        HLOG("hwait", "nvnQueueWaitSync sync %llx tid %llu lr %s", (unsigned long long)A(1),
+             (unsigned long long)current_thread_id(), symbolize(ctx->x[30]).c_str());
     gpu_wait_sync(A(1));
     R(ctx, 1);
 }
@@ -444,7 +467,18 @@ NVN(nvnSyncInitialize) {   // (sync, device)
 }
 NVN(nvnSyncFinalize) { (void)ctx; }
 NVN(nvnSyncSetDebugLabel) { (void)ctx; }
-NVN(nvnSyncWait) { R(ctx, (uint32_t)sync_wait(A(0), (int64_t)A(1))); }   // (sync, délai ns)
+NVN(nvnSyncWait) {   // (sync, délai ns)
+    const bool tr = g_svc_timing.load(std::memory_order_relaxed);
+    const uint64_t t0 = tr ? htrace_now_us() : 0;
+    if (tr)
+        HLOG("hwait", "enter nvnSyncWait sync %llx timeout %lld tid %llu lr %s", (unsigned long long)A(0),
+             (long long)A(1), (unsigned long long)current_thread_id(), symbolize(ctx->x[30]).c_str());
+    const uint32_t r = (uint32_t)sync_wait(A(0), (int64_t)A(1));
+    if (tr)
+        HLOG("hwait", "exit nvnSyncWait sync %llx res %u after %.3f ms tid %llu", (unsigned long long)A(0), r,
+             (htrace_now_us() - t0) / 1000.0, (unsigned long long)current_thread_id());
+    R(ctx, r);
+}
 
 NVN(nvnQueuePresentTexture) {   // (queue, window, index)
     uint64_t f = ++g_frame;
@@ -554,6 +588,10 @@ NVN(nvnMemoryPoolMap) { R(ctx, g_pool[A(0)].storage); }
 // du jeu ; ici les textures sont copiées en mémoire vidéo : celles que la plage touche sont revérifiées (vk_render.cpp).
 NVN(nvnMemoryPoolFlushMappedRange) {
     Pool p;
+    if (g_svc_timing.load(std::memory_order_relaxed))
+        HLOG("hwait", "nvnMemoryPoolFlushMappedRange pool %llx off %llx size %llx tid %llu lr %s",
+             (unsigned long long)A(0), (unsigned long long)A(1), (unsigned long long)A(2),
+             (unsigned long long)current_thread_id(), symbolize(ctx->x[30]).c_str());
     if (g_pool.find(A(0), &p) && p.storage && A(2)) vkr::pool_flushed(p.storage + A(1), A(2));
 }
 NVN(nvnMemoryPoolInvalidateMappedRange) { (void)ctx; }
@@ -717,12 +755,22 @@ NVN(nvnWindowInitialize) {   // (window, builder)
 NVN(nvnWindowFinalize) { g_win.erase(A(0)); }
 NVN(nvnWindowSetDebugLabel) { (void)ctx; }
 NVN(nvnWindowAcquireTexture) {   // (window, sync, int* index) → NVN_WINDOW_ACQUIRE_TEXTURE_RESULT_SUCCESS
+    const bool tr = g_svc_timing.load(std::memory_order_relaxed);
+    const uint64_t t0 = tr ? htrace_now_us() : 0;
+    if (tr)
+        HLOG("hwait", "enter nvnWindowAcquireTexture window %llx sync %llx tid %llu lr %s",
+             (unsigned long long)A(0), (unsigned long long)A(1), (unsigned long long)current_thread_id(),
+             symbolize(ctx->x[30]).c_str());
     gpu_acquire_wait();             // au plus N présentations en file
     if (A(1)) sync_signal_now(A(1));
     Win& w = g_win[A(0)];
     int n = w.active > 0 ? w.active : 1;
     if (A(2)) *P<int32_t>(A(2)) = w.next;
     w.next = (w.next + 1) % n;
+    if (tr)
+        HLOG("hwait", "exit nvnWindowAcquireTexture window %llx index %d after %.3f ms tid %llu",
+             (unsigned long long)A(0), n ? (w.next - 1 + n) % n : -1,
+             (htrace_now_us() - t0) / 1000.0, (unsigned long long)current_thread_id());
     R(ctx, 0);
 }
 NVN(nvnWindowGetNumTextures) { R(ctx, (uint32_t)g_win[A(0)].tex.size()); }

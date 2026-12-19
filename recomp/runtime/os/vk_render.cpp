@@ -10909,19 +10909,29 @@ void completion_thread() {
         uint64_t done = gpu_done_serial();
         if ((r != VK_SUCCESS && r != VK_TIMEOUT) || g.lost) done = ~0ull;   // périphérique perdu : tout libérer
         std::vector<std::function<void()>> run;
+        uint64_t premiere = 0, derniere = 0;
         {
             std::lock_guard<std::mutex> lk(g_cq_lk);
             while (!g_cq.empty() && g_cq.front().first <= done) {
+                if (!premiere) premiere = g_cq.front().first;
+                derniere = g_cq.front().first;
                 run.push_back(std::move(g_cq.front().second));
                 g_cq.pop_front();
             }
         }
+        if (!run.empty() && g_svc_timing.load(std::memory_order_relaxed))
+            HLOG("gsync", "completion serial %llu: running %zu callback(s), serials %llu..%llu",
+                 (unsigned long long)done, run.size(), (unsigned long long)premiere,
+                 (unsigned long long)derniere);
         for (auto& f : run) f();
     }
 }
 }  // namespace
 void when_done(uint64_t serial, std::function<void()> fn) {
-    if (!serial || !g.ok || g.lost || gpu_done_serial() >= serial) {
+    const bool deja = !serial || !g.ok || g.lost || gpu_done_serial() >= serial;
+    if (g_svc_timing.load(std::memory_order_relaxed))
+        HLOG("gsync", "when_done serial %llu: %s", (unsigned long long)serial, deja ? "already complete" : "queued");
+    if (deja) {
         fn();
         return;
     }

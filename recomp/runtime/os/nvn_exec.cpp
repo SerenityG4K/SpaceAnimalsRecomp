@@ -570,6 +570,9 @@ void nvn_execute(const std::vector<Op>& ops) {
             const uint64_t v = vkr::flush_async();
             if (a[0]) {
                 const uint64_t sy = a[0];
+                if (g_svc_timing.load(std::memory_order_relaxed))
+                    HLOG("gsync", "embedded FenceSync sync %llx flush serial %llu", (unsigned long long)sy,
+                         (unsigned long long)v);
                 vkr::when_done(v, [sy] { sync_fence_executed(sy); });
             }
             break;

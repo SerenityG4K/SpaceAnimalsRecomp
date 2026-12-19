@@ -16,6 +16,7 @@
 #include "plat_linux.h"
 #endif
 
+#include <chrono>
 #include <cmath>
 #include <deque>
 #include <set>
@@ -55,6 +56,11 @@ std::string sha1_16(const uint8_t* d, size_t n) {
 }
 
 namespace {
+
+inline uint64_t cmdtrace_now_us() {
+    return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
+}
 
 template <class T>
 T& at(uint64_t a, size_t off) { return *P<T>(a + off); }
@@ -460,6 +466,11 @@ NVN(nvnCommandBufferEndRecording) {
     c.ops.reset();
     g_rec_gen.fetch_add(1, std::memory_order_release);
     uint64_t h = g_next_handle++;
+    const bool tr = g_svc_timing.load(std::memory_order_relaxed);
+    if (tr)
+        HLOG("hwait", "end recording cmd %llx handle %llx ops %zu tid %llu lr %s", (unsigned long long)A(0),
+             (unsigned long long)h, ops->size(), (unsigned long long)current_thread_id(),
+             symbolize(ctx->x[30]).c_str());
     std::lock_guard<std::mutex> lk(g_handles_lk);
     g_handles[h] = ops;
     g_handle_order.push_back(h);
@@ -628,8 +639,18 @@ NVN(nvnCommandBufferUpdateUniformBuffer) {   // (addr, size, offset, dataSize, d
 }
 // synchronisation
 NVN(nvnCommandBufferBarrier) { push(ctx, OpType::Barrier); }
-NVN(nvnCommandBufferFenceSync) { push(ctx, OpType::FenceSync); }
-NVN(nvnCommandBufferWaitSync) { push(ctx, OpType::WaitSync); }
+NVN(nvnCommandBufferFenceSync) {
+    push(ctx, OpType::FenceSync);
+    if (g_svc_timing.load(std::memory_order_relaxed))
+        HLOG("hwait", "record FenceSync sync %llx tid %llu lr %s", (unsigned long long)A(1),
+             (unsigned long long)current_thread_id(), symbolize(ctx->x[30]).c_str());
+}
+NVN(nvnCommandBufferWaitSync) {
+    push(ctx, OpType::WaitSync);
+    if (g_svc_timing.load(std::memory_order_relaxed))
+        HLOG("hwait", "record WaitSync sync %llx tid %llu lr %s", (unsigned long long)A(1),
+             (unsigned long long)current_thread_id(), symbolize(ctx->x[30]).c_str());
+}
 NVN(nvnCommandBufferReportCounter) { push(ctx, OpType::ReportCounter); }           // (type, addr)
 NVN(nvnCommandBufferReportValue) { push(ctx, OpType::ReportValue); }
 NVN(nvnCommandBufferSetRenderEnable) { push(ctx, OpType::RenderEnable); }
@@ -825,7 +846,25 @@ NVN(nvnQueueSubmitCommands) {   // (queue, count, const NVNcommandHandle*)
             if (it != g_handles.end()) lists.push_back(it->second);
         }
     }
+    size_t nops = 0, nfence = 0, nwait = 0;
+    for (auto& l : lists)
+        if (l) {
+            nops += l->size();
+            for (const Op& o : *l) {
+                nfence += o.t == OpType::FenceSync;
+                nwait += o.t == OpType::WaitSync;
+            }
+        }
+    const bool tr = g_svc_timing.load(std::memory_order_relaxed);
+    const uint64_t t0 = tr ? cmdtrace_now_us() : 0;
+    if (tr)
+        HLOG("hwait", "enter nvnQueueSubmitCommands count %d resolved %zu ops %zu fences %zu waits %zu tid %llu lr %s",
+             n, lists.size(), nops, nfence, nwait, (unsigned long long)current_thread_id(),
+             symbolize(ctx->x[30]).c_str());
     for (auto& l : lists) gpu_submit(l);   // exécution asynchrone (thread GPU, nvn_gpu.cpp)
+    if (tr)
+        HLOG("hwait", "exit nvnQueueSubmitCommands after %.3f ms tid %llu",
+             (cmdtrace_now_us() - t0) / 1000.0, (unsigned long long)current_thread_id());
 }
 
 }  // namespace
