@@ -3902,7 +3902,18 @@ inline void gob_vers_lignes(const RegionBL& R, const uint8_t* q, uint32_t x, uin
             const uint8x16_t a1 = vld1q_u8(s + 64);
             const uint8x16_t b0 = vld1q_u8(s + 256);
             const uint8x16_t b1 = vld1q_u8(s + 320);
-            static const bool stnp_on = getenv("RECOMP_DESWIZZLE_STNP") != nullptr;   // essai non temporel (revue agy : à comparer, peut être neutre/négatif)
+            // Écritures non temporelles : mesuré sur les textures réelles du changement de scène (148 Mo, M2 Pro),
+            // 2,0 à 2,7 fois plus rapide que vst1q à 6 fils, et davantage en lot agrégé — la destination part au GPU,
+            // la lecture pour possession de chaque ligne de cache n'a aucun intérêt. macOS : activé par défaut ;
+            // RECOMP_DESWIZZLE_STNP=0 revient à vst1q. Autres plateformes : ancien comportement (la variable active).
+            static const bool stnp_on = [] {
+                const char* e = getenv("RECOMP_DESWIZZLE_STNP");
+#ifdef __APPLE__
+                return !e || *e != '0';
+#else
+                return e != nullptr;
+#endif
+            }();
             if (nt && stnp_on) {
                 asm volatile("stnp %q0, %q1, [%4]\n\t" "stnp %q2, %q3, [%4, #32]"
                              :: "w"(a0), "w"(a1), "w"(b0), "w"(b1), "r"(d) : "memory");
