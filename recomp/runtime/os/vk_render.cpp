@@ -155,6 +155,10 @@ struct FrameWork {
     uint64_t tex_up_le1mb_bytes = 0, tex_up_1_4mb_bytes = 0, tex_up_gt4mb_bytes = 0, tex_up_max_bytes = 0;
     uint64_t tex_image_creates = 0, tex_image_create_ns = 0, tex_image_inits = 0, tex_image_init_ns = 0;
     uint64_t pso_compiles = 0, pso_compile_ns = 0;
+    // Pré-balayage/compilation parallèle des pipelines avant le premier lot de dessins (hors chrono run_item),
+    // puis décomposition par image des étapes de draw déjà mesurées en cumul de 120 images sous RECOMP_PERF.
+    uint64_t pso_pre_ns = 0, pso_pre_jobs = 0, pso_pre_calls = 0, pso_pre_scanned = 0;
+    uint64_t draw_phase_ns[6] = {};
 };
 FrameWork g_fw, g_fw_last;
 
@@ -7445,7 +7449,10 @@ struct DrawTimer {
     void mark() {
         if (!actif()) return;
         auto n = std::chrono::steady_clock::now();
-        g_dt[k++] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(n - t).count();
+        const uint64_t d = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(n - t).count();
+        g_dt[k] += d;
+        g_fw.draw_phase_ns[k] += d;   // même mesure, ventilation par image pour RECOMP_FRAME_CSV
+        k++;
         t = n;
     }
 };
@@ -9122,6 +9129,10 @@ void replay_pso_manifest() {
 
 size_t precompile_ops(const std::vector<const std::vector<nvn::Op>*>& batches, PsoState s) {
     if (batches.empty()) return 0;
+    struct MesurePre {
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~MesurePre() { g_fw.pso_pre_ns += hz_ns(t0); }   // attente du verrou, balayage et compilation : tout est hors run_item
+    } mesure_pre;
     std::lock_guard<std::mutex> lk(g_vk_lk);
     ensure_init();
     if (!g.ok) return 0;
@@ -9242,6 +9253,9 @@ size_t precompile_ops(const std::vector<const std::vector<nvn::Op>*>& batches, P
         if (stop_batch) break;
     }
 
+    g_fw.pso_pre_calls++;
+    g_fw.pso_pre_jobs += jobs.size();
+    g_fw.pso_pre_scanned += scanned;
     if (jobs.size() < 2) return scanned;   // un seul pipeline manquant : draw_verrouille s'en charge sans surcoût thread
 
     const auto t0 = std::chrono::steady_clock::now();
@@ -11992,7 +12006,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         static FILE* fcsv = nullptr;
         static bool csv_init = false;
         static std::chrono::steady_clock::time_point prev_pr;
-        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms,tex_uploads,tex_upload_bytes,tex_upload_ms,pso_compiles,pso_compile_ms,tex_up_valid_ms,tex_up_restore_ms,tex_up_eparse_ms,tex_up_source_ms,tex_up_staging_ms,tex_up_desw_ms,tex_up_copy_ms,tex_up_hashbook_ms,tex_up_release_ms,tex_up_serial_batches,tex_up_parallel_batches,tex_up_jobs,tex_up_serial_bytes,tex_up_parallel_bytes,tex_up_work_ms,tex_up_capacity_ms,tex_up_peak_threads,tex_up_le1mb,tex_up_1_4mb,tex_up_gt4mb,tex_up_le1mb_bytes,tex_up_1_4mb_bytes,tex_up_gt4mb_bytes,tex_up_max_bytes,tex_img_creates,tex_img_create_ms,tex_img_inits,tex_img_init_ms\n"); }
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms,tex_uploads,tex_upload_bytes,tex_upload_ms,pso_compiles,pso_compile_ms,tex_up_valid_ms,tex_up_restore_ms,tex_up_eparse_ms,tex_up_source_ms,tex_up_staging_ms,tex_up_desw_ms,tex_up_copy_ms,tex_up_hashbook_ms,tex_up_release_ms,tex_up_serial_batches,tex_up_parallel_batches,tex_up_jobs,tex_up_serial_bytes,tex_up_parallel_bytes,tex_up_work_ms,tex_up_capacity_ms,tex_up_peak_threads,tex_up_le1mb,tex_up_1_4mb,tex_up_gt4mb,tex_up_le1mb_bytes,tex_up_1_4mb_bytes,tex_up_gt4mb_bytes,tex_up_max_bytes,tex_img_creates,tex_img_create_ms,tex_img_inits,tex_img_init_ms,pso_pre_ms,pso_pre_jobs,pso_pre_calls,pso_pre_scanned,draw_prog_ms,draw_tex_ms,draw_pass_ms,draw_pipeline_ms,draw_desc_ms,draw_end_ms\n"); }
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
             fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%.4f,%llu,%.4f", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
@@ -12003,7 +12017,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
                     g_fw_last.submit_call_ms, g_fw_last.acquire_ms, g_fw_last.present_call_ms, g_fw_last.gpu_wait_ms, g_fw_last.lock_ms,
                     (unsigned long long)g_fw_last.tex_uploads, (unsigned long long)g_fw_last.tex_upload_bytes,
                     g_fw_last.tex_upload_ns / 1e6, (unsigned long long)g_fw_last.pso_compiles, g_fw_last.pso_compile_ns / 1e6);
-            fprintf(fcsv, ",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%llu,%.4f\n",
+            fprintf(fcsv, ",%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%llu,%.4f,%.4f,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f\n",
                     g_fw_last.tex_up_valid_ns / 1e6, g_fw_last.tex_up_restore_ns / 1e6, g_fw_last.tex_up_eparse_ns / 1e6,
                     g_fw_last.tex_up_source_ns / 1e6, g_fw_last.tex_up_staging_ns / 1e6, g_fw_last.tex_up_desw_ns / 1e6,
                     g_fw_last.tex_up_copy_ns / 1e6, g_fw_last.tex_up_hashbook_ns / 1e6, g_fw_last.tex_up_release_ns / 1e6,
@@ -12016,7 +12030,12 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
                     (unsigned long long)g_fw_last.tex_up_1_4mb_bytes, (unsigned long long)g_fw_last.tex_up_gt4mb_bytes,
                     (unsigned long long)g_fw_last.tex_up_max_bytes, (unsigned long long)g_fw_last.tex_image_creates,
                     g_fw_last.tex_image_create_ns / 1e6, (unsigned long long)g_fw_last.tex_image_inits,
-                    g_fw_last.tex_image_init_ns / 1e6);
+                    g_fw_last.tex_image_init_ns / 1e6, g_fw_last.pso_pre_ns / 1e6,
+                    (unsigned long long)g_fw_last.pso_pre_jobs, (unsigned long long)g_fw_last.pso_pre_calls,
+                    (unsigned long long)g_fw_last.pso_pre_scanned, g_fw_last.draw_phase_ns[0] / 1e6,
+                    g_fw_last.draw_phase_ns[1] / 1e6, g_fw_last.draw_phase_ns[2] / 1e6,
+                    g_fw_last.draw_phase_ns[3] / 1e6, g_fw_last.draw_phase_ns[4] / 1e6,
+                    g_fw_last.draw_phase_ns[5] / 1e6);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
