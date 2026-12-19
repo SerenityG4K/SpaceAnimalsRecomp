@@ -7,6 +7,7 @@
 #include "hos.h"
 #include "settings.h"
 #include "vk_render.h"
+#include "nvn.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -17,6 +18,20 @@
 #else
 #include "plat_linux.h"
 #include <dlfcn.h>
+#if defined(__APPLE__)
+#include <mach/mach_init.h>
+#include <mach/mach_port.h>
+#include <mach/vm_map.h>
+#include <mach/task.h>
+#include <mach/thread_act.h>
+#include <mach/thread_status.h>
+#if defined(__aarch64__) || defined(__arm64__)
+#include <mach/arm/thread_status.h>
+#elif defined(__x86_64__)
+#include <mach/x86/thread_status.h>
+#endif
+#include <pthread.h>
+#endif
 #include <execinfo.h>
 #include <signal.h>
 #if defined(__x86_64__) || defined(__i386__)
@@ -382,24 +397,76 @@ void dump_host_thread(void*, uint64_t id) {
 #endif
 
 
-// --profile T : profil par échantillonnage (1 ms) de tous les threads invités pendant 10 s à
-// partir de T secondes. Chaque échantillon est rangé dans la fonction invitée recompilée qui
-// s'exécute, ou dans « runtime » / « système » (DLL Windows : attentes, synchronisation).
-void run_profile(double start, double dur) {
+// --profile T : profil par échantillonnage de tous les threads pendant 10 s à partir de T secondes.
+// Chaque échantillon est rangé dans la fonction invitée recompilée qui s'exécute, ou dans « runtime » /
+// « système ». Sur macOS, task_threads inclut aussi le fil graphique hôte (nvn_gpu.cpp) : sans lui, un
+// blocage de l'exécuteur et un producteur invité vide sont indistinguables. RECOMP_HITCH_PROFILE utilise
+// le même échantillonneur, déclenché par numéro d'image.
+void run_profile(double start, double dur, int period_ms = 1) {
     std::this_thread::sleep_for(std::chrono::duration<double>(start));
-#ifndef _WIN32
+#if !defined(_WIN32) && !defined(__APPLE__)
     (void)dur;
+    (void)period_ms;
     HLOG("prof", "profile: not available on Linux (use perf)");
     return;
 #else
-    HLOG("prof", "profile: %.0f s of sampling", dur);
+    period_ms = std::max(1, period_ms);
+    HLOG("prof", "profile: %.2f s of sampling every %d ms", dur, period_ms);
     std::map<uint64_t, std::map<uint64_t, uint64_t>> per;   // thread → clé → n
     std::map<uint64_t, uint64_t> rt_rips;                    // RIP du runtime → n
-    HMODULE self = GetModuleHandleW(nullptr);
+    std::map<uint64_t, std::string> noms_threads;
     const uint64_t K_SYS = 1, K_RT = 2;
+#ifdef _WIN32
+    HMODULE self = GetModuleHandleW(nullptr);
+#else
+    const void* selfbase = nullptr;
+    Dl_info selfdi{};
+    if (dladdr((void*)(uintptr_t)&run_profile, &selfdi)) selfbase = selfdi.dli_fbase;
+    struct FilHote {
+        thread_act_t act = THREAD_NULL;
+        uint64_t id = 0;
+        std::string nom;
+    };
+    std::vector<FilHote> fils;
+    const pthread_t moi = pthread_self();
+    auto vider_fils = [&] {
+        for (auto& f : fils)
+            if (f.act != THREAD_NULL) mach_port_deallocate(mach_task_self(), f.act);
+        fils.clear();
+    };
+    auto rafraichir_fils = [&] {
+        vider_fils();
+        std::map<uint64_t, uint64_t> invite_par_pthread;
+        for (auto& [id, h] : kernel_thread_list()) invite_par_pthread[(uint64_t)(uintptr_t)h] = id;
+        thread_act_array_t liste = nullptr;
+        mach_msg_type_number_t nb = 0;
+        if (task_threads(mach_task_self(), &liste, &nb) != KERN_SUCCESS) return;
+        for (mach_msg_type_number_t i = 0; i < nb; i++) {
+            thread_act_t act = liste[i];
+            pthread_t pt = pthread_from_mach_thread_np(act);
+            if (!pt || pt == moi) {
+                mach_port_deallocate(mach_task_self(), act);
+                continue;
+            }
+            const uint64_t ph = (uint64_t)(uintptr_t)pt;
+            uint64_t id = 0x8000000000000000ull | (ph & 0xffffffffull);
+            auto gi = invite_par_pthread.find(ph);
+            if (gi != invite_par_pthread.end()) id = gi->second;
+            char nm[64] = {};
+            std::string nom;
+            if (pthread_getname_np(pt, nm, sizeof nm) == 0 && nm[0]) nom = nm;
+            fils.push_back({act, id, nom});
+            if (!nom.empty()) noms_threads[id] = nom;
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)liste, nb * sizeof(thread_act_t));
+    };
+    rafraichir_fils();
+    auto prochain_rafr = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+#endif
     auto t_end = std::chrono::steady_clock::now() + std::chrono::duration<double>(dur);
     uint64_t total = 0;
     while (std::chrono::steady_clock::now() < t_end) {
+#ifdef _WIN32
         for (auto& [id, h] : kernel_thread_list()) {
             HANDLE th = (HANDLE)h;
             if (SuspendThread(th) == (DWORD)-1) continue;
@@ -408,33 +475,76 @@ void run_profile(double start, double dur) {
             bool ok = GetThreadContext(th, &c);
             ResumeThread(th);
             if (!ok) continue;
-            uint64_t rip = c.Rip, key;
+            uint64_t rip = c.Rip;
+#else
+        if (std::chrono::steady_clock::now() >= prochain_rafr) {
+            rafraichir_fils();
+            prochain_rafr = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
+        }
+        for (const FilHote& f : fils) {
+            const uint64_t id = f.id;
+            if (thread_suspend(f.act) != KERN_SUCCESS) continue;
+            uint64_t rip = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+            arm_thread_state64_t st{};
+            mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+            const kern_return_t kr = thread_get_state(f.act, ARM_THREAD_STATE64, (thread_state_t)&st, &count);
+            if (kr == KERN_SUCCESS) rip = (uint64_t)__darwin_arm_thread_state64_get_pc(st);
+#elif defined(__x86_64__)
+            x86_thread_state64_t st{};
+            mach_msg_type_number_t count = x86_THREAD_STATE64_COUNT;
+            const kern_return_t kr = thread_get_state(f.act, x86_THREAD_STATE64, (thread_state_t)&st, &count);
+            if (kr == KERN_SUCCESS) rip = st.__rip;
+#else
+            const kern_return_t kr = KERN_FAILURE;
+#endif
+            thread_resume(f.act);
+            if (kr != KERN_SUCCESS || !rip) continue;
+#endif
+            uint64_t key;
             auto it = std::upper_bound(g_host2guest.begin(), g_host2guest.end(), std::make_pair(rip, ~(uint64_t)0));
             if (it != g_host2guest.begin() && rip < g_gen_end && rip - std::prev(it)->first < 0x200000) {
                 key = std::prev(it)->second;
             } else {
+#ifdef _WIN32
                 HMODULE m = nullptr;
                 GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                                    (LPCSTR)rip, &m);
                 key = m == self ? K_RT : K_SYS;
                 if (key == K_RT) rt_rips[rip - (uint64_t)self]++;
+#else
+                Dl_info di{};
+                const bool dans_runtime = selfbase && dladdr((void*)(uintptr_t)rip, &di) && di.dli_fbase == selfbase;
+                key = dans_runtime ? K_RT : K_SYS;
+                if (key == K_RT) rt_rips[rip - (uint64_t)(uintptr_t)selfbase]++;
+#endif
             }
             per[id][key]++;
             total++;
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(period_ms));
     }
+#ifndef _WIN32
+    vider_fils();
+#endif
     auto name = [&](uint64_t k) -> std::string {
-        if (k == K_SYS) return "[system: waits, Windows DLLs]";
-        if (k == K_RT) return "[runtime: dispatch, emulated kernel, HLE]";
+        if (k == K_SYS) return "[system: waits, host libraries]";
+        if (k == K_RT) return "[runtime: dispatch, emulated kernel, HLE, Vulkan]";
         return symbolize(k);
+    };
+    auto nom_thread = [&](uint64_t id) -> std::string {
+        auto it = noms_threads.find(id);
+        std::string r;
+        if (it != noms_threads.end()) r += " '" + it->second + "'";
+        if (id & 0x8000000000000000ull) r += " [host]";
+        return r;
     };
     std::map<uint64_t, uint64_t> glob;
     for (auto& [id, m] : per) {
         uint64_t n = 0, busy = 0;
         for (auto& [k, v] : m) { n += v; if (k != K_SYS) busy += v; glob[k] += v; }
         if (!n) continue;
-        HLOG("prof", "thread %llu: %llu samples, busy %.0f %%", (unsigned long long)id,
+        HLOG("prof", "thread %llu%s: %llu samples, busy %.0f %%", (unsigned long long)id, nom_thread(id).c_str(),
              (unsigned long long)n, 100.0 * busy / n);
         std::vector<std::pair<uint64_t, uint64_t>> v(m.begin(), m.end());
         std::sort(v.begin(), v.end(), [](auto& a, auto& b) { return a.second > b.second; });
@@ -451,6 +561,47 @@ void run_profile(double start, double dur) {
     for (size_t i = 0; i < r.size() && i < 25; i++)
         HLOG("prof", "  runtime image+0x%llx: %llu", (unsigned long long)r[i].first, (unsigned long long)r[i].second);
 #endif
+}
+
+// Trace ciblée de g_gpu_phase pendant le trou : la phase « idle, waiting for graphics commands » est la
+// preuve négative centrale (producteur vide) ; compilation, matérialisation et attentes nommées sont les
+// contre-parties positives (exécuteur bloqué). Les transitions sont plafonnées pour ne pas inonder le journal.
+void run_gpu_phase_watch(double dur) {
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto fin = t0 + std::chrono::duration<double>(dur);
+    const char* derniere = g_gpu_phase.load();
+    auto changement = t0;
+    double prochain_battement = 0.100;
+    int transitions = 0;
+    bool plafond_dit = false;
+    while (std::chrono::steady_clock::now() < fin) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        const auto maintenant = std::chrono::steady_clock::now();
+        const double t = std::chrono::duration<double>(maintenant - t0).count();
+        const char* courante = g_gpu_phase.load();
+        const uint64_t frame = nvn::g_frame.load();
+        if (courante != derniere) {
+            const double dans = std::chrono::duration<double, std::milli>(maintenant - changement).count();
+            if (transitions < 160)
+                HLOG("gpuwatch", "t+%.3f frame %llu: phase '%s' -> '%s' after %.1f ms", t,
+                     (unsigned long long)frame, derniere ? derniere : "(null)", courante ? courante : "(null)", dans);
+            else if (!plafond_dit) {
+                HLOG("gpuwatch", "transition output capped at 160; periodic beats continue");
+                plafond_dit = true;
+            }
+            transitions++;
+            derniere = courante;
+            changement = maintenant;
+        }
+        if (t >= prochain_battement) {
+            HLOG("gpuwatch", "t+%.3f frame %llu: phase '%s'", t, (unsigned long long)frame,
+                 courante ? courante : "(null)");
+            prochain_battement += 0.100;
+        }
+    }
+    const double t = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    HLOG("gpuwatch", "end t+%.3f frame %llu: phase '%s' (%d sampled transitions)", t,
+         (unsigned long long)nvn::g_frame.load(), derniere ? derniere : "(null)", transitions);
 }
 
 // --trace-api : appels de main vers le SDK (via PLT), par thread, premières occurrences
@@ -1047,6 +1198,26 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::duration<double>(dump_after));
             kernel_dump_threads();
         }).detach();
+    if (const char* hp = getenv("RECOMP_HITCH_PROFILE")) {
+        // « image[,durée_ms[,période_ms]] » : au numéro de présentation demandé, échantillonne tous les fils
+        // hôtes/invités et la phase du fil GPU. Le trou de la ligne N se produit avant l'appel de présentation
+        // N : viser N−1 ou N−2 (par exemple 1788 pour la ligne 1790).
+        unsigned long long image = 0;
+        double duree_ms = 2500.0;
+        int periode_ms = 2;
+        if (sscanf(hp, "%llu,%lf,%d", &image, &duree_ms, &periode_ms) >= 1 && image) {
+            std::thread([image, duree_ms, periode_ms] {
+                while (nvn::g_frame.load() < image) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                HLOG("prof", "hitch profile frame trigger %llu reached: sampling %.0f ms every %d ms",
+                     image, duree_ms, periode_ms);
+                const double secondes = duree_ms / 1000.0;
+                std::thread([secondes] { run_gpu_phase_watch(secondes); }).detach();
+                run_profile(0, secondes, periode_ms);
+            }).detach();
+        } else {
+            HLOG("prof", "RECOMP_HITCH_PROFILE ignored (expected frame[,duration_ms[,period_ms]]): %s", hp);
+        }
+    }
     if (profile_at > 0) std::thread([profile_at] { run_profile(profile_at, 10); }).detach();
     run_main_thread(start, 0, mainm ? mainm->base : 0, f2, f3, f4, 0x100000);
     HLOG("main", "end");

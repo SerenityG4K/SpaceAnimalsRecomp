@@ -191,6 +191,7 @@ void nvn_execute(const std::vector<Op>& ops) {
         return p ? std::max(1L, atol(p + 1)) : 1L;
     }();
     std::lock_guard<std::mutex> lk(g_exec_lk);
+    vkr::Phase ph_exec("translating and recording NVN commands");
     GfxState& s = g_st;
     bool log = stats_frame >= 0 && g_frame.load() >= (uint64_t)stats_frame &&
                g_frame.load() < (uint64_t)(stats_frame + stats_count);

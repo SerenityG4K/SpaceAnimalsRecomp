@@ -297,7 +297,26 @@ struct Romfs {
                             const DWORD err = GetLastError();
 #else
                         unsigned long chunk = (unsigned long)std::min<uint64_t>(n - done, 1u << 30), got = 0;
+                        static const double fs_trace_seuil = getenv("RECOMP_FS_TRACE_MS") ? atof(getenv("RECOMP_FS_TRACE_MS")) : -1.0;
+                        const bool fs_trace = fs_trace_seuil >= 0.0;
+                        const auto fs_t0 = fs_trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point();
                         const ssize_t lu = pread(nup, dst + done, chunk, (off_t)(src + done));
+                        if (fs_trace) {
+                            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - fs_t0).count();
+                            thread_local uint64_t cum_n = 0, cum_octets = 0;
+                            thread_local double cum_ms = 0.0;
+                            cum_n++, cum_octets += lu > 0 ? (uint64_t)lu : 0, cum_ms += ms;
+                            if (ms >= fs_trace_seuil)
+                                HLOG("fstrace", "thread %llu: pread %llu bytes at NUP 0x%llx took %.3f ms (%zd read)",
+                                     (unsigned long long)current_thread_id(), (unsigned long long)chunk,
+                                     (unsigned long long)(src + done), ms, lu);
+                            if (cum_ms >= 5.0 || cum_octets >= (32ull << 20)) {
+                                HLOG("fstrace", "thread %llu: cumulative NUP I/O window: %llu reads, %.2f MB, %.3f ms in pread",
+                                     (unsigned long long)current_thread_id(), (unsigned long long)cum_n,
+                                     cum_octets / 1048576.0, cum_ms);
+                                cum_n = 0, cum_octets = 0, cum_ms = 0.0;
+                            }
+                        }
                         if (lu > 0) got = (unsigned long)lu;
                         if (lu <= 0) {
                             const unsigned long err = lu < 0 ? (unsigned long)errno : 0;

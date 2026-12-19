@@ -210,6 +210,7 @@ void run_item(Item& it) {
 void gpu_thread() {
 #ifdef __APPLE__
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);   // même QoS que les ouvriers : pas d'inversion sur les handoffs mutex (revue agy)
+    pthread_setname_np("nvn-gpu");   // visible dans l'échantillonneur RECOMP_HITCH_PROFILE
 #endif
     for (;;) {
         Item it;

@@ -2,12 +2,25 @@
 #pragma once
 #include "nvn_exec.h"
 
+#include <atomic>
 #include <functional>
 #include <string>
 #include <vector>
 
 namespace hos {
+extern std::atomic<const char*> g_gpu_phase;   // diagnostic texte du fil graphique (vk_render.cpp)
 namespace vkr {
+
+// Portée de phase du fil graphique : les courtes sections nommées (compilation, envoi de texture,
+// attentes de présentation) sont échantillonnées par RECOMP_HITCH_PROFILE pour distinguer un producteur
+// invité en attente d'un vrai blocage de l'exécuteur graphique.
+struct Phase {
+    const char* avant;
+    explicit Phase(const char* p) : avant(g_gpu_phase.exchange(p)) {}
+    ~Phase() { g_gpu_phase.store(avant); }
+    Phase(const Phase&) = delete;
+    Phase& operator=(const Phase&) = delete;
+};
 
 struct DrawCall {
     enum Kind { Arrays, Elements, ClearColor, ClearDepth } kind = Arrays;

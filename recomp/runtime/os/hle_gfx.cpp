@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -448,12 +449,23 @@ NVN(nvnSyncWait) { R(ctx, (uint32_t)sync_wait(A(0), (int64_t)A(1))); }   // (syn
 NVN(nvnQueuePresentTexture) {   // (queue, window, index)
     uint64_t f = ++g_frame;
     hid_frame_sample(f);   // mode RECOMP_KEY_SCRIPT_FRAMES : un échantillon Npad par image, sur ce fil
-    {   // diagnostic : RECOMP_FRAME_TRACE=N trace les attentes longues des images N à N+2
-        static const long ft = getenv("RECOMP_FRAME_TRACE") ? atol(getenv("RECOMP_FRAME_TRACE")) : 0;
-        if (ft && (f == (uint64_t)ft || f == (uint64_t)ft + 3)) {
-            g_svc_timing = f == (uint64_t)ft;
+    {   // diagnostic : RECOMP_FRAME_TRACE=N[-M] trace les svc longs pendant la production des images N..M
+        // (N+3 par défaut, comportement historique). La ligne de l'image N mesure la production APRÈS la
+        // présentation de N−1 : pour couvrir le trou de la ligne 1790 il faut donc commencer à 1789 ou avant.
+        static uint64_t ft0 = 0, ft1 = 0;
+        static bool analyse = false;
+        if (!analyse) {
+            analyse = true;
+            if (const char* e = getenv("RECOMP_FRAME_TRACE")) {
+                char* fin = nullptr;
+                ft0 = strtoull(e, &fin, 10);
+                ft1 = fin && *fin == '-' ? strtoull(fin + 1, nullptr, 10) : ft0 + 3;
+                if (ft1 < ft0) ft1 = ft0;
+            }
         }
-        if (ft && f >= (uint64_t)ft && f <= (uint64_t)ft + 3)
+        if (ft0 && f == ft0) g_svc_timing = true;
+        if (ft0 && f == ft1 + 1) g_svc_timing = false;
+        if (ft0 && f >= ft0 && f <= ft1 + 1)
             HLOG("ftrace", "--- presenting frame %llu (thread %llu)", (unsigned long long)f,
                  (unsigned long long)current_thread_id());
     }

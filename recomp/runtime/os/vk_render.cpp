@@ -113,13 +113,6 @@ extern std::atomic<uint64_t> g_campagne_ns;   // début de campagne (svc_fs.cpp)
 std::atomic<const char*> g_gpu_phase{"starting"};
 std::atomic<uint64_t> g_gpu_images{0};
 namespace vkr {
-struct Phase {
-    const char* avant;
-    explicit Phase(const char* p) : avant(g_gpu_phase.exchange(p)) {}
-    ~Phase() { g_gpu_phase.store(avant); }
-    Phase(const Phase&) = delete;
-    Phase& operator=(const Phase&) = delete;
-};
 // Signature de travail de l'image en cours (P0-T2) : compteurs remis à zéro à chaque présentation,
 // l'instantané de l'image présentée est dans g_fw_last (ligne CSV). desc_writes compte les ÉLÉMENTS
 // écrits (le coût), pas les appels ; submits_midframe distingue les soumissions hors présentation.
@@ -146,6 +139,10 @@ struct FrameWork {
     // différence avec l'intervalle (colonne dérivée à l'analyse, honnêtement non mesurée).
     double submit_call_ms = 0, acquire_ms = 0, present_call_ms = 0, gpu_wait_ms = 0, lock_ms = 0;
     uint64_t bar_total = 0, bar_elided = 0;   // barrières du jeu : élidées par continuité de passe (RECOMP_BARRIER_ELIDE)
+    // Attribution directe des à-coups (RECOMP_FRAME_CSV) : le compte brut des copies ne dit ni quelles
+    // textures packagées ont été matérialisées ni combien de pipelines ont compilé pendant cette image.
+    uint64_t tex_uploads = 0, tex_upload_bytes = 0, tex_upload_ns = 0;
+    uint64_t pso_compiles = 0, pso_compile_ns = 0;
 };
 FrameWork g_fw, g_fw_last;
 
@@ -4241,6 +4238,7 @@ struct Ouvriers {
     void boucle() {
 #ifdef __APPLE__
         pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);   // cœurs P pendant les chargements (revue agy, classe C)
+        pthread_setname_np("tex-deswizzle");   // visible dans l'échantillonneur RECOMP_HITCH_PROFILE
 #endif
         uint32_t vu = 0;
         for (;;) {
@@ -4793,6 +4791,7 @@ uint64_t g_up_image = 0, g_up_image_ns = 0;
 
 // Copie le contenu d'une texture packagée (mémoire invitée, block-linear) dans son image Vulkan.
 bool upload_packaged(Image& im) {
+    Phase ph_up("materializing packaged texture data (deswizzle/upload)");
     const auto t_debut = std::chrono::steady_clock::now();
     auto t_pas = t_debut;
     auto pas = [&](int k) {
@@ -4923,6 +4922,9 @@ bool upload_packaged(Image& im) {
     if (g_up_image_ns > g_up_pire) g_up_pire = g_up_image_ns;
     g_up_n++;
     g_up_bytes += src_total;
+    g_fw.tex_uploads++;
+    g_fw.tex_upload_bytes += src_total;
+    g_fw.tex_upload_ns += tot;
     return true;
 }
 
@@ -6490,8 +6492,15 @@ void pcache_save_later() {
 // moteur n'arrête pas le jeu (runtime.cpp, rt_stall_begin ; cumulé depuis l'issue n° 26).
 struct Blocage {
     Phase ph{"the driver is compiling a pipeline or a shader library"};
-    Blocage() { rt_stall_begin(); }
-    ~Blocage() { rt_stall_end(); }
+    std::chrono::steady_clock::time_point t0;
+    Blocage() : t0(std::chrono::steady_clock::now()) { rt_stall_begin(); }
+    ~Blocage() {
+        const uint64_t ns = (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - t0).count();
+        g_fw.pso_compiles++;
+        g_fw.pso_compile_ns += ns;
+        rt_stall_end();
+    }
     Blocage(const Blocage&) = delete;
     Blocage& operator=(const Blocage&) = delete;
 };
@@ -11842,15 +11851,17 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         static FILE* fcsv = nullptr;
         static bool csv_init = false;
         static std::chrono::steady_clock::time_point prev_pr;
-        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms\n"); }
+        if (csv && !csv_init) { csv_init = true; fcsv = fopen(csv, "w"); if (fcsv) fprintf(fcsv, "frame,interval_ms,gpu_ms,gpu_frame,passes,rt_begins,dispatches,copies,submits,submits_midframe,submits_present,desc_allocs,desc_writes,desc_binds,fence_flushes,submit_call_ms,acquire_ms,present_call_ms,gpu_wait_ms,lock_ms,tex_uploads,tex_upload_bytes,tex_upload_ms,pso_compiles,pso_compile_ms\n"); }
         if (fcsv && prev_pr.time_since_epoch().count()) {
             const double iv = std::chrono::duration<double, std::milli>(t_pr - prev_pr).count();
-            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
+            fprintf(fcsv, "%llu,%.4f,%.4f,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.4f,%.4f,%.4f,%.4f,%.4f,%llu,%llu,%.4f,%llu,%.4f\n", (unsigned long long)frame, iv, g_ft_last, (unsigned long long)g_ft_last_frame,
                     (unsigned long long)g_fw_last.passes, (unsigned long long)g_fw_last.rt_begins, (unsigned long long)g_fw_last.dispatches,
                     (unsigned long long)g_fw_last.copies, (unsigned long long)g_fw_last.submits, (unsigned long long)g_fw_last.submits_midframe,
                     (unsigned long long)g_fw_last.submits_present, (unsigned long long)g_fw_last.desc_allocs, (unsigned long long)g_fw_last.desc_writes,
                     (unsigned long long)g_fw_last.desc_binds, (unsigned long long)g_fw_last.fence_flushes,
-                    g_fw_last.submit_call_ms, g_fw_last.acquire_ms, g_fw_last.present_call_ms, g_fw_last.gpu_wait_ms, g_fw_last.lock_ms);
+                    g_fw_last.submit_call_ms, g_fw_last.acquire_ms, g_fw_last.present_call_ms, g_fw_last.gpu_wait_ms, g_fw_last.lock_ms,
+                    (unsigned long long)g_fw_last.tex_uploads, (unsigned long long)g_fw_last.tex_upload_bytes,
+                    g_fw_last.tex_upload_ns / 1e6, (unsigned long long)g_fw_last.pso_compiles, g_fw_last.pso_compile_ns / 1e6);
             fflush(fcsv);   // chaque image : pas de lignes perdues si le processus est tué (SIGTERM)
         }
         if (csv) prev_pr = t_pr;
