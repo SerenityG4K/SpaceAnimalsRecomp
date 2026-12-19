@@ -88,6 +88,54 @@ Add env-gated kernel synchronization tracing around `kernel.cpp` waits/wakes, th
 
 Only after that positive proof should a fix be implemented. Candidate classes are kernel wake correctness, condition-variable/arbitrate semantics, sleep/timer scaling, or a deliberate game pacing wait — not texture upload scheduling and not memcpy acceleration.
 
-## Honest residual
+## Honest residual at that stage (superseded — see final verdict below)
 
 The deterministic half-second hole is **not fixed**. The materialization storm is **not fixed**. The investigation has however falsified the previously plausible CPU decode/copy explanation and narrowed the hole to a starvation/wait problem with strong direct evidence.
+
+---
+
+## Final verdict (2026-12-19) — hole root-caused, fixed, and verified
+
+### Root cause
+
+**Darwin `makecontext` zero-fills the entire fiber stack at creation.** Each recomp fiber carries a 64 MiB stack; on an M2 Pro the measured cost is ≈ 4.2 ms per fiber creation. The cutscene→gameplay transition creates on the order of 100 fibers on the thread that is also supposed to be producing graphics work — ≈ 420 ms of serialized page-touching, which *is* the hole almost to the millisecond (observed holes: 399–705 ms across runs, scaling with fiber count).
+
+The mmap backing the stacks is anonymous and therefore already zero-fill-on-demand: the pre-zeroing is purely parasitic work. Linux `makecontext` does not pre-fault, which is why upstream never saw this.
+
+### Why the wait-graph looked like a lost wakeup
+
+Every detective dead-end is explained by this single cause. Thread 269 was observed waiting infinitely on a futex-like address (`0x…5e0df0`, expected value `0x10001`) for 408.94 ms until worker 263 finally wrote `1` and signalled. The kernel never lost a wakeup — **the workers had not been created yet** because their 64 MiB stacks were being zeroed one fiber at a time. NVN-internal hidden waits, hwait/gpuq/gsync paths: all falsified (zero activity during the hole). Nobody was producing work because the producer threads did not yet exist.
+
+### The fix
+
+Commit `8d87d6d` (`recomp/runtime/os/plat_linux.h`): on Darwin/arm64, initialize the `ucontext` directly instead of calling `makecontext`, reproducing the observed makecontext representation (`pc = 0`, `lr = entry`, `fp = stack top`, `sp = top−0x20` aligned, fiber pointer in `x19`). `RECOMP_SLOW_FIBER_MAKECONTEXT` retains the old path as a comparison fallback. Standalone oracle: 100 fiber creations **418 ms → 0.24 ms**.
+
+### Verification measurements (aligned canon arms)
+
+| run | hole window f1765–1805 | heavy f1900–2100 |
+|---|---|---|
+| pre-fix (earlier arms) | 399–705 ms deterministic hole at f1773/1790 | — |
+| `hitch-fiberfix-20261219T150350Z` | **max interval 20.8 ms — hole gone** | gpu med 8.77 ms, interval med 16.53 ms |
+| `hitch-fiberfix-aligned-20261219T150758Z` | hole proper eliminated; 133.8+167.4 ms at f1775–1776 = **materialization storm residual**, not the hole | gpu med 9.27 ms, interval med 16.60 ms |
+
+No heavy-gameplay regression: the merge default-on win (60 fps floor) is intact.
+
+### Entry-assembly correctness — verified in the shipping binary
+
+The direct-init path passes the fiber pointer in `x19` (Darwin arm64 `setcontext` restores callee-saved x19–x28 and `ret`s through `lr`; it does not restore x0/x1, so argument registers cannot be used). `plat_fibre_depart_fast` must read `x19` before the compiler clobbers it. Disassembly of the shipped build (`recomp_main` @ `0x1274ed470`):
+
+```
+stp x29, x30, [sp, #-0x10]!   ; frame prologue — does not write x19
+mov x29, sp                   ; frame setup — does not write x19
+mov x8, x19                   ; first read — fiber pointer intact
+ldr x9, [x8, #0x380]          ; fn
+ldr x0, [x8, #0x388]          ; arg
+blr x9
+bl  plat_fin_fil
+```
+
+Correct as compiled. **Residual fragility:** this ordering is compiler-dependent — a future compiler/libc combination could theoretically use x19 in the prologue. Hardening candidates if the platform matrix grows: a naked-asm entry stub, or a one-time self-check fiber that verifies the pointer round-trips. Not a blocker; the current binary is verified.
+
+### What remains unfixed
+
+The **materialization storm** (519–619 MiB uploads + deswizzle over f1777–1779, ~130–190 ms hitching) is a separate, still-open defect — see storm facts above. The cutscene 26 ms steady-state is content-bound (PCF op count) and documented as intrinsic.
