@@ -5847,6 +5847,50 @@ void spirv_fp16(std::vector<char>& code) {
     if (insere) code.assign((const char*)out.data(), (const char*)out.data() + out.size() * 4);
 }
 
+// RECOMP_SHADOW_SCALE : la moitié des lecteurs d'ombre calcule leur filtre PCF avec les dimensions de
+// l'atlas gravées en constantes SPIR-V (8192×4096, puis 1/8192 et 1/4096), pas avec cb1_6[84:87]. Ces
+// constantes sont des OpConstant float32 ; elles ne sont retouchées que si le module contient une lecture
+// Dref (sampler*Shadow), ce qui évite de réécrire une valeur numérique identique dans un shader ordinaire.
+size_t spirv_shadow_scale_constants(std::vector<char>& code, float sc) {
+    if (sc >= 1.0f || code.size() < 20 || code.size() % 4) return 0;
+    uint32_t* w = (uint32_t*)code.data();
+    const size_t n = code.size() / 4;
+    if (w[0] != 0x07230203) return 0;
+    std::set<uint32_t> f32;
+    bool dref = false;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) return 0;
+        if (op == 22 && wc >= 3 && w[i + 2] == 32) f32.insert(w[i + 1]);   // OpTypeFloat 32
+        if (op == 89 || op == 90 || op == 95 || op == 96) dref = true;      // OpImageSample*Dref*
+        i += wc;
+    }
+    if (!dref) return 0;
+    size_t changes = 0;
+    for (size_t i = 5; i < n;) {
+        const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
+        if (!wc || i + wc > n) return changes;
+        if (op == 43 && wc == 4 && f32.count(w[i + 1])) {   // OpConstant float32 scalaire
+            uint32_t& bits = w[i + 3];
+            float v = 0.0f;
+            bool touche = true;
+            switch (bits) {
+            case 0x46000000u: v = 8192.0f * sc; break;    // largeur de l'atlas
+            case 0x45800000u: v = 4096.0f * sc; break;    // hauteur de l'atlas
+            case 0x39000000u: v = (1.0f / 8192.0f) / sc; break;
+            case 0x39800000u: v = (1.0f / 4096.0f) / sc; break;
+            default: touche = false; break;
+            }
+            if (touche) {
+                memcpy(&bits, &v, 4);
+                changes++;
+            }
+        }
+        i += wc;
+    }
+    return changes;
+}
+
 // Empreinte statique des textures lues par un shader de sommets (fusion précise des passes, active par
 // défaut ; RECOMP_PASS_MERGE_PRECISE=0 la refuse). La preuve n'est acceptée que si le scanner SPIR-V et
 // la ligne texh du compilateur disent exactement la même chose ; tout écart, dynamisme ou déplacement
@@ -6015,6 +6059,15 @@ ShaderMod* get_shader(const std::string& hash) {
             HLOG("vk", "shaders: RelaxedPrecision (FP16) on fragment/compute float variables (RECOMP_FP16)");
         }
         if (fp16) spirv_fp16(code);
+    }
+    if (shadow_scale() < 1.0f) {
+        const size_t npc = spirv_shadow_scale_constants(code, shadow_scale());
+        if (npc) {
+            static int nj = 0;
+            if (nj++ < 8)
+                HLOG("vk", "shader %s: %zu hardcoded shadow-atlas constants scaled for RECOMP_SHADOW_SCALE=%g",
+                     hash.c_str(), npc, (double)shadow_scale());
+        }
     }
     sm.model = spirv_model(code);
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
