@@ -5077,6 +5077,13 @@ static float shadow_scale() {
     return v;
 }
 
+// Dimensions invitées des atlas d'ombre effectivement réduits : sert de garde sémantique à la retouche
+// de la banque 6 (une paire dimension/inverse quelconque — p. ex. viewport 1920×1080 — ne suffit plus).
+static std::set<std::pair<uint32_t, uint32_t>>& shadow_guest_dims() {
+    static std::set<std::pair<uint32_t, uint32_t>> d;
+    return d;
+}
+
 static bool power_of_two(uint32_t x) { return x && !(x & (x - 1)); }
 
 // Cibles d'ombre pures : D16/D32 sans stencil, 2D, un niveau/une couche, grandes puissances de deux, carrées ou
@@ -5187,6 +5194,7 @@ Image* get_image(uint64_t texkey) {
     im.depth = is3d ? (uint32_t)std::max(1, t.b.d) : 1u;
     im.levels = std::max(1u, std::min<uint32_t>(t.b.levels, 16));
     im.guest_w = im.w, im.guest_h = im.h;
+    im.packaged = t.b.packaged;   // avant shadow_scale_candidate : l'exclusion packagée en dépend
     if (shadow_scale_candidate(im.guest_w, im.guest_h, im.levels, im.layers, im.depth, im.target, fi.vk, im.packaged)) {
         const float sc = shadow_scale();
         im.w = std::max(1u, (uint32_t)std::lrint((double)im.guest_w * sc));
@@ -5194,13 +5202,13 @@ Image* get_image(uint64_t texkey) {
         im.scale_x = (float)im.w / (float)im.guest_w;
         im.scale_y = (float)im.h / (float)im.guest_h;
         im.shadow_scaled = true;
+        shadow_guest_dims().insert({im.guest_w, im.guest_h});
         static std::set<std::array<uint32_t, 3>> shapes;
         if (shapes.insert({im.guest_w, im.guest_h, im.nvnfmt}).second)
             HLOG("vk", "RECOMP_SHADOW_SCALE=%g: shadow image %ux%u fmt %u created at %ux%u", (double)sc,
                  im.guest_w, im.guest_h, im.nvnfmt, im.w, im.h);
     }
     im.addr = t.addr;
-    im.packaged = t.b.packaged;
     im.layout0 = t.b.layout[0];
     memcpy(im.swz, t.b.swizzle, 4);
     im.bpu = std::max<uint32_t>(fi.bpp, 1);
@@ -5864,7 +5872,7 @@ size_t spirv_shadow_scale_constants(std::vector<char>& code, float sc) {
         const uint32_t op = w[i] & 0xffff, wc = w[i] >> 16;
         if (!wc || i + wc > n) return 0;
         if (op == 22 && wc >= 3 && w[i + 2] == 32) f32.insert(w[i + 1]);   // OpTypeFloat 32
-        if (op == 89 || op == 90 || op == 95 || op == 96) dref = true;      // OpImageSample*Dref*
+        if (op == 89 || op == 90 || op == 93 || op == 94 || op == 97) dref = true;   // Dref impl/expl, ProjDref impl/expl, DrefGather (95=fetch et 96=gather ordinaires exclus)
         i += wc;
     }
     if (!dref) return 0;
@@ -9287,9 +9295,15 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
     // Toutes les cibles réduites d'un dessin partagent normalement le même facteur ; le premier sert de
     // conversion, et une combinaison mixte est journalisée (elle n'apparaît pas dans les passes d'ombre).
     float rt_scale = 1.0f;
-    bool rt_scale_found = false, rt_scale_mixed = false;
+    bool rt_scale_found = false, rt_scale_mixed = false, rt_scale_unscaled = false;
     auto note_scale = [&](const Image* im) {
-        if (!im || !im->shadow_scaled) return;
+        if (!im) return;
+        if (!im->shadow_scaled) {
+            if (rt_scale_found) rt_scale_mixed = true;   // une cible réduite précède, celle-ci ne l'est pas
+            rt_scale_unscaled = true;
+            return;
+        }
+        if (rt_scale_unscaled) rt_scale_mixed = true;
         if (!rt_scale_found) rt_scale = im->scale_x, rt_scale_found = true;
         else if (std::fabs(im->scale_x - rt_scale) > 1e-6f || std::fabs(im->scale_y - rt_scale) > 1e-6f)
             rt_scale_mixed = true;
@@ -10105,14 +10119,17 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
                             return std::isfinite(dim) && std::isfinite(inv) && dim > 0.0f && inv > 0.0f &&
                                    std::fabs((double)dim * (double)inv - 1.0) < 1e-3;
                         };
-                        if (inverse_pair(f[84], f[86]) && inverse_pair(f[85], f[87])) {
+                        if (inverse_pair(f[84], f[86]) && inverse_pair(f[85], f[87]) &&
+                            shadow_guest_dims().count({(uint32_t)std::lrint(f[84]), (uint32_t)std::lrint(f[85])})) {
                             const float sc = shadow_scale();
                             f[84] *= sc, f[85] *= sc;
                             f[86] /= sc, f[87] /= sc;
-                        } else {
+                        } else if (inverse_pair(f[84], f[86]) && inverse_pair(f[85], f[87])) {
+                            // paires dimension/inverse cohérentes mais sans atlas d'ombre réduit correspondant :
+                            // pas une banque d'ombre (p. ex. viewport) — jamais retouchée, journalisé à titre diagnostique
                             static int nw = 0;
                             if (nw++ < 4)
-                                HLOG("vk", "RECOMP_SHADOW_SCALE: bank 6 shadow size pair not recognized (%g,%g / %g,%g), constants left unchanged",
+                                HLOG("vk", "RECOMP_SHADOW_SCALE: bank 6 inverse pair (%g,%g / %g,%g) matches no scaled shadow atlas, constants left unchanged",
                                      (double)f[84], (double)f[85], (double)f[86], (double)f[87]);
                         }
                     }
@@ -11809,7 +11826,7 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     // de travail de la fin de la présentation, sans dessins, rejoint l'image suivante).
     g_fw_last = g_fw, g_fw = FrameWork();
     {
-        static const bool precise_haz = pass_merge_precise_enabled();
+        static const bool precise_haz = pass_merge_precise_enabled() && getenv("RECOMP_HAZ_SUMMARY") != nullptr;
         if (precise_haz && (g_fw_last.vshaz_events || g_fw_last.fshaz_events)) {
             HLOG("vshazsum", "frame %llu events %llu real %llu phantom %llu real_d %llu real_c %llu phantom_d %llu phantom_c %llu slotread %llu wideopen %llu fsevents %llu fsinpass %llu",
                  (unsigned long long)frame,
