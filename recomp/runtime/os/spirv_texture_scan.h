@@ -77,7 +77,12 @@ struct TextureScan {
   bool wide_open() const { return malformed || unknown != 0; }
 };
 
-inline TextureScan scan_texture_handles(const void *bytes, size_t size) {
+// cb_set : jeu de descripteurs des banques constantes de l'étage scruté —
+// 0 pour les sommets, 1 pour les fragments (contrat glsl.py : cb0_* en jeu 0,
+// cb1_* en jeu 1, textures en jeu 2). Le contrôle de danger de la fusion ne
+// scanne que les sommets ; le paramètre existe pour l'audit et les tests.
+inline TextureScan scan_texture_handles(const void *bytes, size_t size,
+                                        int32_t cb_set = 0) {
   TextureScan out;
   auto fail = [&](const char *reason) {
     out.malformed = true;
@@ -156,8 +161,11 @@ inline TextureScan scan_texture_handles(const void *bytes, size_t size) {
   // Import de jeux d'instructions étendus : la chaîne est empaquetée dans les
   // mots d'opérandes après l'identifiant de résultat, zéro terminal inclus.
   auto extinst_name = [&](const Insn &x) {
+    // OpExtInstImport n'a pas de IdResultType : a[0] est l'IdResult et la
+    // chaîne de nom commence à a[1] (pas a[2] — un décalage y perd le premier
+    // mot « GLSL » et aucun import n'est jamais reconnu).
     std::string s;
-    for (uint32_t k = 2; k < x.n; k++) {
+    for (uint32_t k = 1; k < x.n; k++) {
       uint32_t v = x.a[k];
       for (int c = 0; c < 4; c++) {
         const char ch = (char)((v >> (8 * c)) & 0xff);
@@ -186,6 +194,8 @@ inline TextureScan scan_texture_handles(const void *bytes, size_t size) {
     case OpInBoundsAccessChain:
     case OpCopyObject:
     case OpBitwiseAnd:
+    case 169: // OpSelect — indexé pour un diagnostic exact (expression-shape,
+    case 245: // OpPhi     plutôt que « nodef ») ; jamais accepté par classify.
       def_result(x, idx);
       break;
     default:
@@ -428,11 +438,12 @@ inline TextureScan scan_texture_handles(const void *bytes, size_t size) {
         x->n != 5)
       return false;
     const uint32_t base = x->a[2];
-    // La banque constante doit vivre dans le jeu 0 (les banques cb du jeu) :
-    // sans cette vérification un tampon du jeu de textures ou d'un autre jeu
-    // pouvait être pris pour une lecture de poignée (revue agy §2.3).
+    // La banque constante doit vivre dans le jeu des banques de l'étage (0
+    // sommets, 1 fragments — jamais le jeu 2 des textures) : sans cette
+    // vérification un tampon du jeu de textures ou d'un autre jeu pouvait être
+    // pris pour une lecture de poignée (revue agy §2.3).
     if (base >= bound || vars[base].storage != (int32_t)StorageUniform ||
-        deco_bind[base] < 0 || deco_set[base] != 0)
+        deco_bind[base] < 0 || deco_set[base] != cb_set)
       return false;
     uint32_t first = 0, off = 0;
     if (!constant(x->a[3], first) || first != 0)
