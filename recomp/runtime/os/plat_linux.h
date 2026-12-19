@@ -228,6 +228,21 @@ inline void plat_fibre_depart(unsigned lo, unsigned hi) {
     f->fn(f->arg);
     plat_fin_fil();   // (Windows : une fonction de fibre qui revient termine le fil)
 }
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+// Darwin/arm64 : makecontext() met à zéro toute la pile ss_size (mesuré 2026-12-19, M2 Pro :
+// ≈ 4,2 ms par fibre de 64 Mo, ≈ 420 ms pour 100 fibres). Or la pile est un mmap anonyme déjà
+// zéro-faute : ce coût est purement parasite. On initialise donc le contexte soi-même, en
+// reproduisant la représentation observée de makecontext : pc = 0, lr = point d'entrée,
+// fp = haut de pile, sp = haut−0x20. setcontext restaure x19..x28 mais pas x0/x1 ; x19 porte
+// donc le pointeur de fibre. Invariant figé avec ucontext (API deprecated) ; RECOMP_SLOW_FIBER_MAKECONTEXT
+// permet de revenir à makecontext pour comparaison.
+__attribute__((noinline)) inline void plat_fibre_depart_fast() {
+    PlatFibre* f;
+    __asm__ volatile("mov %0, x19" : "=r"(f));   // doit être la première lecture : x19 vient du contexte initial
+    f->fn(f->arg);
+    plat_fin_fil();
+}
+#endif
 inline bool IsThreadAFiber() { return t_plat_fibre != nullptr; }
 inline void* GetCurrentFiber() { return t_plat_fibre; }
 inline void* ConvertThreadToFiberEx(void*, unsigned) {
@@ -248,6 +263,20 @@ inline void* CreateFiberEx(size_t, size_t reserve, unsigned, void (*fn)(void*), 
     f->uc.uc_stack.ss_sp = f->pile;
     f->uc.uc_stack.ss_size = f->taille;
     f->uc.uc_link = nullptr;
+#if defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))
+    static const bool slow_makecontext = getenv("RECOMP_SLOW_FIBER_MAKECONTEXT") != nullptr;
+    if (!slow_makecontext) {
+        auto* ss = &f->uc.uc_mcontext->__ss;
+        memset(ss->__x, 0, sizeof ss->__x);
+        ss->__x[19] = (uint64_t)(uintptr_t)f;
+        const uintptr_t top = (uintptr_t)f->pile + f->taille;
+        ss->__fp = top;
+        ss->__lr = (uintptr_t)(void*)plat_fibre_depart_fast;
+        ss->__sp = (top - 0x20) & ~(uintptr_t)15;
+        ss->__pc = 0;
+        ss->__cpsr = 0;
+    } else
+#endif
     makecontext(&f->uc, (void (*)())plat_fibre_depart, 2, (unsigned)(uintptr_t)f, (unsigned)((uintptr_t)f >> 32));
     return f;
 }
