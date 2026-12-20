@@ -179,7 +179,7 @@ void perf_report_ops() {
     for (int i = 0; i < 96; i++) g_op_ns[i] = 0, g_op_n[i] = 0;
     HLOG("perf", "operations (ms/frame, count):%s", o.c_str());
 }
-void nvn_execute(const std::vector<Op>& ops) {
+void nvn_execute(const std::vector<Op>& ops, uint64_t frame_ord) {
     auto t_exec = std::chrono::steady_clock::now();
     struct Acc { std::chrono::steady_clock::time_point t; ~Acc() {
         g_exec_ns += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t).count(); } } acc{t_exec};
@@ -193,15 +193,18 @@ void nvn_execute(const std::vector<Op>& ops) {
     std::lock_guard<std::mutex> lk(g_exec_lk);
     vkr::Phase ph_exec("translating and recording NVN commands");
     GfxState& s = g_st;
-    bool log = stats_frame >= 0 && g_frame.load() >= (uint64_t)stats_frame &&
-               g_frame.load() < (uint64_t)(stats_frame + stats_count);
-    if (log) HLOG("frame", "--- submitting %zu commands (frame %llu)", ops.size(), (unsigned long long)g_frame.load());
-    // RECOMP_RT_SNAPSHOT=N : captures de toutes les soumissions commencées pendant l'image N (le
-    // compteur avance à la présentation, sur un autre fil, en cours de soumission)
+    bool log = stats_frame >= 0 && frame_ord >= (uint64_t)stats_frame &&
+               frame_ord < (uint64_t)(stats_frame + stats_count);
+    if (log) HLOG("frame", "--- submitting %zu commands (frame %llu)", ops.size(), (unsigned long long)frame_ord);
+    // RECOMP_RT_SNAPSHOT=N : captures de toutes les soumissions de l'image N. frame_ord est exact
+    // (attribution structurelle du fil GPU — voir nvn_gpu.cpp) : la capture couvre précisément les
+    // passes de l'image demandée, sans fuite inter-images ni gigue de comptage (revue agy, oracle T10 ;
+    // avant, le compteur de présentations lu ici avançait sur le fil du jeu en cours de soumission,
+    // étiquetant des images voisines du même numéro ou scindant les passes d'une même image).
     static const char* rt_env = getenv("RECOMP_RT_SNAPSHOT");
     static const long rt_snap = rt_env ? atol(rt_env) : -1;
     static const long rt_count = rt_env && strchr(rt_env, '+') ? std::max(1L, atol(strchr(rt_env, '+') + 1)) : 1L;   // N+K
-    const uint64_t snap_frame = g_frame.load();
+    const uint64_t snap_frame = frame_ord;
     const bool snap_sub = rt_snap >= 0 && snap_frame >= (uint64_t)rt_snap && snap_frame < (uint64_t)(rt_snap + rt_count);
     int idx = 0;
     static const bool perf = getenv("RECOMP_PERF") != nullptr;
@@ -228,7 +231,7 @@ void nvn_execute(const std::vector<Op>& ops) {
     std::vector<uint8_t> bar_elide;
     if (elide_barriers) {
         bar_elide.assign(ops.size() + 1, 0);
-        const bool elog = elide_log >= 0 && (long)g_frame.load() + 1 == elide_log;
+        const bool elog = elide_log >= 0 && (long)frame_ord == elide_log;
         // état simulé du flux : cibles courantes (clés + vues), pool de textures, liaisons (poignées)
         uint64_t c_rt[8] = {}, c_depth = 0;
         uint32_t c_rt_level[8] = {}, c_rt_layer[8] = {}, c_dlevel = 0, c_dlayer = 0;
@@ -595,8 +598,8 @@ void nvn_execute(const std::vector<Op>& ops) {
                 static long dd_frame = dd ? atol(dd) : -1, dd_n = dd && strchr(dd, ':') ? atol(strchr(dd, ':') + 1) : 0;
                 static long count = 0;
                 static uint64_t cur_frame = ~0ull;
-                if (dd_frame >= 0 && g_frame.load() == (uint64_t)dd_frame) {
-                    if (cur_frame != g_frame.load()) cur_frame = g_frame.load(), count = 0;
+                if (dd_frame >= 0 && frame_ord == (uint64_t)dd_frame) {
+                    if (cur_frame != frame_ord) cur_frame = frame_ord, count = 0;
                     if (count++ == dd_n) draw_dump(s, o, (int)dd_n);
                 }
             }
@@ -621,7 +624,7 @@ void nvn_execute(const std::vector<Op>& ops) {
         case OpType::ReportCounter:   // (type, adresse) : { u64 compteur, u64 horodatage }
         {
             static const long tl = getenv("RECOMP_TS_LOG") ? atol(getenv("RECOMP_TS_LOG")) : 0;
-            if (tl && g_frame.load() >= (uint64_t)tl && g_frame.load() < (uint64_t)tl + 4)
+            if (tl && frame_ord >= (uint64_t)tl && frame_ord < (uint64_t)tl + 4)
                 HLOG("ts", "  ReportCounter type %llu → %llx at %.3f ms", (unsigned long long)a[0],
                      (unsigned long long)a[1], gpu_ns() / 1e6);
         }
@@ -695,7 +698,7 @@ void nvn_execute(const std::vector<Op>& ops) {
                 int32_t r[6] = {};
                 if (o.blob.size() >= 24) memcpy(r, o.blob.data(), 24);
                 HLOG("nvn", "CopyTextureToBuffer NOT EXECUTED (frame %llu): texture %llx view %llx -> buffer 0x%llx, region "
-                            "%d,%d,%d %dx%dx%d, flags %llx", (unsigned long long)g_frame.load(), (unsigned long long)a[0],
+                            "%d,%d,%d %dx%dx%d, flags %llx", (unsigned long long)frame_ord, (unsigned long long)a[0],
                      (unsigned long long)a[1], (unsigned long long)a[3], r[0], r[1], r[2], r[3], r[4], r[5],
                      (unsigned long long)a[4]);
             }

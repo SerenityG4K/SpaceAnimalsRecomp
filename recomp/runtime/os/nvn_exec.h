@@ -114,8 +114,10 @@ extern std::mutex g_desc_lk;
 
 std::string sha1_16(const uint8_t* d, size_t n);
 
-// Exécute une liste de commandes (soumission à la file).
-void nvn_execute(const std::vector<Op>& ops);
+// Exécute une liste de commandes. frame_ord : numéro exact de l'image construite par ce lot —
+// attribution structurelle du fil GPU (toutes les commandes avant Present(N) construisent l'image N),
+// pas une lecture du compteur de présentations, qui avance sur le fil du jeu en cours de soumission.
+void nvn_execute(const std::vector<Op>& ops, uint64_t frame_ord);
 // Précompile en parallèle les pipelines graphics manquants de plusieurs lots Cmds (fil GPU, revue agy).
 size_t nvn_precompile_batch(const std::vector<const std::vector<Op>*>& batches);
 // Présentation d'une texture de fenêtre (nvnQueuePresentTexture).

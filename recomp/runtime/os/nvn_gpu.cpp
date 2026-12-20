@@ -144,10 +144,20 @@ void signal_done(uint64_t sync, bool force) {
     g_sync_cv.notify_all();
 }
 
+// Présentations exécutées par le fil GPU, dans l'ordre de la file — base de l'attribution exacte
+// des lots de commandes à leur image (voir run_item, cas Cmds). Fil GPU seul : pas d'atomique requis.
+uint64_t g_exec_presents = 0;
+
 void run_item(Item& it) {
     switch (it.k) {
     case Item::Cmds:
-        nvn_execute(*it.ops);
+        // Attribution exacte de l'image construite par ce lot (revue agy, oracle T10) : le fil GPU
+        // exécute les éléments dans l'ordre de mise en file, et le jeu ne soumet les commandes de
+        // l'image N qu'entre Present(N-1) et Present(N) — le compteur de présentations EXÉCUTÉES
+        // sur ce fil donne donc l'image courante sans lire g_frame, qui avance sur le fil du jeu
+        // pendant la soumission (course mesurée : captures étiquetées d'une image plus tôt ou plus
+        // tard selon l'avance du jeu, fuites d'une image à l'autre en cours de lot).
+        nvn_execute(*it.ops, g_exec_presents + 1);
         break;
     case Item::Fence: {   // nvnQueueFenceSync : signalé quand tout le travail précédent est terminé (GPU compris)
         uint64_t t0 = now_us();
@@ -173,6 +183,7 @@ void run_item(Item& it) {
         vkr::texture_released(it.a);
         break;
     case Item::Present: {
+        g_exec_presents++;   // compteur d'attribution des lots (voir cas Cmds) — une fois par présentation exécutée
         // Écran virtuel (RECOMP_REFRESH, 60 Hz par défaut) : comme une file FIFO de la console, l'image
         // s'affiche au premier vblank libre ; l'historique (nn::vi::ListFrameHistory) rapporte cet instant.
         // Le GPU n'attend pas le vblank : seul l'affichage y est calé. La contre-pression vient de
