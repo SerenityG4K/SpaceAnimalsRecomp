@@ -4,6 +4,10 @@
 
 #include <chrono>
 #include <ctime>
+
+// runtime.cpp : horloge virtuelle de l'oracle (RECOMP_VIRTUAL_CLOCK_HZ). Déclarée ici plutôt que
+// dans cpu.h, dont l'empreinte recompile tout le jeu (même motif que rt_stall_begin, vk_render.cpp).
+double rt_vclock_hz();
 #ifndef _WIN32
 #include "plat_linux.h"
 #endif
@@ -29,6 +33,14 @@ int64_t steady_seconds() {
     return (int64_t)(rt_cntvct() / rt_cntfrq());
 }
 int64_t unix_now() {
+    // Oracle (horloge virtuelle) : l'heure murale doit être une fonction des images, pas de
+    // l'horloge de l'hôte — sinon toute lecture de l'horloge temps réel (semence d'aléa,
+    // calendrier, horodatages de script) injecte du bruit de scheduling hôte dans la partie.
+    // Époque fixe + horloge stationnaire (déjà dérivée des images) : monotone, plausible et
+    // reproductible à l'identique entre exécutions jumelles.
+    if (rt_vclock_hz() > 0.0) {
+        return (int64_t)1735689600 + steady_seconds();   // 2025-01-01T00:00:00Z + temps virtuel
+    }
     return (int64_t)std::chrono::duration_cast<std::chrono::seconds>(
                std::chrono::system_clock::now().time_since_epoch()).count();
 }
