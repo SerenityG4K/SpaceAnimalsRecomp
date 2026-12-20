@@ -12394,7 +12394,12 @@ void capture(uint64_t texkey, uint64_t frame, const char* label) {
     r.w = w, r.h = h;
     VkImageCreateInfo ci{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     ci.imageType = VK_IMAGE_TYPE_2D;
-    ci.format = VK_FORMAT_R8G8B8A8_UNORM;
+    // Destination sRGB pour une source sRGB (revue agy 2026-12-20) : le blit convertit sinon les
+    // texels encodés sRGB en linéaire, ce qui comprime les valeurs sombres (jusqu'à ~4,4× aux bas
+    // niveaux) — une corruption dans une scène sombre devenait d'autant moins visible dans la
+    // comparaison des captures. Même format des deux côtés : copie exacte, sans conversion ; les
+    // octets encodés sRGB aboutissent tels quels dans le PNG (ce qu'un lecteur de PNG attend).
+    ci.format = im->fmt == VK_FORMAT_R8G8B8A8_SRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
     ci.extent = {w, h, 1};
     ci.mipLevels = ci.arrayLayers = 1;
     ci.samples = VK_SAMPLE_COUNT_1_BIT;
