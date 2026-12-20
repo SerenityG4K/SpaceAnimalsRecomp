@@ -12702,7 +12702,28 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     const char* sc_dir = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_DIR");
     static const char* sc_every_env = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_EVERY");
     static const long sc_every = sc_every_env ? atol(sc_every_env) : 300;
-    const bool sc_capture = have && g.sc_readback && sc_dir && *sc_dir && sc_every > 0 && frame % (uint64_t)sc_every == 0;
+    // RECOMP_SWAPCHAIN_SNAPSHOT_FRAMES="2050,3100,4200" : liste explicite d'images à capturer — les
+    // repères de l'oracle se placent sur des temps forts du gameplay, imposés par le contenu du jeu
+    // et non alignables sur une grille arithmétique. Prévaut sur le mode modulo quand posée.
+    static const std::set<uint64_t> sc_frames = [] {
+        std::set<uint64_t> out;
+        const char* e = getenv("RECOMP_SWAPCHAIN_SNAPSHOT_FRAMES");
+        if (!e || !*e) return out;
+        const char* p = e;
+        while (*p) {
+            char* fin = nullptr;
+            const unsigned long long v = strtoull(p, &fin, 10);
+            if (fin == p) break;
+            if (v > 0) out.insert((uint64_t)v);
+            p = (*fin == ',') ? fin + 1 : fin;
+            if (fin != p && *p == ' ') break;
+            if (*fin == ' ') break;
+        }
+        return out;
+    }();
+    const bool sc_capture = have && g.sc_readback && sc_dir && *sc_dir &&
+        (!sc_frames.empty() ? sc_frames.count(frame) != 0
+                            : (sc_every > 0 && frame % (uint64_t)sc_every == 0));
     if (sc_capture) capture_swapchain(dst, sc_dir, frame, "before");
     if (have) menu::vk::presenter(g.cb, idx, g.scext.width, g.scext.height);
     // « closed_after » signifie menu fermé : le compteur d'images (show_fps) peut encore dessiner par-dessus.
