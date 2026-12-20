@@ -8,11 +8,12 @@ was silently contaminating arms). T16/T17/T18 done today: noise floor protocol �
 0.1–0.5 % under frame-indexed replay), protocol frozen v1.0, `work/perf/baseline-p0.md` published
 (internal 3440×1440: heavy median 17.35 ms / gpu 18.1 ms — native ultrawide does NOT hold 60 fps).
 T13 mutation-validation matrix: **published 2026-12-20** in `docs/plans/p0-oracle-lanes.md` —
-oracle v3 (witness gate, three-valued verdicts, tamper-validated comparator), 3 clean passes,
-prefill catastrophic control detected end-to-end, wrong-copy/stale-desc/no-barrier documented as
-fired-but-undetected blind spots with reach analysis. Checkbox stays open pending one owner
-decision: mutation hooks are env-gated dev-build instrumentation, not compile-time flags in a test
-branch as the task text specifies — ratify the deviation or implement compile-time isolation.
+oracle v3.1 (witness gate, evaluate-all semantics, three-valued verdicts, tamper-validated
+comparator), 5 clean passes + standalone lane-B pass, prefill catastrophic control detected
+end-to-end, wrong-copy/stale-desc/no-barrier documented as fired-but-undetected blind spots with
+reach analysis. **Owner decision 2026-12-20: env-gated mutation hooks RATIFIED** (deviation from
+the compile-time-flags task text) — no-op without env vars, local-only measurement tooling;
+the dependency-targeted mutation follow-up will use the same pattern.
 **Convention:** each task is atomic-commitable; evidence in commit messages; nothing ships without its acceptance check.
 
 ---
@@ -52,7 +53,7 @@ branch as the task text specifies — ratify the deviation or implement compile-
 - [x] **T10. Lane A — deterministic GPU fixture.** Pinned keyscript segment + fixed seed state; capture final-frame output for a small set of probe frames with raw-format readbacks where feasible; frozen golden from pre-change Vulkan build. Masks/tolerances per attachment documented. Acceptance: lane fails on a mutation-control injection and passes on 3 consecutive clean reference runs.
 - [x] **T11. Lane B — black-box landmark compare.** Final-swapchain screenshots at named landmarks without any mid-frame capture insertion. Acceptance: same mutation/validation matrix as Lane A.
 - [x] **T12. Lane C — no-snapshot soak.** Soak run with zero capture instrumentation plus invariants watched cheaply (sync timeout counts, descriptor validation errors, crash-free completion). Acceptance: harness executes the lane and reports invariant violations.
-- [ ] **T13. Mutation-control suite.** Deliberate-defect injections (stale descriptor, missing barrier, wrong copy) behind compile-time flags in a test branch; document which lanes catch which class. Acceptance: the detection matrix is published — the oracle's known blind spots are explicit.
+- [x] **T13. Mutation-control suite.** Deliberate-defect injections (stale descriptor, missing barrier, wrong copy) behind compile-time flags in a test branch; document which lanes catch which class. Acceptance: the detection matrix is published — the oracle's known blind spots are explicit.
 
 ## WS4 — Arm runner
 
