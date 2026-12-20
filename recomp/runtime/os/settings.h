@@ -135,6 +135,18 @@ struct Settings {
     // (128 Mo) entre deux dessins, pendant que le CPU désentrelace les suivantes, au lieu d'un seul lot soumis à la fin.
     // false : envoi synchrone (défaut). Lu à chaque envoi (vk_render.cpp) ; RECOMP_OVERLAP_UPLOAD passe devant.
     bool overlap_upload = false;
+    // Désentrelacement des textures packagées sur GPU (desw.comp, vk_render.cpp) : la permutation bloc-linéaire →
+    // linéaire part au calcul au lieu du processeur — mesuré 2026-12-19 sur macOS : pic de l'orage de textures de
+    // 165,7 ms ramené à 94-136 ms, sortie identique à l'octet. false : repli processeur, comme avant la fonctionnalité.
+    // Lu à chaque envoi (vk_render.cpp) ; le pipeline et son auto-test sont créés au démarrage dans tous les cas, le
+    // menu la change donc pendant la partie. RECOMP_DESWIZZLE_GPU passe devant au lancement. Actif par défaut sur
+    // macOS — vérifié octet par octet (200+ textures, 10 min de jeu intensif) ; inactif ailleurs en attendant la
+    // même preuve (l'auto-test du démarrage garde le repli processeur sur toutes les plateformes).
+#ifdef __APPLE__
+    bool deswizzle_gpu = true;
+#else
+    bool deswizzle_gpu = false;
+#endif
     // FP16 (essai, macOS) : RelaxedPrecision sur les flottants des shaders de fragments/calcul (MoltenVK -> half).
     // false par défaut ; la précision réduite peut changer le rendu. Relu au chargement des shaders (relance).
     bool fp16 = false;

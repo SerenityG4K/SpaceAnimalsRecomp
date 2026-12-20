@@ -77,6 +77,14 @@ Verification evidence:
 - deswshipverify2-20261219T233123Z (RECOMP_DESWIZZLE_GPU=1 + VERIFY=1, zero-copy + fast shader + trickle): 200+ textures byte-exact vs CPU deswizzle, 0 VERIFY MISMATCH lines, 0 validation errors in console.
 - Alignment gate: GPU path taken only when both src and dst base device addresses are 16-aligned ((srcda | dstda) & 15) == 0, else CPU fallback — required by buffer_reference_align=16 vector path.
 
+## Owner decision 2026-12-19 (post-P3): default-enabled, opt-out, menu-configurable
+
+The feature ships default-ON on macOS (off elsewhere pending the same evidence — the boot self-test keeps the CPU
+fallback everywhere). `deswizzle_gpu` is a live setting in the in-game menu (Graphics page, French/English),
+effective immediately per-upload — pipeline and self-test are built at boot regardless of the setting so the toggle
+never waits. RECOMP_DESWIZZLE_GPU remains as a launch-time env override (now funneled through settings parsing like
+the other RECOMP_* overrides: =0/1/true/false), no longer read directly by vk_render.
+
 Deviations from the original architecture section (measured, then adopted):
 - Thread granularity: spec said one thread per 64-byte row-chunk; implementation uses one thread per 16-byte output granule with a grid-stride loop (dispatch overflow impossible by construction). The uvec4 vector fast path covers levels with wbytes % 16 == 0 (almost all bytes); scalar per-byte replay covers narrow mip tails.
 - Zero-copy inverted to default after measurement; transit-copy demoted to fallback.

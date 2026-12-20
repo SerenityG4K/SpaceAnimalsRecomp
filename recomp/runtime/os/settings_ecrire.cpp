@@ -55,6 +55,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"show_fps", s.show_fps ? "true" : "false"},
         {"frame_pacing", s.frame_pacing ? "true" : "false"},
         {"overlap_upload", s.overlap_upload ? "true" : "false"},
+        {"deswizzle_gpu", s.deswizzle_gpu ? "true" : "false"},
         {"fp16", s.fp16 ? "true" : "false"},
         {"optimal_layouts", s.optimal_layouts ? "true" : "false"},
         {"volumetric_fog", s.volumetric_fog ? "true" : "false"},

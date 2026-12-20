@@ -734,7 +734,7 @@ void imports_init();   // tampon de retour des calculs et journal du budget des 
 // Windows/Linux même avec la fonctionnalité éteinte). La mécanique est portable Vulkan ; l'auto-test au
 // démarrage reste le juge, partout.
 bool desw_pret();
-bool desw_gpu_env();
+bool desw_actif();
 void desw_verify_sweep();
 #ifdef __APPLE__
 bool init_dummy_descriptors();
@@ -1790,9 +1790,10 @@ bool init(HWND hwnd) {
     // Require the complete texture set before any guest draw can reference it.
     if (hwnd && !init_dummy_descriptors()) return false;
 #endif
-    // Désentrelacement des textures packagées sur GPU (RECOMP_DESWIZZLE_GPU) : pipeline et auto-test une fois au
-    // démarrage, pas à la première texture d'un changement de scène.
-    if (hwnd && desw_gpu_env()) {
+    // Désentrelacement des textures packagées sur GPU (réglage deswizzle_gpu, menu Graphismes) : pipeline et
+    // auto-test une fois au démarrage, que le réglage soit oui ou non — le menu peut alors le changer pendant la
+    // partie sans attendre (l'auto-test reprend le tampon de commandes, impossible en plein enregistrement).
+    if (hwnd) {
         if (desw_pret()) HLOG("vk", "packaged texture deswizzle: GPU compute path ready (desw.comp, self-test passed)");
         else HLOG("vk", "packaged texture deswizzle: GPU path unavailable or failed its self-test — CPU path only");
     }
@@ -2030,7 +2031,7 @@ bool import_pre_actif() {
         const char* e = getenv("RECOMP_IMPORT_PRE");
         return !(e && *e == '0');
     }();
-    return actif && desw_pret();
+    return actif && desw_actif();
 }
 
 // Enfile les fenêtres du pool par distance croissante à la fenêtre demandée (au plus 96), les absents de la file.
@@ -4228,13 +4229,11 @@ struct DeswGpu {
 DeswGpu g_desw;
 uint64_t g_tex_desw_gpu = 0, g_tex_desw_gpu_bytes = 0;   // envois dont le désentrelacement est parti au GPU
 
-// RECOMP_DESWIZZLE_GPU=1 : chemin GPU (repli processeur partout où il ne peut pas valoir). Retirer ou =0 : jamais.
-bool desw_gpu_env() {
-    static const int v = [] {
-        const char* e = getenv("RECOMP_DESWIZZLE_GPU");
-        return e && *e && *e != '0' ? 1 : 0;
-    }();
-    return v != 0;
+// Réglage vivant (recomp.ini, menu Graphismes ; RECOMP_DESWIZZLE_GPU au lancement) — relu à chaque texture, le
+// menu le change pendant la partie. Le pipeline et l'auto-test existent au démarrage quelle que soit la valeur :
+// la bascule n'attend rien. Actif par défaut sur macOS, ailleurs en essai (settings.h).
+bool desw_actif() {
+    return settings().deswizzle_gpu && desw_pret();
 }
 
 uint64_t desw_gpu_seuil() {
@@ -4502,7 +4501,7 @@ bool desw_autotest() {
 // Pipeline créé et auto-test réussi, une fois au démarrage ; faux pour toujours sinon.
 bool desw_pret() {
     static const bool v = [] {
-        if (!g_desw_8bit || !desw_gpu_env()) return false;
+        if (!g_desw_8bit) return false;
         if (!desw_creer()) return false;
         g_desw.pret = desw_autotest();
         return g_desw.pret;
@@ -5458,7 +5457,7 @@ bool upload_packaged(Image& im) {
     bool gpu_desw = false, copie_src = false;
     uint64_t srcda = 0, dstda = 0;
     if (!desw_ancien && src_total >= desw_gpu_seuil() && src_total < (1ull << 31) && dstbytes < (1ull << 31) &&
-        desw_pret()) {
+        desw_actif()) {
         // Copie nulle par défaut : la source est importée à la demande et lue en place — le trafic mémoire total
         // retombe au niveau du chemin processeur, au prix de vkAllocateMemory (≈ 0,08 ms/Mo, pré-importé au
         // compte-gouttes en pratique). Mesuré sur le canon 2026-12-19 : pic de l'orage 93,9 ms contre 165,7 sans

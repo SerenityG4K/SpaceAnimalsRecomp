@@ -230,7 +230,17 @@ vertex_buffers_vram_mb = 2048
 ; overlap_upload : essai (macOS), soumet les copies GPU des textures par morceaux pendant le désentrelacement CPU.
 ; overlap_upload: test (macOS), submits texture GPU copies in chunks while the CPU deswizzles the rest.
 overlap_upload = false
-; fp16 / optimal_layouts : essais macOS (menu Graphismes). fp16 = précision réduite (half) sur les shaders ;
+; deswizzle_gpu : permutation des textures sur la carte graphique au lieu du processeur (menu Graphismes, effet
+; immédiat) — changements de scène plus fluides. false : repli processeur. macOS : true par défaut.
+; deswizzle_gpu: texture permutation on the GPU instead of the CPU (Graphics menu, immediate) — smoother scene
+; transitions. false: CPU fallback. macOS: on by default.
+)"
+#ifdef __APPLE__
+    "deswizzle_gpu = true\n"
+#else
+    "deswizzle_gpu = false\n"
+#endif
+    R"(; fp16 / optimal_layouts : essais macOS (menu Graphismes). fp16 = précision réduite (half) sur les shaders ;
 ; optimal_layouts = dispositions optimales pendant la passe (compression AGX). false par défaut ; relance nécessaire.
 ; fp16 / optimal_layouts: macOS experiments (Graphics menu). Reduced precision (half) / optimal pass layouts (AGX
 ; compression). Off by default; a restart is required.
@@ -543,6 +553,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.overlap_upload = b;
         else HLOG("cfg", "%s: overlap_upload = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "deswizzle_gpu") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.deswizzle_gpu = b;
+        else HLOG("cfg", "%s: deswizzle_gpu = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "fp16") {
         bool b;
         if (parse_bool(v, &b)) g_settings.fp16 = b;
@@ -888,6 +902,7 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_COLD_PAGE_RELEASE")) apply("cold_page_release", e, "RECOMP_COLD_PAGE_RELEASE");
     if (const char* e = getenv("RECOMP_FAST_RENDERING")) apply("fast_rendering", e, "RECOMP_FAST_RENDERING");
     if (const char* e = getenv("RECOMP_OVERLAP_UPLOAD")) apply("overlap_upload", e, "RECOMP_OVERLAP_UPLOAD");
+    if (const char* e = getenv("RECOMP_DESWIZZLE_GPU")) apply("deswizzle_gpu", e, "RECOMP_DESWIZZLE_GPU");
     if (const char* e = getenv("RECOMP_FP16")) apply("fp16", e, "RECOMP_FP16");
     if (const char* e = getenv("RECOMP_OPTIMAL_LAYOUTS")) apply("optimal_layouts", e, "RECOMP_OPTIMAL_LAYOUTS");
     if (const char* e = getenv("RECOMP_FRAME_PACING")) apply("frame_pacing", e, "RECOMP_FRAME_PACING");

@@ -87,6 +87,9 @@ const Texte TEXTES[] = {
     {"overlap", "Envoi textures (essai)", "Texture upload (test)"},
     {"overlap_aide", "Expérimental (macOS) : envoie les copies de textures à la carte graphique par morceaux pendant le calcul, au lieu d'un seul bloc à la fin. À tester si les chargements saccadent.",
      "Experimental (macOS): sends texture copies to the graphics card in chunks during computation instead of one block at the end. Try it if loading stutters."},
+    {"desw", "Désentrelacement GPU", "GPU deswizzle"},
+    {"desw_aide", "Permute les textures sur la carte graphique au lieu du processeur : changements de scène bien plus fluides. Vérifié identique à l'octet près. Effet immédiat ; désactivez en cas de souci.",
+     "Moves texture permutation to the graphics card instead of the CPU: much smoother scene transitions. Verified byte-identical. Immediate effect; turn off if you hit problems."},
     {"fp16", "FP16 (essai)", "FP16 (test)"},
     {"fp16_aide", "Expérimental (macOS) : précision réduite (half) sur les shaders de fragments/calcul, ~2x plus rapide sur Apple. Peut changer le rendu ; relance nécessaire.",
      "Experimental (macOS): reduced precision (half) on fragment/compute shaders, ~2x faster on Apple. May change rendering; restart required."},
@@ -314,6 +317,7 @@ struct Choix {
     int carte = 0;         // 0 automatique, puis les cartes de g_cartes
     int vibration = 100;   // 0 à 100
     int overlap = 0;       // Settings::overlap_upload (essai macOS)
+    int desw = 1;          // Settings::deswizzle_gpu
     int fp16 = 0;          // Settings::fp16 (essai macOS)
     int optimal_layouts = 0;   // Settings::optimal_layouts (essai macOS)
     int volume = 100;      // 0 à 100
@@ -380,6 +384,7 @@ Choix choix_de(const Settings& s) {
     c.taille = std::clamp(s.menu_size, 1, 3) - 1;
     c.cadence = s.frame_pacing;
     c.overlap = s.overlap_upload;
+    c.desw = s.deswizzle_gpu;
     c.fp16 = s.fp16;
     c.optimal_layouts = s.optimal_layouts;
     c.brouillard = s.volumetric_fog;
@@ -415,6 +420,7 @@ void vers(const Choix& c, Settings& s) {
     s.menu_size = c.taille + 1;
     s.frame_pacing = c.cadence != 0;
     s.overlap_upload = c.overlap != 0;
+    s.deswizzle_gpu = c.desw != 0;
     s.fp16 = c.fp16 != 0;
     s.optimal_layouts = c.optimal_layouts != 0;
     s.volumetric_fog = c.brouillard != 0;
@@ -474,6 +480,7 @@ void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
 void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
 void ap_overlap(int v) { settings_vivants().overlap_upload = v != 0; }   // lu à chaque envoi (vk_render.cpp)
+void ap_desw(int v) { settings_vivants().deswizzle_gpu = v != 0; }         // lu à chaque envoi (vk_render.cpp)
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 void ap_fov(int v) { settings_vivants().fov = v; }                      // relu à chaque image (vk_render.cpp)
 
@@ -525,6 +532,7 @@ void lignes_init() {
     choix(V_GRAPHISMES, "carte", &Choix::carte, (int)g_cartes.size(), tx_carte, true, "gpu");
 #ifndef _WIN32   // envoi des textures en chevauchement : essai macOS (vk_render.cpp), comme le brouillard sous Linux
     choix(V_GRAPHISMES, "overlap", &Choix::overlap, 1, tx_oui_non, false, "overlap_upload", ap_overlap);
+    choix(V_GRAPHISMES, "desw", &Choix::desw, 1, tx_oui_non, false, "deswizzle_gpu", ap_desw);
 #endif
 #ifdef __APPLE__   // essais macOS : précision réduite / dispositions optimales (relance)
     choix(V_GRAPHISMES, "fp16", &Choix::fp16, 1, tx_oui_non, true, "fp16");
@@ -646,6 +654,7 @@ bool valeur_changee(const std::string& groupe) {
     if (groupe == "language") return g_c.langue != g_ecrit.langue;
     if (groupe == "vibration") return g_c.vibration != g_ecrit.vibration;
     if (groupe == "overlap_upload") return g_c.overlap != g_ecrit.overlap;
+    if (groupe == "deswizzle_gpu") return g_c.desw != g_ecrit.desw;
     if (groupe == "fp16") return g_c.fp16 != g_ecrit.fp16;
     if (groupe == "optimal_layouts") return g_c.optimal_layouts != g_ecrit.optimal_layouts;
     if (groupe == "volumetric_fog") return g_c.brouillard != g_ecrit.brouillard;
@@ -677,6 +686,7 @@ void sync_ecrit(const std::string& groupe) {
     else if (groupe == "language") g_ecrit.langue = g_c.langue;
     else if (groupe == "vibration") g_ecrit.vibration = g_c.vibration;
     else if (groupe == "overlap_upload") g_ecrit.overlap = g_c.overlap;
+    else if (groupe == "deswizzle_gpu") g_ecrit.desw = g_c.desw;
     else if (groupe == "fp16") g_ecrit.fp16 = g_c.fp16;
     else if (groupe == "optimal_layouts") g_ecrit.optimal_layouts = g_c.optimal_layouts;
     else if (groupe == "volumetric_fog") g_ecrit.brouillard = g_c.brouillard;
