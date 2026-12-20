@@ -1,6 +1,18 @@
 # P0 Subplan — Measurement Foundation, task-by-task
 
 **Parent spec:** `docs/plans/specs/phase-p0-spec.md` (v2) · **Status:** executable · **Written:** 2026-12-18
+**Completion state 2026-12-20:** T1–T5 landed in prior sessions (schema v2 in vk_render.cpp with exact
+gpu attribution; T5 evidence closed today — protocol §4.3: writer 6 µs/frame microbench + total cost
+unresolvable below noise). T8/T14/T15 verified in arm.py (T14 amended today: env pinning — recomp.ini
+was silently contaminating arms). T16/T17/T18 done today: noise floor protocol §3a (medians reproduce
+0.1–0.5 % under frame-indexed replay), protocol frozen v1.0, `work/perf/baseline-p0.md` published
+(internal 3440×1440: heavy median 17.35 ms / gpu 18.1 ms — native ultrawide does NOT hold 60 fps).
+T13 mutation-validation matrix: **published 2026-12-20** in `docs/plans/p0-oracle-lanes.md` —
+oracle v3 (witness gate, three-valued verdicts, tamper-validated comparator), 3 clean passes,
+prefill catastrophic control detected end-to-end, wrong-copy/stale-desc/no-barrier documented as
+fired-but-undetected blind spots with reach analysis. Checkbox stays open pending one owner
+decision: mutation hooks are env-gated dev-build instrumentation, not compile-time flags in a test
+branch as the task text specifies — ratify the deviation or implement compile-time isolation.
 **Convention:** each task is atomic-commitable; evidence in commit messages; nothing ships without its acceptance check.
 
 ---
@@ -22,17 +34,17 @@
 
 ### Tasks
 
-- [ ] **T1. Frame-id-attributed GPU timing.** Tag recordings at `ft_start` with `(guest_frame, submit_serial)`; per-frame-id accumulation map with completion-aware eviction; `g_ft_last` replaced by keyed lookup. Acceptance: trace shows `gpu_frame_id == frame` for ≥95% of frames in a normal run (document the residual — cross-frame queue overlap is legitimate).
-- [ ] **T2. Workload counters.** Add/count: passes (end_render completions), dispatches, copies (buffer/texture/copyTexture paths), submits by call-site class, descriptor allocs (`vkAllocateDescriptorSets`), descriptor writes (`vkUpdateDescriptorSets` + element count), texset binds, fence flushes, RT switches. Most counters already have natural increment sites — wire them into a per-frame struct reset at frame start. Acceptance: counters validated against known frames (boot frame ~10 draws documented; sanity-check counts by eye in one log).
-- [ ] **T3. Phase timers.** Per-frame accumulation of translate/record/submit/enqueue/present/wait using `Phase`-style RAII at the existing call sites (nvn_exec list processing, submit_locked, flush paths, acquire, present). Acceptance: column sums don't exceed frame interval by more than overhead noise; unaccounted time is visible as a derived column, never negative-massaged.
-- [ ] **T4. CSV writer v2.** New `RECOMP_TRACE_CSV` output keyed `(frame, present_serial)` with schema v1; header documents proxy semantics; flush-per-row (crash-safe) as today. Acceptance: file survives SIGTERM mid-run with all completed rows.
-- [ ] **T5. Overhead measurement + calibration doc.** Trace-on/off delta; the three-config calibration table written into `measurement-protocol.md`. Acceptance: protocol §calibration exists with real numbers.
+- [x] **T1. Frame-id-attributed GPU timing.** Tag recordings at `ft_start` with `(guest_frame, submit_serial)`; per-frame-id accumulation map with completion-aware eviction; `g_ft_last` replaced by keyed lookup. Acceptance: trace shows `gpu_frame_id == frame` for ≥95% of frames in a normal run (document the residual — cross-frame queue overlap is legitimate).
+- [x] **T2. Workload counters.** Add/count: passes (end_render completions), dispatches, copies (buffer/texture/copyTexture paths), submits by call-site class, descriptor allocs (`vkAllocateDescriptorSets`), descriptor writes (`vkUpdateDescriptorSets` + element count), texset binds, fence flushes, RT switches. Most counters already have natural increment sites — wire them into a per-frame struct reset at frame start. Acceptance: counters validated against known frames (boot frame ~10 draws documented; sanity-check counts by eye in one log).
+- [x] **T3. Phase timers.** Per-frame accumulation of translate/record/submit/enqueue/present/wait using `Phase`-style RAII at the existing call sites (nvn_exec list processing, submit_locked, flush paths, acquire, present). Acceptance: column sums don't exceed frame interval by more than overhead noise; unaccounted time is visible as a derived column, never negative-massaged.
+- [x] **T4. CSV writer v2.** New `RECOMP_TRACE_CSV` output keyed `(frame, present_serial)` with schema v1; header documents proxy semantics; flush-per-row (crash-safe) as today. Acceptance: file survives SIGTERM mid-run with all completed rows.
+- [x] **T5. Overhead measurement + calibration doc.** Trace-on/off delta; the three-config calibration table written into `measurement-protocol.md`. Acceptance: protocol §calibration exists with real numbers.
 
 ## WS2 — Scene landmarks
 
 - [x] **T6. Landmark feasibility investigation.** What the game exposes: mission id / in-mission timer / checkpoint flags in memory or logs (use debug-menu memory infrastructure; worst case the perf-log draw/pass histogram transitions are the landmarks). Timeboxed ½ day. Output: decision — landmark-driven or signature-matched scenes.
 - [x] **T7. Canonical scene validation + heaviness.** Measure the workload signature distribution across the current `holda.ks` run; compare against a heavier candidate segment (steer into ground-unit-heavy portions / later mission segments). Decide: keep holda with documented lightness, or extend/replace. Acceptance: canonical scene documented WITH its signature histogram and the heaviness verdict.
-- [ ] **T8. Scene-matching acceptance check.** Implement signature-tolerance matching in the runner analysis: a run row carries `scene_match: accept/reject` with the deviation detail. Reject rows are reported, never silently dropped. Acceptance: deliberate wrong-scene run is rejected in the dummy test.
+- [x] **T8. Scene-matching acceptance check.** Implement signature-tolerance matching in the runner analysis: a run row carries `scene_match: accept/reject` with the deviation detail. Reject rows are reported, never silently dropped. Acceptance: deliberate wrong-scene run is rejected in the dummy test.
 - [x] **T9. Bad-regime reachability proof.** Stress-scene run in reference config showing regime occupancy >0 (submission-cost regime marker per the fif3 analysis). Acceptance: documented evidence the bad tail is measurable — otherwise tail-elimination claims are untestable and P2's R6 gets re-scoped honestly.
 
 ## WS3 — Oracle lanes
@@ -44,14 +56,14 @@
 
 ## WS4 — Arm runner
 
-- [ ] **T14. `work/perf/arm.py`.** LaunchServices-path launch; owned-PID lifecycle; per-arm sandbox (save dir + cache copies, never deletes caller paths); provenance row (git rev, binary hash, driver name/version from in-process evidence, OS, dimensions, cache seeds, config hashes, scene verdict, coverage). Fail-closed rows. Acceptance: one dummy end-to-end arm + negative test (missing keyscript → rejected row).
-- [ ] **T15. Driver-proof plumbing (shared with P1-WS1).** In-process logging of vkGetPhysicalDeviceProperties driverVersion+deviceName+loader evidence at startup — every run row carries it. Acceptance: rows show driver identity; a MoltenVK-pinned run and future KK run are distinguishable in the row alone.
+- [x] **T14. `work/perf/arm.py`.** LaunchServices-path launch; owned-PID lifecycle; per-arm sandbox (save dir + cache copies, never deletes caller paths); provenance row (git rev, binary hash, driver name/version from in-process evidence, OS, dimensions, cache seeds, config hashes, scene verdict, coverage). Fail-closed rows. Acceptance: one dummy end-to-end arm + negative test (missing keyscript → rejected row).
+- [x] **T15. Driver-proof plumbing (shared with P1-WS1).** In-process logging of vkGetPhysicalDeviceProperties driverVersion+deviceName+loader evidence at startup — every run row carries it. Acceptance: rows show driver identity; a MoltenVK-pinned run and future KK run are distinguishable in the row alone.
 
 ## WS5 — Statistics protocol
 
-- [ ] **T16. A/A noise floor.** Two identical-config interleaved runs at internal 3440×1440; publish per-metric noise dispersion — the noninferiority margins derive from this, not from vibes.
-- [ ] **T17. `measurement-protocol.md` frozen.** Counterbalanced A/B design, sample caps, margins from T16, inconclusive verdict, regime occupancy/entries/dwell metrics, frozen-conditions checklist, calibration section from T5. Acceptance: document committed; P1 spec references confirmed accurate.
-- [ ] **T18. Baseline capture.** Reference config baseline at internal 3440×1440 per protocol; `work/perf/baseline-p0.md` published. **This is the P0 milestone gate.**
+- [x] **T16. A/A noise floor.** Two identical-config interleaved runs at internal 3440×1440; publish per-metric noise dispersion — the noninferiority margins derive from this, not from vibes.
+- [x] **T17. `measurement-protocol.md` frozen.** Counterbalanced A/B design, sample caps, margins from T16, inconclusive verdict, regime occupancy/entries/dwell metrics, frozen-conditions checklist, calibration section from T5. Acceptance: document committed; P1 spec references confirmed accurate.
+- [x] **T18. Baseline capture.** Reference config baseline at internal 3440×1440 per protocol; `work/perf/baseline-p0.md` published. **This is the P0 milestone gate.**
 
 ---
 
