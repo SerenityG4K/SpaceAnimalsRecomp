@@ -34,6 +34,7 @@
 // dans cpu.h, dont l'empreinte recompile tout le jeu (même motif que rt_stall_begin, vk_render.cpp).
 double rt_vclock_hz();
 void rt_vclock_frame_boundary();
+void rt_vclock_note_present_thread(uint64_t tid);   // runtime.cpp — disque virtuel (svc_fs.cpp)
 
 namespace hos {
 namespace {
@@ -490,6 +491,7 @@ NVN(nvnQueuePresentTexture) {   // (queue, window, index)
     // retour de cette présentation — le compteur invité avance d'un budget entier ici, nulle part
     // ailleurs (runtime.cpp). Sans effet quand RECOMP_VIRTUAL_CLOCK_HZ n'est pas posée.
     rt_vclock_frame_boundary();
+    rt_vclock_note_present_thread(current_thread_id());   // disque virtuel : ce fil ne peut pas attendre d'échéance d'image
     uint64_t f = ++g_frame;
     hid_frame_sample(f);   // mode RECOMP_KEY_SCRIPT_FRAMES : un échantillon Npad par image, sur ce fil
     {   // diagnostic : RECOMP_FRAME_TRACE=N[-M] trace les svc longs pendant la production des images N..M

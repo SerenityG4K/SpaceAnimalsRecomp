@@ -22,6 +22,14 @@
 #include <numeric>
 #include <fstream>
 
+// runtime.cpp : horloge virtuelle de l'oracle (RECOMP_VIRTUAL_CLOCK_HZ). Déclarées ici plutôt que
+// dans cpu.h, dont l'empreinte recompile tout le jeu (même motif que rt_stall_begin, vk_render.cpp).
+// rt_vclock_frames lit le compteur d'images SANS consommer de micro-pas (contrairement à rt_cntvct) :
+// la boucle d'attente du disque virtuel le scrute à haute fréquence.
+double rt_vclock_hz();
+uint64_t rt_vclock_frames();
+uint64_t rt_vclock_present_tid();
+
 namespace fs = std::filesystem;
 
 namespace hos {
@@ -375,13 +383,104 @@ Romfs& romfs() {
     return *r;
 }
 
+// ---------------------------------------------------- disque virtuel de
+// l'oracle RECOMP_FS_VDISK_KBPF=kib (défaut 2048) — engagé SEULEMENT quand l'horloge virtuelle
+// tourne (oracle, jamais en jeu) : chaque lecture romfs bloque le fil appelant jusqu'à ce que le
+// compteur d'images atteigne l'échéance de la « chaîne » de lectures, en virgule fixe (1/1024
+// d'image). Pourquoi : sans cela, les fils de flux du jeu lisent au rythme de l'horloge murale de
+// l'hôte pendant que la simulation avance au rythme des images — la course entre les deux fait
+// basculer l'ouverture des portes de chargement de quelques images d'une exécution à l'autre
+// (mesuré 2026-12-20 : flux de téléversements GPU identiques à l'octet près mais décalés
+// d'exactement 5 images entre jumeaux à entrées identiques, séquences de dégagement des modales
+// décalées en cascade, positions des anneaux divergentes en jeu — la divergence s'installe alors
+// en déphasage permanent). Le disque virtuel quantifie l'achèvement de chaque lecture aux
+// frontières d'images : l'arrivée des données devient une fonction du nombre d'images, comme le
+// reste de la simulation sous horloge virtuelle.
+//
+// La « chaîne » rend les rafales cumulatives : l'échéance d'une lecture part de la fin de la
+// précédente quand celle-ci est encore dans le futur — dix lectures d'1 Mio ne finissent pas
+// toutes dans la même image mais s'étalent sur dix images de budget. Le compteur d'images est
+// lu par rt_vclock_frames, qui ne consomme pas de micro-pas : la boucle d'attente le scrute à
+// haute fréquence sans fuiter de temps virtuel.
+std::atomic<uint64_t> g_vdisk_chain_fp{0};   // échéance de chaîne, en 1024e d'image
+
+double fs_vdisk_kbpf() {
+    static const double v = [] {
+        if (const char* e = getenv("RECOMP_FS_VDISK_KBPF"); e && *e) {
+            const double x = atof(e);
+            if (x > 0.0) return x;
+        }
+        // 2 Mio/image ≈ 120 Mio/s virtuels à 60 i/s — calibré 2026-12-20 : le flux naturel mesuré
+        // en jeu dense est ~480 Kio/image en moyenne, donc à 512 le disque devient le goulot
+        // partout (boot gonflé de 900 à 2000 images) ; à 8192 le boot ne se comprime presque plus
+        // (1300 contre 1400 images — le plancher est la séquence d'entrées) : le genou est à
+        // ~2048, qui ne bride que les rafales.
+        return 2048.0;
+    }();
+    return v;
+}
+
+void fs_vdisk_wait(uint64_t bytes) {
+    if (rt_vclock_hz() <= 0.0 || !bytes) return;
+    const double kbpf = fs_vdisk_kbpf();
+    if (kbpf <= 0.0) return;
+    const uint64_t cost = (uint64_t)((bytes / 1024.0) / kbpf * 1024.0 + 0.5);   // 1024e d'image
+    const uint64_t now = rt_vclock_frames();
+    // Avant la première présentation le compteur d'images est figé à 0 : aucune échéance ne
+    // pourrait jamais être atteinte. Ces lectures de boot amont restent instantanées — sans
+    // effet sur la reproductibilité, la timeline de l'oracle ne commence qu'aux présentations.
+    if (!now) return;
+    // Le fil de présentation ne peut pas attendre d'échéance d'image : il produit lui-même les
+    // frontières qui les franchissent. Ses lectures — synchrones par construction, donc
+    // reproductibles — sautent l'attente et n'alimentent pas la chaîne.
+    if (current_thread_id() == rt_vclock_present_tid()) return;
+    const uint64_t now_fp = now << 10;
+    // Chaine cumulative — CAS bouclé : en pratique un seul fil de flux, mais la boucle couvre
+    // les lectures concurrentes sans verrou.
+    uint64_t chain = g_vdisk_chain_fp.load(std::memory_order_relaxed);
+    uint64_t end_fp;
+    for (;;) {
+        const uint64_t base = chain > now_fp ? chain : now_fp;
+        end_fp = base + cost;
+        if (g_vdisk_chain_fp.compare_exchange_weak(chain, end_fp, std::memory_order_relaxed,
+                                                   std::memory_order_relaxed))
+            break;
+    }
+    const uint64_t cible = end_fp >> 10;   // image dans laquelle la lecture devient visible
+    if (cible <= now) return;              // déjà visible dans l'image courante
+    auto t0 = std::chrono::steady_clock::now();
+    uint64_t progres = rt_vclock_frames();
+    while (rt_vclock_frames() < cible) {
+        const uint64_t f = rt_vclock_frames();
+        if (f != progres) {
+            progres = f;
+            t0 = std::chrono::steady_clock::now();
+        } else if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > 10.0) {
+            static std::atomic<int> nruns{0};
+            if (nruns.fetch_add(1) < 8)
+                HLOG("fs", "vdisk: frame counter stalled 10 s while waiting for frame %llu — escaping "
+                           "(deadlock guard; determinism no longer guaranteed this run)",
+                     (unsigned long long)cible);
+            break;
+        }
+#ifdef _WIN32
+        Sleep(1);
+#else
+        struct timespec ts{0, 200000};
+        nanosleep(&ts, nullptr);
+#endif
+    }
+}
+
 std::shared_ptr<Service> make_romfs_storage() {
     return svc("fs:IStorage(romfs)", [](Request& r) {
         switch (r.cmd) {
         case 0: {   // Read(offset, size) → B
             uint64_t off = r.arg<uint64_t>(0), size = r.arg<uint64_t>(8);
             auto b = r.out_buf();
-            romfs().read(off, guest_ptr<uint8_t>(b.addr), std::min(size, b.size));
+            const uint64_t nlo = std::min(size, b.size);
+            romfs().read(off, guest_ptr<uint8_t>(b.addr), nlo);
+            fs_vdisk_wait(nlo);   // disque virtuel de l'oracle : achèvement quantifié aux images
             return true;
         }
         case 4: r.push<uint64_t>(romfs().total); return true;   // GetSize

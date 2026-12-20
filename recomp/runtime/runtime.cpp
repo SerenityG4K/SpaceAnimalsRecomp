@@ -472,6 +472,25 @@ void rt_vclock_frame_boundary() {
     g_vc_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
+// Lecture brute du compteur d'images de l'horloge virtuelle — SANS consommer de micro-pas
+// (contrairement à rt_cntvct, qui fait avancer g_vc_reads à chaque appel). Destinée aux boucles
+// d'attente de l'oracle hors fil du jeu (disque virtuel de svc_fs.cpp) qui scrutent l'avancement
+// des images à haute fréquence : passer par rt_cntvct y épuiserait le budget de micro-pas de
+// l'image en cours et risquerait l'échappatoire anti-blocage (fuite de temps virtuel). 0 quand
+// l'horloge virtuelle n'est pas engagée (g_vc_frames ne bouge alors jamais).
+uint64_t rt_vclock_frames() {
+    return g_vc_frames.load(std::memory_order_relaxed);
+}
+
+// Fil de présentation de l'horloge virtuelle — enregistré à chaque présentation (hle_gfx.cpp)
+// pour que le disque virtuel (svc_fs.cpp) puisse reconnaître le fil qui produit les images :
+// s'il lisait en attendant une échéance d'image, il s'attendrait lui-même (blocage jusqu'à
+// l'échappatoire). Ses lectures — synchrones par construction — sautent donc l'attente, comme
+// celles d'avant la première présentation.
+std::atomic<uint64_t> g_vclock_present_tid{0};
+void rt_vclock_note_present_thread(uint64_t tid) { g_vclock_present_tid.store(tid, std::memory_order_relaxed); }
+uint64_t rt_vclock_present_tid() { return g_vclock_present_tid.load(std::memory_order_relaxed); }
+
 static uint64_t rt_vclock_cntvct() {
     const double budget = (double)rt_cntfrq() / rt_vclock_hz();   // ticks du compteur invité par image
     const uint64_t fr = g_vc_frames.load(std::memory_order_relaxed);
