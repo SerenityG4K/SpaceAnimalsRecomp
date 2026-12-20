@@ -420,11 +420,37 @@ double fs_vdisk_kbpf() {
     return v;
 }
 
+// Surcoût fixe par lecture, en 1024e d'image (RECOMP_FS_VDISK_SEEKFP, défaut 512 = 0,5 image).
+// Pourquoi : la chaîne n'absorbe le bruit du traitement inter-lectures que tant qu'elle reste
+// dans le futur au moment où la lecture suivante est émise (base = chaîne, donc échéance purement
+// fonction des tailles). Or pour les petites lectures le coût volumique est minuscule — quelques
+// millièmes d'image — alors que le traitement par le fil de flux (copie, décompression, ordonnancement
+// du réveil) se mesure en millisecondes : la chaîne expirait avant chaque réémission, base retombait
+// sur now_fp et l'image exacte d'émission (±1-2 selon l'ordonnancement hôte) devenait l'échéance —
+// la porte de fin de chargement basculait alors de dizaines d'images entre jumeaux (mesuré 2026-12-20 :
+// entraînement démarrant ~3350±50, en cascade sur tout le script didacticiel). Le surcoût — l'équivalent
+// d'un temps de recherche — maintient la chaîne dans le futur pour les rafales denses : tant que le
+// traitement reste sous ~8 ms par lecture, l'échéance devient une fonction pure du nombre et de la
+// taille des lectures. Résidu connu : ±1 image possible quand le traitement franchit une frontière
+// malgré tout (dernier drapeau posé après la toute dernière lecture) — absorbé en aval par les
+// points de resynchronisation à entrées du script d'oracle.
+double fs_vdisk_seekfp() {
+    static const double v = [] {
+        if (const char* e = getenv("RECOMP_FS_VDISK_SEEKFP"); e && *e) {
+            const double x = atof(e);
+            if (x >= 0.0) return x;
+        }
+        return 512.0;   // 0,5 image ≈ 8,3 ms à 60 i/s — couvre le bruit de traitement usuel
+    }();
+    return v;
+}
+
 void fs_vdisk_wait(uint64_t bytes) {
     if (rt_vclock_hz() <= 0.0 || !bytes) return;
     const double kbpf = fs_vdisk_kbpf();
     if (kbpf <= 0.0) return;
-    const uint64_t cost = (uint64_t)((bytes / 1024.0) / kbpf * 1024.0 + 0.5);   // 1024e d'image
+    const uint64_t cost = (uint64_t)((bytes / 1024.0) / kbpf * 1024.0 + 0.5)
+                        + (uint64_t)(fs_vdisk_seekfp() + 0.5);   // 1024e d'image + recherche
     const uint64_t now = rt_vclock_frames();
     // Avant la première présentation le compteur d'images est figé à 0 : aucune échéance ne
     // pourrait jamais être atteinte. Ces lectures de boot amont restent instantanées — sans
