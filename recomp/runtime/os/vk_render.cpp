@@ -3303,6 +3303,21 @@ void flush_tex_writes() {
     g.tex_pending.clear();
 }
 void lie_tombe(uint32_t binding, uint32_t element);
+// ---- injections de défauts volontaires (P0-T13, validation de l'oracle — JAMAIS en mesure ni en production)
+// Chaque variable règle une cadence : la N-ième occurrence est frappée. Un défaut qui ne peut pas faire
+// échouer une voie de l'oracle n'y est pas détectable ; la matrice de détection est publiée dans
+// docs/plans/p0-oracle-lanes.md.
+uint32_t mutate_rate(const char* env) {
+    static std::map<const char*, uint32_t> cache;
+    auto it = cache.find(env);
+    if (it != cache.end()) return it->second;
+    const char* e = getenv(env);
+    uint32_t r = 0;
+    if (e && *e) r = (uint32_t)std::max(1, atoi(e));
+    cache[env] = r;
+    return r;
+}
+
 void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const VkDescriptorImageInfo& ii) {
     lie_tombe(binding, element);   // cache des liaisons : ce descripteur change
     static const bool groupe = getenv("RECOMP_TEX_WRITE_BATCH") != nullptr;
@@ -3326,6 +3341,15 @@ void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const 
         } else {
             g_slot_vue.erase(sk);
         }
+    }
+    const uint32_t mr = mutate_rate("RECOMP_MUTATE_STALE_DESC");
+    if (mr && g.tex_writes % mr == 0) {
+        // Descripteur périmé injecté : la comptabilité croit la liaison faite, l'emplacement garde la vue
+        // précédente — la classe de défaut qu'une promotion de cache de descripteurs mal invalidée produirait.
+        static uint64_t fired = 0;
+        if (++fired == 1 || fired % 50 == 0)
+            HLOG("vk", "MUTATION stale-desc: %llu writes dropped so far (rate %u)", (unsigned long long)fired, mr);
+        return;
     }
     g.tex_pending.push_back({binding, element, type, ii});
     if (!groupe) flush_tex_writes();
@@ -3973,7 +3997,18 @@ void end_render(int why) {
     di.pMemoryBarriers = &mb;
     di.imageMemoryBarrierCount = nib;
     di.pImageMemoryBarriers = nib ? ibs : nullptr;
-    vkCmdPipelineBarrier2(g.cb, &di);
+    const uint32_t mr_nb = mutate_rate("RECOMP_MUTATE_NO_BARRIER");
+    static uint64_t nb_seen = 0, nb_fired = 0;
+    nb_seen++;
+    if (mr_nb && nb_seen % mr_nb == 0) {
+        // Barrière manquante injectée : la passe se referme sans ordonnancement vers la suite — la classe
+        // de défaut qu'une fusion de passes ou un allègement de barrières trop agressif produirait.
+        if (++nb_fired == 1 || nb_fired % 50 == 0)
+            HLOG("vk", "MUTATION no-barrier: %llu end_render barriers dropped so far (rate %u)",
+                 (unsigned long long)nb_fired, mr_nb);
+    } else {
+        vkCmdPipelineBarrier2(g.cb, &di);
+    }
     if (vs_rt_all) g.vs_rt_epoch++;
     g.att.clear();
     passts_write(1);   // RECOMP_PASS_TS : borne de fin de passe (après l'émission des barrières)
@@ -5692,6 +5727,25 @@ bool upload_packaged(Image& im) {
             r.im = &im;
             g_desw_rehash.push_back(r);
         }
+    }
+    const uint32_t mr_wc = mutate_rate("RECOMP_MUTATE_WRONG_COPY");
+    static uint64_t wc_seen = 0, wc_fired = 0;
+    wc_seen++;
+    if (mr_wc && wc_seen % mr_wc == 0 && !regions.empty() && regions[0].imageExtent.height > 3 * unit) {
+        // Copie fausse injectée : la première tranche perd son tiers de queue — contenu faux sans aucun
+        // risque de débordement (raccourcir une copie ne lit que moins). La classe de défaut qu'un calcul
+        // d'offset ou de niveau de copie erroné produirait ; l'amplitude est volontairement franche pour
+        // que la voie de l'oracle ne puisse pas passer à côté (une ligne seule se cacherait sous les
+        // seuils perceptuels — enseignement consigné dans la matrice de détection). La nouvelle hauteur
+        // reste alignée au bloc des formats compressés : une copie invalide au sens VUID testerait la
+        // classe « commande rejetée », pas la classe « copie fausse ».
+        const uint32_t h0 = regions[0].imageExtent.height;
+        uint32_t nh = h0 - h0 / 3;
+        nh -= nh % unit;
+        if (nh >= unit && nh < h0) regions[0].imageExtent.height = nh;
+        if (++wc_fired == 1 || wc_fired % 50 == 0)
+            HLOG("vk", "MUTATION wrong-copy: %llu uploads row-truncated so far (rate %u)",
+                 (unsigned long long)wc_fired, mr_wc);
     }
     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
     static const bool fast_barrier = getenv("RECOMP_FAST_UPLOAD_BARRIER") != nullptr;
