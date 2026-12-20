@@ -736,6 +736,7 @@ void imports_init();   // tampon de retour des calculs et journal du budget des 
 bool desw_pret();
 bool desw_actif();
 void desw_verify_sweep();
+void desw_rehash_sweep();
 #ifdef __APPLE__
 bool init_dummy_descriptors();
 #endif
@@ -3254,6 +3255,7 @@ void transit_tailler() {
 
 void free_done_staging() {
     desw_verify_sweep();   // comparaisons du désentrelacement GPU mûres (avant tout recyclage de transit)
+    desw_rehash_sweep();   // contrôle copie nulle : la source n'a pas bougé pendant que le GPU la lisait
     const uint64_t done = gpu_done_serial();
     const auto t0 = std::chrono::steady_clock::now();
     for (auto& s : g.slots) {
@@ -4524,6 +4526,25 @@ struct DeswVerify {
 std::deque<DeswVerify> g_desw_verify;
 uint64_t g_desw_verify_ok = 0, g_desw_verify_bad = 0;
 
+// Contrôle post-achèvement du chemin copie nulle (risque C2 de docs/plans/specs/gpu-deswizzle-spec.md) : les ouvriers
+// empreintent la source avant que le calcul ne l'ait lue sur GPU ; une réécriture transitoire ensuite effacée
+// laisserait une image périmée en cache pour toujours (l'empreinte y répond toujours). Quand la soumission est
+// finie — le GPU ne lit plus — l'empreinte éparse est refaite et comparée ; différente, l'image envoyée est
+// suspecte : invalidée, elle repart d'un contenu certain au prochain usage. RECOMP_DESW_REHASH=0 : jamais (essais).
+struct DeswRehash {
+    uint64_t serial = 0, addr = 0, n = 0, eparse = 0, up_frame = 0;
+    const Image* im = nullptr;
+};
+std::deque<DeswRehash> g_desw_rehash;
+uint64_t g_desw_rehash_ok = 0, g_desw_rehash_invalide = 0, g_desw_rehash_sautes = 0;
+bool desw_rehash_actif() {
+    static const bool v = [] {
+        const char* e = getenv("RECOMP_DESW_REHASH");
+        return !(e && *e == '0');
+    }();
+    return v;
+}
+
 void desw_verify_sweep() {
     if (g_desw_verify.empty()) return;
     const uint64_t done = gpu_done_serial();
@@ -4945,6 +4966,43 @@ uint64_t empreinte_eparse(uint64_t addr, uint64_t n) {
         h = hash_bloc(t, sizeof t);
     }
     return h ? h : 1;
+}
+
+// Balayage du contrôle copie nulle, mûri à la série chronologique comme le recyclage du transit (même garantie :
+// le GPU ne lit plus la source). L'entrée de g.images est retrouvée par identité de l'objet, sans la déréférencer
+// tant qu'elle n'est pas retrouvée — elle a pu être détruite depuis l'envoi.
+void desw_rehash_sweep() {
+    if (g_desw_rehash.empty()) return;
+    const uint64_t done = gpu_done_serial();
+    while (!g_desw_rehash.empty() && g_desw_rehash.front().serial <= done) {
+        DeswRehash r = g_desw_rehash.front();
+        g_desw_rehash.pop_front();
+        Image* im = nullptr;
+        for (auto& kv : g.images)
+            if (&kv.second == r.im) { im = &kv.second; break; }
+        // sauté : image détruite, ré-envoyée depuis (up_frame ou empreinte ont bougé — l'envoi plus récent porte
+        // son propre contrôle), ou la source n'est plus lisible (rendue au système ; le contrôle à l'usage veille)
+        if (!im || im->up_frame != r.up_frame || im->eparse != r.eparse || !mem_valid(r.addr, r.n)) {
+            g_desw_rehash_sautes++;
+            continue;
+        }
+        if (empreinte_eparse(r.addr, r.n) == r.eparse) {
+            g_desw_rehash_ok++;
+            if (g_desw_rehash_ok == 1 || g_desw_rehash_ok % 100 == 0)   // preuve de vie du contrôle, tarif du verify
+                HLOG("vk", "zero-copy rehash: %llu textures unchanged in flight (%llu skipped)",
+                     (unsigned long long)g_desw_rehash_ok, (unsigned long long)g_desw_rehash_sautes);
+            continue;
+        }
+        im->initialized = false;   // renvoyée à cet usage (image_to_general), d'un contenu relu et certain
+        g_lie_evt++;
+        g.tex_reuploads++;
+        g_desw_rehash_invalide++;
+        HLOG("vk", "frame %llu: zero-copy deswizzle source of texture %llx changed in flight (%llu KB): image "
+                   "discarded, re-uploaded at next use (%llu ok, %llu invalidated, %llu skipped)",
+             (unsigned long long)g.cur_frame, (unsigned long long)r.addr, (unsigned long long)(r.n >> 10),
+             (unsigned long long)g_desw_rehash_ok, (unsigned long long)g_desw_rehash_invalide,
+             (unsigned long long)g_desw_rehash_sautes);
+    }
 }
 
 // ---- données des textures rendues à Windows après l'envoi (recomp.ini : texture_release ; voir memory.cpp) ----
@@ -5623,6 +5681,16 @@ bool upload_packaged(Image& im) {
                     deswizzle_level((const uint8_t*)GPTR(im.addr + layer * layer_stride + vv.soff),
                                     v.ref.data() + layer * doff + vv.doff, vv.wbytes, vv.rows, vv.bh);
             g_desw_verify.push_back(std::move(v));
+        }
+        if (!copie_src && desw_rehash_actif()) {   // copie nulle seule : la copie en transit est déjà l'instantané
+            DeswRehash r;
+            r.serial = g.submitted + (g.recording ? 1 : 0);   // série de la soumission de cet enregistrement
+            r.addr = im.addr;
+            r.n = src_total;
+            r.eparse = im.eparse;
+            r.up_frame = g.cur_frame;
+            r.im = &im;
+            g_desw_rehash.push_back(r);
         }
     }
     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
