@@ -30,6 +30,11 @@
 #include <unordered_map>
 #include <utility>
 
+// runtime.cpp : horloge virtuelle de l'oracle (RECOMP_VIRTUAL_CLOCK_HZ). Déclarées ici plutôt que
+// dans cpu.h, dont l'empreinte recompile tout le jeu (même motif que rt_stall_begin, vk_render.cpp).
+double rt_vclock_hz();
+void rt_vclock_frame_boundary();
+
 namespace hos {
 namespace {
 using namespace nvn;
@@ -481,6 +486,10 @@ NVN(nvnSyncWait) {   // (sync, délai ns)
 }
 
 NVN(nvnQueuePresentTexture) {   // (queue, window, index)
+    // Horloge virtuelle de l'oracle : la frontière d'image que le jeu observe réellement est le
+    // retour de cette présentation — le compteur invité avance d'un budget entier ici, nulle part
+    // ailleurs (runtime.cpp). Sans effet quand RECOMP_VIRTUAL_CLOCK_HZ n'est pas posée.
+    rt_vclock_frame_boundary();
     uint64_t f = ++g_frame;
     hid_frame_sample(f);   // mode RECOMP_KEY_SCRIPT_FRAMES : un échantillon Npad par image, sur ce fil
     {   // diagnostic : RECOMP_FRAME_TRACE=N[-M] trace les svc longs pendant la production des images N..M
@@ -539,7 +548,7 @@ NVN(nvnQueuePresentTexture) {   // (queue, window, index)
             }
             return x;
         }();
-        if (cap_hz > 0) {
+        if (cap_hz > 0 && rt_vclock_hz() <= 0.0) {   // ignorée sous horloge virtuelle : sa grille lirait une horloge qui n'avance plus en dormant
             static uint64_t next_tick = 0;   // échéance cntvct de fin de la présente image (fil du jeu)
             const uint64_t per = (uint64_t)((double)rt_cntfrq() / cap_hz);
             uint64_t now = rt_cntvct();

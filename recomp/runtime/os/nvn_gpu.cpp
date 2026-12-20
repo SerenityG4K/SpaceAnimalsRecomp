@@ -27,6 +27,10 @@
 #include <functional>
 #include <thread>
 
+// runtime.cpp : horloge virtuelle de l'oracle (RECOMP_VIRTUAL_CLOCK_HZ) — déclarée ici plutôt que
+// dans cpu.h, dont l'empreinte recompile tout le jeu (même motif que rt_stall_begin, vk_render.cpp).
+double rt_vclock_hz();
+
 namespace hos {
 extern std::atomic<const char*> g_gpu_phase;   // ce que fait le fil du GPU (vk_render.cpp, surveillance des blocages)
 namespace nvn {
@@ -107,6 +111,9 @@ int max_in_flight() {
 
 // Attente précise jusqu'à un tick (minuteur haute résolution, puis attente active < 0,3 ms).
 void wait_until_tick(uint64_t tick) {
+    // Horloge virtuelle : les deux voies appelantes sont déjà court-circuitées ; garde contre un futur
+    // appelant — le temps invité n'avance qu'aux présentations, aucune cible future n'est atteignable ici.
+    if (rt_vclock_hz() > 0.0) return;
 #ifdef _WIN32
     static thread_local HANDLE tm = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
 #endif
@@ -196,7 +203,10 @@ void run_item(Item& it) {
             if (vb <= g_last_vb) vb = g_last_vb + per;
             a_l_heure = !g_last_vb || vb == g_last_vb + per;
             g_last_vb = vb;
-            g_disp.push_back(vb);
+            // Horloge virtuelle (oracle) : l'écran est instantané — rien n'est jamais « en attente
+            // d'affichage », donc rien à compter ici (sinon la file grossirait sans être jamais lue,
+            // la contre-pression vblank étant court-circuitée dans gpu_acquire_wait).
+            if (rt_vclock_hz() <= 0.0) g_disp.push_back(vb);
             // L'image est désormais comptée dans g_disp : elle quitte g_presents ici, pas après run_item. Sinon,
             // pendant l'attente du vblank virtuel ci-dessous (jusqu'à une période), elle comptait deux fois dans
             // gpu_acquire_wait : avec 2 images en vol, le jeu ne pouvait plus commencer la suivante avant ce vblank,
@@ -217,7 +227,9 @@ void run_item(Item& it) {
             // le vblank suivant : un calage sans condition coûtait 8 % d'images sur la carte AMD intégrée (35 img/s
             // pour 60 demandées). Essayé aussi : ne caler que si l'image est prête un quart de période avant son
             // vblank ; cela annulait le gain à 120 Hz sans rien rendre à cette carte.
-            const bool cale = settings().frame_pacing;   // (lu à chaque image : le menu en jeu le change en direct)
+            // Horloge virtuelle : pas de calage — la cible de vblank est ordonnée dans le futur
+            // du compteur invité, qui n'avance qu'aux présentations ; attendre ici bloquerait le fil.
+            const bool cale = settings().frame_pacing && rt_vclock_hz() <= 0.0;   // (lu à chaque image : le menu en jeu le change en direct)
             static int suite = 0;   // images à l'heure de suite (fil du GPU seulement)
             suite = a_l_heure ? std::min(suite + 1, 100000) : 0;
             if (cale && suite > (int)(rt_cntfrq() / per) / 2) {
@@ -476,7 +488,11 @@ void gpu_acquire_wait() {
             if (tr && plein)
                 HLOG("hwait", "acquire backpressure exit after %.3f ms tid %llu", (now_us() - t0) / 1000.0,
                      (unsigned long long)trace_tid());
-            if (!vsync) return;
+            // Horloge virtuelle (oracle) : écran instantané — la contre-pression ne vient plus que
+            // du nombre d'images en vol ci-dessus. La voie vblank est court-circuitée : sa cible est
+            // ordonnée dans le futur du compteur invité, qui n'avance qu'aux présentations — produites
+            // par ce même fil — et l'attente ne finirait jamais (blocage complet, revue agy 2026-12-20).
+            if (!vsync || rt_vclock_hz() > 0.0) return;
             uint64_t now = rt_cntvct();
             while (!g_disp.empty() && g_disp.front() <= now) g_disp.pop_front();
             if ((int)g_disp.size() + g_presents < max_in_flight()) return;

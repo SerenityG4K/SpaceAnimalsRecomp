@@ -3308,12 +3308,18 @@ void lie_tombe(uint32_t binding, uint32_t element);
 // échouer une voie de l'oracle n'y est pas détectable ; la matrice de détection est publiée dans
 // docs/plans/p0-oracle-lanes.md.
 uint32_t mutate_rate(const char* env) {
-    static std::map<const char*, uint32_t> cache;
+    // keyed on string CONTENT, not pointer (pointer-keying only works while every call site passes
+    // the same merged literal — silently wrong if that ever stops being true). "0" means DISABLED,
+    // not rate-1: the old max(1, atoi()) footgun turned an explicit disable into mutate-every-occurrence.
+    static std::map<std::string, uint32_t> cache;
     auto it = cache.find(env);
     if (it != cache.end()) return it->second;
     const char* e = getenv(env);
     uint32_t r = 0;
-    if (e && *e) r = (uint32_t)std::max(1, atoi(e));
+    if (e && *e) {
+        int v = atoi(e);
+        r = v > 0 ? (uint32_t)v : 0;
+    }
     cache[env] = r;
     return r;
 }

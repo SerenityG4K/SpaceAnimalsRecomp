@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
@@ -422,10 +423,82 @@ static bool stall_try_read(uint64_t* seq, int64_t* d, int64_t* g, int64_t* r) {
     return c2 == c && !(c & 1);
 }
 
+// RECOMP_VIRTUAL_CLOCK_HZ=hz (oracle inter-vitesses — JAMAIS en jeu) : rt_cntvct cesse de lire
+// l'horloge hôte et devient une fonction du nombre d'images présentées — base = images × (cntfrq/hz),
+// plus un micro-pas monotone par lecture borné au budget de l'image. Le script du didacticiel, rythmé
+// par ce compteur, se résout alors aux mêmes numéros d'image quelle que soit la vitesse d'exécution,
+// SANS endormir le fil du jeu : le rendu garde son pipelinage asynchrone (3 images en vol),
+// contrairement à RECOMP_FRAME_CAP_HZ qui dépipelinait tout en laissant fuiter la gigue de réancrage
+// (revue agy 2026-12-20). Sous horloge virtuelle, l'écran virtuel devient instantané — pas de vblank
+// à attendre : la présentation affiche aussitôt et la contre-pression ne vient plus que du nombre
+// d'images en vol (nvn_gpu.cpp) — sinon les cibles de vblank, ordonnées dans le futur du compteur,
+// ne seraient jamais atteintes puisque le temps n'avance qu'aux présentations (blocage complet).
+// Les deux variables sont exclusives : la grille de la cap lirait une horloge qui n'avance plus
+// en dormant ; quand l'horloge virtuelle est engagée, la cap est ignorée (hle_gfx.cpp).
+namespace {
+double vc_hz_init() {
+    const char* e = getenv("RECOMP_VIRTUAL_CLOCK_HZ");
+    if (!e || !*e) return 0.0;
+    char* fin = nullptr;
+    const double x = strtod(e, &fin);
+    if (fin == e || *fin || !std::isfinite(x) || x <= 0.0 || x > 1000.0) {
+        fprintf(stderr, "[recomp] RECOMP_VIRTUAL_CLOCK_HZ=%s ignored: use a finite positive rate in Hz (<= 1000)\n", e);
+        return 0.0;
+    }
+    if (getenv("RECOMP_FRAME_CAP_HZ"))
+        fprintf(stderr, "[recomp] WARNING: RECOMP_FRAME_CAP_HZ ignored — the virtual clock supersedes it "
+                        "(the cap grid would read a clock that no longer advances by sleeping)\n");
+    fprintf(stderr, "[recomp] virtual clock engaged: rt_cntvct advances one %.4g ms budget per presented frame\n", 1e3 / x);
+    return x;
+}
+std::atomic<uint64_t> g_vc_frames{0};        // présentations passées (frontière dans nvnQueuePresentTexture)
+std::atomic<uint64_t> g_vc_reads{0};         // lectures totales (micro-pas intra-image)
+std::atomic<uint64_t> g_vc_epoch_reads{0};   // valeur de g_vc_reads à la dernière frontière
+std::atomic<uint64_t> g_vc_highwater{0};     // plus grande valeur rendue — la lecture ne recule jamais
+}  // namespace
+
+// Non déclarées dans cpu.h (son empreinte recompile tout le jeu — même motif que rt_stall_begin) ;
+// les consommateurs (hle_gfx.cpp, nvn_gpu.cpp) les déclarent localement.
+double rt_vclock_hz() {
+    static const double hz = vc_hz_init();
+    return hz;
+}
+
+// Frontière d'image de l'horloge virtuelle — appelée au sein de nvnQueuePresentTexture, la frontière
+// que le jeu observe réellement (le retour de la présentation, pas l'affichage à l'écran).
+void rt_vclock_frame_boundary() {
+    if (rt_vclock_hz() <= 0.0) return;
+    g_vc_epoch_reads.store(g_vc_reads.load(std::memory_order_relaxed), std::memory_order_relaxed);
+    g_vc_frames.fetch_add(1, std::memory_order_relaxed);
+}
+
+static uint64_t rt_vclock_cntvct() {
+    const double budget = (double)rt_cntfrq() / rt_vclock_hz();   // ticks du compteur invité par image
+    const uint64_t fr = g_vc_frames.load(std::memory_order_relaxed);
+    const uint64_t rd = g_vc_reads.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t ep = g_vc_epoch_reads.load(std::memory_order_relaxed);
+    // Micro-pas monotone borné : les boucles d'attente du jeu qui scrutent le compteur progressent
+    // d'un tick par lecture sans croiser le budget de l'image — la progression réelle reste portée
+    // par les frontières de présentation. Échappatoire anti-blocage : une boucle qui attendrait plus
+    // de quatre budgets dans une même image ne finirait jamais (la frontière ne tombe que sur la
+    // présentation, produite par ce même fil) — au-delà de quatre budgets de lectures, le micro-pas
+    // n'est plus borné. Cas dégénéré seulement : sans boucle de ce genre, jamais atteint.
+    uint64_t sub = rd - ep;   // course frontière/lecture : le repli borne haut, sans conséquence pour un harnais
+    const uint64_t cap = budget > 1.0 ? (uint64_t)budget - 1 : 0;
+    if (sub > cap && sub <= 4 * cap + 4) sub = cap;
+    uint64_t t = (uint64_t)((double)fr * budget) + sub;
+    // Monotonie : même si l'échappatoire a gonflé le micro-pas au-delà de la base des images
+    // suivantes, la valeur rendue ne recule jamais (les mesures de durée du jeu restent positives).
+    uint64_t hw = g_vc_highwater.load(std::memory_order_relaxed);
+    while (hw < t && !g_vc_highwater.compare_exchange_weak(hw, t, std::memory_order_relaxed, std::memory_order_relaxed)) {}
+    return hw < t ? t : hw;
+}
+
 uint64_t rt_cntvct() {
 #ifdef RECOMP_BENCH
     return 0x123456789ull;
 #else
+    if (rt_vclock_hz() > 0.0) return rt_vclock_cntvct();
     uint64_t seq; int64_t debut, grace, retire;
     while (!stall_try_read(&seq, &debut, &grace, &retire)) {}
     int64_t ns = host_ns();
