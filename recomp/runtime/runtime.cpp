@@ -504,7 +504,28 @@ static uint64_t rt_vclock_cntvct() {
     // n'est plus borné. Cas dégénéré seulement : sans boucle de ce genre, jamais atteint.
     uint64_t sub = rd - ep;   // course frontière/lecture : le repli borne haut, sans conséquence pour un harnais
     const uint64_t cap = budget > 1.0 ? (uint64_t)budget - 1 : 0;
-    if (sub > cap && sub <= 4 * cap + 4) sub = cap;
+    // RECOMP_VCLOCK_PURE=1 (oracle de déterminisme) : pas de micro-pas — le compteur devient une
+    // fonction PURE du numéro d'image, identique pour tous les fils et toutes les lectures d'une
+    // même image. Le micro-pas partagé rendait chaque lecture dépendante du nombre de lectures
+    // intercalées par les autres fils dans la même image — l'ordonnancement hôte fuyait dans
+    // toutes les mesures de temps du jeu (divergence jumelle prouvée le 2026-12-20 : segments
+    // sans aucune entrée divergeant à mean|d| 8-25). Seule l'échappatoire anti-blocage survit :
+    // une boucle du fil de présentation qui attendrait l'avancement du compteur à l'intérieur
+    // d'une même image ne finirait jamais (la frontière n'existe que par sa propre présentation).
+    static const bool pure = getenv("RECOMP_VCLOCK_PURE") != nullptr;
+    if (pure) {
+        if (sub <= 4 * cap + 4) {
+            sub = 0;
+        } else {
+            // échappatoire en mode pur : le micro-pas part alors — et le point-haut gonflé contamine
+            // les images suivantes. Ne devrait jamais arriver hors boucle dégénérée : compter pour
+            // que la preuve jumelle sache si la contamination était possible.
+            static std::atomic<uint64_t> evasions{0};
+            const uint64_t n = evasions.fetch_add(1, std::memory_order_relaxed);
+            if (n < 20) fprintf(stderr, "[recomp] VCLOCK_PURE escape hatch fired (frame %llu, n %llu)\n",
+                                (unsigned long long)fr, (unsigned long long)n);
+        }
+    } else if (sub > cap && sub <= 4 * cap + 4) sub = cap;
     uint64_t t = (uint64_t)((double)fr * budget) + sub;
     // Monotonie : même si l'échappatoire a gonflé le micro-pas au-delà de la base des images
     // suivantes, la valeur rendue ne recule jamais (les mesures de durée du jeu restent positives).
