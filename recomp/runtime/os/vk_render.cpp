@@ -1202,6 +1202,13 @@ bool vbv_actif();
 void vbw_copier();
 void vbw_oublie(uint64_t base, uint64_t size);
 extern thread_local bool t_vbw_muet;
+
+// Ordinal structurel de la soumission en cours de traduction pour les injections fenêtrées
+// (RECOMP_MUTATE_WINDOW, T13) — lien EXTERNE, publié par nvn_execute via vk_render.h : ces deux
+// définitions vivent hors du namespace anonyme ci-dessous, sinon le symbole reste invisible
+// à l'édition de liens (premier échec de link.py).
+std::atomic<uint64_t> g_submit_frame{0};
+void note_submit_frame(uint64_t f) { g_submit_frame.store(f, std::memory_order_relaxed); }
 namespace {
 
 #ifdef __APPLE__
@@ -3333,8 +3340,7 @@ uint32_t mutate_rate(const char* env) {
 // structurel de soumission (frame_ord — celui-là même qui pilote RECOMP_RT_SNAPSHOT), publié par
 // nvn_execute ; PAS g.cur_frame, compteur de présentations décalé de la profondeur du pipeline.
 // Sans la variable : comportement historique (cadence pure sur tous les événements).
-std::atomic<uint64_t> g_submit_frame{0};
-void note_submit_frame(uint64_t f) { g_submit_frame.store(f, std::memory_order_relaxed); }
+// (g_submit_frame et note_submit_frame sont définis plus haut, hors du namespace anonyme — lien externe.)
 struct MutWindow { bool actif; long debut, count; };
 MutWindow mutate_window() {
     const char* e = getenv("RECOMP_MUTATE_WINDOW");
