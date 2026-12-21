@@ -101,7 +101,21 @@ const StateCfg &state_cfg() {
         const uint64_t a = strtoull(p, &fin, 0);
         if (fin == p)
           break;
-        c.addr[c.n++] = a;
+        // Seules les adresses de l'espace invité sont acceptées : mem_valid y
+        // contrôle la plage engagée dans l'arbre des engagements (correct sous
+        // RECOMP_MEM_OFFSET non nul). Hors de l'espace, sa voie msync sonde
+        // l'adresse brute alors que la lecture passe par GPTR — incohérent
+        // sous macOS (sonde 0x1000, lit 0x1000001000 : crash mesuré au premier
+        // essai de fumée). Les variables d'état vivent de toute façon dans la
+        // mémoire invitée.
+        if (a >= AS_BASE && a + 4 <= AS_END && a + 4 > a) {
+          c.addr[c.n++] = a;
+        } else {
+          HLOG("state",
+               "RECOMP_STATE_VARS: adresse %llx hors de l'espace invité — "
+               "ignorée",
+               (unsigned long long)a);
+        }
         p = (*fin == ',') ? fin + 1 : fin;
         if (fin != p && !*p)
           break;
