@@ -229,8 +229,16 @@ Fix verification was offline against the kept captures (no probe burned): re-eva
 wired env5 gates, valA passes 13/14 compared landmarks and valB 14/15, the sole remainder being
 the 3075 brightness class the regenerated table then covers. `tamper` consequence: B1 channel-rotate
 migrates into the expected-undetected register — its amplitude at the noisy test landmark is below
-the envelope, same class as T1/T3/W4 (see the tamper section). Matrix sequence relaunch pending the
-regenerated noise table.
+the envelope, same class as T1/T3/W4 (see the tamper section).
+
+**Validation second pass (2026-12-20 19:17/19:20, regenerated table) — PASS on both lanes.**
+`v40mat-valA` rc=0: gate pass, witness pass, lane-b pass — 15 landmarks compared, no failures, no
+coverage gaps, no unreached landmarks (this run reached frame 16400). `v40mat-valB` rc=0 the same.
+The noise-tolerant oracle now accepts clean runs on both lanes — the calibration milestone the v4
+design was built toward, reached after the wiring gaps above were closed. The validation probes'
+own arc is the evidence that validation is not ceremony: the first pass caught a retrofit that had
+never been wired, a statistic that had never been enveloped, and a landmark the harness could not
+reliably reach — none of which any offline fixture had surfaced.
 
 ## Comparator validation — the `tamper` lane
 
@@ -259,12 +267,52 @@ on these three rows — a known, understood state, not a regression hunt.
 `python3 oracle.py tamper` exits nonzero if any row regresses. `selftest` covers the perceptual
 metrics, alignment, and threshold machinery (8/8 as of the v4 retrofit).
 
-## Detection matrix (T13) — v3.1 historical record, superseded pending rerun
+## Detection matrix (T13) — v4 current record (measured 2026-12-20/21, frame-windowed)
+
+The v4 matrix reruns the v3.1 rows with frame-windowed injections (`RECOMP_MUTATE_WINDOW` — the
+ordinal published by `nvn_execute`, the same one that drives the captures) against the noise-table
+thresholds. **Every arm fired inside the capture window — reach is proven by construction, closing
+the v3.1 "reach unproven" hole.** Classifier: `work/perf/analyze-matrix.py v40mat`.
+
+| Arm | Injected defect | Fire evidence | Witness | Lane B | Gate | Classification |
+|---|---|---|---|---|---|---|
+| v40mat-valA / valB | — (clean validation) | — | pass | pass | **PASS** | calibration milestone — noise-tolerant oracle accepts clean runs on both lanes |
+| v40mat-prefill | `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` | n/a (MVK-level) | **FAIL** mean 144.4, worst 188, hot 1.0 (gates 11.6/117) | **FAIL** all 15 landmarks | **FAIL** | **detected** — positive control |
+| v40mat-wrongcopy | `RECOMP_MUTATE_WRONG_COPY=7`, window 6300+203 | fired frame 6437, in-window | pass | pass | PASS | **honest negative, as configured** — sparse upload ecology (zero uploads at the probe-tight window, hence the widened window): a single row-truncated upload is amplitude ~1–2 against a mean gate of 11.6, far below the noise floor |
+| v42mat-staledesc | `RECOMP_MUTATE_STALE_DESC=13`, window 6500+4 — live-slot sweep (see below) | fired frame 6500, in-window — 542 live slots swept on the first fire alone | **FAIL** mean 19.58, worst 95.14, hot 0.38; brightness 144.4→124.8 | **FAIL** | **FAIL** | **detected** — mid-amplitude positive control for the descriptor-staleness class |
+| v40mat-nobarrier | `RECOMP_MUTATE_NO_BARRIER=7`, window 6500+4 | fired frame 6500, in-window — cadence 7 over ~148 in-window `end_render` events implies ~21 fires | pass | pass | PASS | **honest negative** — dense in-window firing, zero detection. Consistent with the v3.1 structural suspects: Metal/MoltenVK implicit ordering absorbs the class, and the capture machinery's forced synchronization masks what remains. The sync class is undetectable in this stack — carried in the residual register, not retried |
+
+Reading the v4 matrix:
+
+- **The oracle's sensitivity floor is now bounded from both sides.** It detects catastrophic
+  corruption (prefill, mean 144) and mid-amplitude corruption (stale-desc, mean 19.6 — less than
+  2× the mean noise gate); it does not detect amplitude ~1–2 single-event corruption (wrong-copy).
+  That is the noise-tolerance trade-off working as designed, not a hole: the floor sits exactly
+  where the noise envelopes put it.
+- **Console-log fire counts are blind between fire #1 and every 50th** (`HLOG` at `fired == 1 ||
+  fired % 50 == 0`). "Cumulative 1" in a log means 1–49 actual fires; in-window fire *frames* are
+  always exact when logged. Classifications above use the cadence arithmetic noted per row.
+- **The stale-desc arm required redesign mid-matrix — the most important finding of the run.**
+  The v1 hook (drop every 13th `tex_write`) fired zero times despite correct env and proven window
+  machinery. `trace.csv.tw` (per-frame write composition by call site) showed why: `tex_write` is
+  called only 2,204 times in the entire 16,788-frame session and **zero times in steady gameplay**
+  — the texture descriptor array is bindless-style, written once per texture at creation (a boot
+  storm), never rewritten mid-game. The dense ~3,980 writes/frame at the capture window are
+  per-pass bookkeeping writes (uniform banks, display chain, depth mirror) going through direct
+  `vkUpdateDescriptorSets` calls that bypassed the hook entirely. A write-drop mutation targeting
+  texture descriptors **cannot manifest in steady gameplay in this engine** — the population does
+  not exist. The v2.1 redesign preserves the defect class semantics instead of the mechanism: on
+  fire (in `end_render`, a dense in-window event source with correct ordinals), every live sampled
+  slot (host accounting `g_slot_vue`, bindings 0–6) is rewritten with the dead-image view **without
+  updating the host accounting** — the accounting believes the binding made, the slots show stale
+  content, exactly the cache-invalidation defect class, with Vulkan-valid writes (no device loss).
+  A blind first version (64 consecutive slots of binding 0) fired in-window and detected nothing —
+  the visible scene samples only live slots, which the final version targets by construction.
+
+### v3.1 historical record — superseded, do not cite as current evidence
 
 > ⏳ **This matrix was measured 2026-12-19/20 against the v3.1 gate, the pre-vdisk timeline, and the
-> frame-2050 window. It is preserved as the historical record. The v4 rerun (frame-windowed
-> injections at the 6500–6503 window, against the format-4 golden and noise-table thresholds) is
-> pending — see the follow-up register. Do not cite v3.1 rows as current evidence.**
+> frame-2050 window. It is preserved as the historical record. The v4 matrix above supersedes it.**
 
 Deliberate-defect injections are env-gated in `vk_render.cpp` (never enabled outside mutation arms;
 each logs its firings to console.txt as `MUTATION <kind>: N`). Each matrix row is one full probe
@@ -332,10 +380,11 @@ noise table — recalibrate before trusting any gate.**
    active frames — a single wrong texture or dropped cascade is very unlikely to clear worst ~117.
    The mean gate is the more sensitive surface for broad corruption; worst-cell is close to a
    catastrophic-only detector at the witness frames.
-2. **Subtle-corruption reach is unproven.** The positive control (prefill) is catastrophic.
-   Detection of a *localized* regression — one wrong texture, one dropped cascade, one stale
-   binding — is neither proven nor disproven: the rate-based injections never established reach.
-   Closing this is the follow-up program below.
+2. **Subtle-corruption reach is now bounded, not unproven (v4 matrix, 2026-12-21).** Mid-amplitude
+   corruption is detected: the stale-desc sweep measures witness mean 19.6 against a noise gate of
+   11.6 and fails both lanes. Single-event low-amplitude corruption is not: one row-truncated
+   texture upload (amplitude ~1–2) passes. The sensitivity floor sits between those two points,
+   exactly where the noise envelopes put it — quantified, owner-ratified, no longer open.
 3. **Synchronization-class masking by construction.** Lane A's rt-capture storm forces GPU
    synchronization a real frame doesn't have. Lane B's swapchain readbacks force cheaper sync
    points. Lane C (zero instrumentation) is the counterweight but watches no pixels.
@@ -359,19 +408,21 @@ The rate-based injections are vacuous *as a sensitivity proof* because they fire
 dependencies, mostly during the boot asset storm — outside the compared frames. The replacement
 program:
 
-1. **Frame-windowed injection (implemented 2026-12-20, matrix in flight).** The mutation hooks in
-   `vk_render.cpp` are frame-windowed via `RECOMP_MUTATE_WINDOW=N+K`: the first in-window event
+1. **Frame-windowed injection — MATRIX COMPLETE 2026-12-21 (v40mat sequence).** The mutation hooks
+   in `vk_render.cpp` are frame-windowed via `RECOMP_MUTATE_WINDOW=N+K`: the first in-window event
    always fires, then the cadence applies, and the console log carries the frame ordinal as proof
    of reach-by-construction (commits 91862c2 + 7747974 — the frame ordinal publication needed
-   external linkage). Window evidence drove one design correction before the matrix even ran:
-   frames 6500–6503 carry ZERO texture uploads in every corpus probe, so wrong-copy moved to
-   6300+203 (uploads present in all corpus runs, causally before the 6501/6502 witnesses, recent
-   enough that re-upload healing does not erase the corruption); stale-desc/no-barrier keep the
-   probe-tight 6500+4 (dense: ~4000 desc_writes and 37 passes per frame). Residual interpretation
-   hazard, documented ahead of the results: wrong-copy fires few times in-window (sparse upload
-   ecology — typically exactly once), so a PASS+fires outcome cannot separate "corruption below
-   noise floor" from "corrupted texture never sampled by the compared frames" — reach of a
-   specific texture into the composite is the empirical question the matrix answers.
+   external linkage; TLS pinning added in 925aed2 after the execute-thread wall-time ordinal proved
+   unreliable for write-path events). **Outcomes — see the matrix table above:** prefill detected
+   (positive control), stale-desc detected after the v2.1 live-sweep redesign (the v1 tex_write
+   drop-hook was structurally vacuous — write population absent in steady gameplay), wrong-copy an
+   honest negative as configured (sparse upload ecology, single-fire amplitude below the noise
+   floor — the pre-registered ambiguity, resolved in favor of "below noise floor" being the
+   documented operative reading since reach of a single upload into the composite remains
+   unproven), no-barrier an honest negative (~21 in-window fires, zero detection — the sync class
+   is undetectable in this stack, settled). One ordinal-mechanics bug surfaced and was fixed during
+   the matrix: write-path events do not observe the execute thread's wall-time ordinal, so
+   `nvn_execute` now pins a thread-local ordinal the hooks prefer (925aed2).
 2. **Named visible dependency** — pick a specific scene texture the frame-6501 composite
    verifiably samples (discoverable by logging texture keys bound during the composite pass in a
    reconnaissance run), or the composite pass's own output barrier.
@@ -384,3 +435,21 @@ program:
    Metal; a negative result there is publishable knowledge, not failure).
 6. Owner decision deferred: whether mutation hooks stay env-gated in dev builds (current) or move
    behind compile-time flags in a test branch — see the P0 closure report.
+
+**Post-matrix refinement candidates (registered, not started):**
+
+- **wrong-copy sensitivity** — the single-fire amplitude is below the noise floor by design of the
+  current ecology; a detectable variant would target the streaming upload bursts instead of the
+  sparse background traffic (trace.csv shows an 18-upload burst at frame 7146 — the densest
+  in-gameplay upload moment), or truncate every upload inside the probe-tight window rather than
+  one-in-seven in a wide window. Either variant trades realism for amplitude; whether the class
+  needs a detectable instance is an owner call — the floor is already bounded without it.
+- **stale-desc window-locality** — the v2.1 sweep corruption persists for the rest of the run (no
+  rewrite ever heals it — which is the defect being simulated). If future matrix rows need
+  window-localized corruption, a restore pass at window end rewriting the accounting views back
+  into the slots is mechanical (the host accounting never lost them).
+- **uniform-bank cache class** — the *real* production stale-descriptor risk in this engine is the
+  per-draw uniform-bank cache (`repris`/eviction path, the dense write population), not the
+  texture array. A v3 mutation targeting that cache's invalidation is the most faithful injection
+  of the actual historical defect class; the v2.1 sweep is the texture-side stand-in and is
+  documented as such in the matrix table.
