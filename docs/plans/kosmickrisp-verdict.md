@@ -527,6 +527,20 @@ MoltenVK as shipping default is defensible.
 
 ---
 
-*Assembly status: revision 2 complete — sol review integrated. Awaiting owner decision on §7
-ratification items and the axis-1/axis-2 dispositions in §8.6. Nothing in this document closes the
-owner decision unilaterally.*
+## 10. Owner decisions (2026-12-21, OWNER-RESOLVED)
+
+- **Axis 1: strict-compliance follow-up commissioned before acceptance.** The owner declined both
+  immediate ratification-and-acceptance and the measurement-role fallback. A small capped probe
+  round — pre-registered, sol-reviewed design — must first deliver: (a) proven internal scene-target
+  resolution, (b) real Lane-A oracle assertions (internal attachments, masks, missing-capture per
+  p0-oracle-lanes.md), and (c) a redesigned isolation control sensitive to the failure it claims to
+  detect, under margins valid for wallclock replay. Axis-1 acceptance will be decided on that
+  evidence. Follow-up pre-registration: work/perf/p1-t5b-followup-design.md.
+- **Axis 2: keep open.** NO SWITCH stands as the operating recommendation (MoltenVK remains the
+  shipping driver; no packaging work proceeds), but the shipping question is not formally closed —
+  it may be revisited after Mesa/KK maturation or if KK's first-heavy-window advantage proves
+  dominant in other workloads.
+
+*Assembly status: revision 2 complete — sol review integrated, owner decisions recorded. Next:
+T5b strict-compliance follow-up (pre-registration → execution → analysis → review), then the
+final axis-1 decision.*
