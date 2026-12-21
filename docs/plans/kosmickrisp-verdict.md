@@ -135,7 +135,7 @@ drivers; verdict classes portable / driver-specific / inconclusive, no post-hoc 
 | metric (sync − async) | MV rep1 | MV rep2 | KK rep1 | KK rep2 | direction |
 |---|---|---|---|---|---|
 | final interval med | +0.4 ms | +0.4 ms | +0.6 ms | +0.6 ms | same ×4 |
-| final throughput (async gain) | +9.0% | +8.6% | +8.5% | +8.4% | same ×4 |
+| final throughput (async gain) | +9.0% | +8.6% | +8.4% | +8.4% | same ×4 |
 | pooled-heavy interval med | +5.3 ms | +5.9 ms | +6.5 ms | +8.0 ms | same ×4 |
 | pooled-heavy fps | −13.6% | −13.9% | −12.4% | −14.8% | same ×4 |
 | pooled-heavy gpu med | −2.4 ms¹ | −1.8 ms¹ | −0.3 ms | +0.8 ms | ≈invariant |
