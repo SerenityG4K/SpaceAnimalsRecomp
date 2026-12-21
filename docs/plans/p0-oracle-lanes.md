@@ -143,11 +143,13 @@ golden itself straddled at the witness frames, every golden-vs-probe comparison 
 while probe-vs-probe stayed quiet — a freeze artifact, curable by re-freezing. Measured: at 6501,
 probe-vs-probe mean 3.07/worst 25.9 against golden-vs-probe 1.46–2.97/worst 24.7–27.9; 6502 the
 same. The probes diverge from *each other* exactly as much as from the golden — no freeze lottery,
-the noise is systematic content chaos. A lane-b per-landmark preview shows where quiet content
-physically exists: landmark **2050 measures mean 0.03–0.09 / worst 0.7–2.25 across both probes**
-(brightness 52 — real rendered content, 27 passes/frame), while every active-gameplay landmark
-carries mean 7–37 / worst 40–190. Frame 2050's rendering is moderately rich (27 passes, 137
-desc_writes/frame — enough for dense stale-desc/no-barrier injection), but texture uploads are
+A lane-b per-landmark preview on two probes suggested quiet content at landmark 2050 — **falsified
+at N=15** (bimodal content modes, not quiet content; see the noise-calibration section). The
+preview numbers are kept here as the record of how the small-sample trap reads: 2050 measured
+mean 0.03–0.09 / worst 0.7–2.25 across both probes (brightness 52 — real rendered content,
+27 passes/frame), while every active-gameplay landmark carries mean 7–37 / worst 40–190.
+Frame 2050's rendering is moderately rich (27 passes, 137 desc_writes/frame — enough for dense
+stale-desc/no-barrier injection), but texture uploads are
 sparse there as everywhere (64 upload frames in the whole 16.7k-frame timeline, clustered at
 streaming transitions) — wrong-copy ecology constrains any relocation window choice.
 
@@ -203,8 +205,32 @@ samples per witness):
 - Margin-violation printout: present on the active keys — expected, the violations are the noise
   the envelopes exist to absorb; they are evidence of calibration need, not of harness failure.
 
-**Validation-probe outcome:** ⏳ PENDING — lands when the v40mat sequence completes (lane-a + lane-b
-clean probes on the mutation-windowing binary, then the four matrix arms).
+**Validation-probe first pass (2026-12-20, v40mat-valA/B) — the validation probe earned its cost
+immediately:** the clean lane-a probe FAILED lane-b on every noisy landmark, and the failure
+numbers exposed a load-bearing retrofit gap — the v4 noise-tolerant design measured and froze
+per-landmark lane-b envelopes in the noise table but **no gate ever consumed them**: lane-b compared
+at base thresholds (mean 2.1 / worst 13.6) against envelopes sitting at mean 37.8 / worst 128.7
+(landmark 10250). The witness lane — wired correctly — passed comfortably (mean 0.62–0.9 against
+its envelope gate 11.6). Two further first-of-kind gaps surfaced in the same pass, both the direct
+consequence of valA/valB being the FIRST lane-b gate evaluations ever run under noise-tolerance:
+
+- **Brightness-ratio noise was never enveloped.** At bimodal cinematic landmarks content diverges
+  categorically — 3075 measured ratio 0.01 (valA: probe frame near-black, golden dim) and 0.39
+  (valB) against a fixed base band of [0.6, 1.67]. The statistic is noise-dominated there exactly
+  like the pixel statistics. Fixed by extending the noise table with per-landmark bright_lo/hi
+  sample ranges and the gate with an envelope-derived band (margin outward, multiplicative).
+- **The final landmark is harness-marginal.** The 220 s probe ends at frame ~16292 (valA) or 17270
+  (valB) while landmark 16400 requires reaching it — corpus n=28/120 samples shows most runs never
+  do. Duration is provenance-fenced, so the gate learned the artifact-aware rule instead: a
+  landmark beyond `frames_captured` is reported *unreached* (harness boundary, not evidence), a
+  landmark missing below it stays coverage-invalid.
+
+Fix verification was offline against the kept captures (no probe burned): re-evaluated under the
+wired env5 gates, valA passes 13/14 compared landmarks and valB 14/15, the sole remainder being
+the 3075 brightness class the regenerated table then covers. `tamper` consequence: B1 channel-rotate
+migrates into the expected-undetected register — its amplitude at the noisy test landmark is below
+the envelope, same class as T1/T3/W4 (see the tamper section). Matrix sequence relaunch pending the
+regenerated noise table.
 
 ## Comparator validation — the `tamper` lane
 
@@ -214,11 +240,21 @@ comparator):
 
 | Test | Corruption | Required | Status |
 |---|---|---|---|
-| W4 | GOB-scrambled witness (deswizzle/permutation class) | FAIL | PASSED historically — re-run pending |
-| W5 | channel-rotated witness (format-confusion class) | FAIL | PASSED historically — re-run pending |
-| B1 | lane-b channel-rotate | FAIL | PASSED historically — re-run pending |
-| B2 | lane-b wide-area darkening | FAIL | PASSED historically — re-run pending |
-| B3 | lane-b 64×64 black patch on real dark floor | **expected undetected** — the living honesty boundary | ⏳ re-validation against the format-4 golden pending (the frame-2050 scanout content changed in the post-vdisk timeline; the floor-region scan must be re-proven) |
+| W4 | GOB-scrambled witness (deswizzle/permutation class) | FAIL | ⏳ **below noise floor** — measured mean 6.09 / worst 49.5 against noise-tolerant gates (mean 11.6 / worst 117): reads invalid, not fail. Even wholesale GOB permutation of the witness produces smaller diffs than natural scene chaos at these frames. Row redesign pending (see note below) |
+| W5 | channel-rotated witness (format-confusion class) | FAIL | PASSED 2026-12-20 (noise-tolerant gates) |
+| B1 | lane-b channel-rotate | FAIL | PASSED 2026-12-20 |
+| B2 | lane-b wide-area darkening | FAIL | PASSED 2026-12-20 |
+| B3 | lane-b 64×64 black patch on real dark floor | **expected undetected** — the living honesty boundary | **REVALIDATED 2026-12-20** against the format-4 golden (1179,194 lum 4.1 real floor; pass mean 0.00 worst 1.1 — the boundary holds) |
+
+**Tamper-lane noise-tolerance consequence (measured 2026-12-20):** T1 (wrong-texture-copy, mean ~5.9),
+T3 (corrupt+decoy) and W4 now read **invalid** instead of fail — their corruption amplitudes are
+below the noise-tolerant witness gates. This is not comparator breakage: it is the owner-ratified
+trade made literal — sub-noise corruption is indistinguishable from noise *by design*, and the gate
+honestly reports "cannot convict, cannot acquit". Consequence for the lane's design: rows requiring
+FAIL must corrupt at amplitudes ABOVE the noise gates (the matrix arms' measured amplitudes calibrate
+what realistic above-noise corruption is), and sub-noise rows belong in the expected-undetected
+register beside B3. Redesign pending the matrix outcome; `oracle.py tamper` currently exits nonzero
+on these three rows — a known, understood state, not a regression hunt.
 
 `python3 oracle.py tamper` exits nonzero if any row regresses. `selftest` covers the perceptual
 metrics, alignment, and threshold machinery (8/8 as of the v4 retrofit).
@@ -284,12 +320,18 @@ noise table — recalibrate before trusting any gate.**
 
 ## Known blind spots (honest residual register, v4)
 
-1. **Noise-envelope sensitivity cost.** Noise-adaptive thresholds widen gates in active scenes by
-   the measured envelope width ×2. Corruption smaller than the local noise envelope passes —
-   that is the deliberate owner-ratified trade. What the gate still catches in active scenes:
-   corruption wider than the envelope (wide-area or high-amplitude). What it cannot: subtle
-   localized corruption inside burst windows. Quiet-segment keys keep tight envelopes and lose
-   nothing.
+1. **Noise-envelope sensitivity cost — measured, not rhetorical (v40cal corpus).** Noise-adaptive
+   thresholds widen gates by envelope ×2, and the measured envelopes are wide: witness mean gate
+   ~11.6, worst-cell gate ~117; lane-b active-gameplay landmark gates mean ~30–76, worst ~176–260
+   (quietest band 12300–16400 mean ~30, worst ~176). Corruption smaller than the local noise
+   envelope passes — the deliberate owner-ratified trade, now quantified. Worse: the noise is
+   *systematic* (p90/max 0.84–1.00 across all keys), so no percentile-trimmed gate can tighten this —
+   large-magnitude noise is the norm at active frames, not a rare tail. What the gate still
+   catches: corruption wider than these envelopes (wide-area or high-amplitude, the prefill class
+   measures mean ~91 against a mean gate of 11.6). What it cannot: subtle localized corruption at
+   active frames — a single wrong texture or dropped cascade is very unlikely to clear worst ~117.
+   The mean gate is the more sensitive surface for broad corruption; worst-cell is close to a
+   catastrophic-only detector at the witness frames.
 2. **Subtle-corruption reach is unproven.** The positive control (prefill) is catastrophic.
    Detection of a *localized* regression — one wrong texture, one dropped cascade, one stale
    binding — is neither proven nor disproven: the rate-based injections never established reach.
