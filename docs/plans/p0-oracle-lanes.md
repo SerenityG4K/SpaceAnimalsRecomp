@@ -1,9 +1,11 @@
 # P0 Oracle Lanes — correctness measurement infrastructure (T10/T11/T12/T13)
 
-**Status:** v3 implemented + detection-matrix published 2026-12-19 · **Harness:** `work/perf/oracle.py`
-(gitignored local tooling, same as `arm.py` — entries `lane-a`, `lane-b`, `lane-c`, `verify-golden`,
-`selftest`, `tamper`) · **Golden reference:** `work/perf/golden/probe/` (machine-local, regenerable —
-see §re-freezing)
+**Status:** v4 noise-tolerant redesign implemented 2026-12-20 · calibration corpus in progress
+(see §noise-calibration — sections marked ⏳ PENDING are not yet ratified evidence) ·
+**Harness:** `work/perf/oracle.py` (machine-local tooling, same as `arm.py` — entries `lane-a`,
+`lane-b`, `lane-c`, `verify-golden`, `selftest`, `tamper`, `noise-study`) ·
+**Golden reference:** `work/perf/golden/probe/` format-4 (machine-local, regenerable —
+see §re-freezing) · **Noise envelope:** `work/perf/golden/noise-table.json`
 
 > These lanes decide whether rendering output is *correct* after optimization changes. They exist
 > to kill the canonical falsification trap of the performance program: **a config that renders
@@ -11,95 +13,222 @@ see §re-freezing)
 
 ---
 
-## Design v3 — the witness gate
+## Design v4 — the noise-tolerant oracle (owner decision 2026-12-20)
 
-The v2 comparator (fp-keyed perceptual compare over the full capture set, LCS-aligned) was
-**vacuous-by-construction in both directions**, demonstrated empirically before the redesign:
-mutation runs passed it while rendering garbage, and clean runs could fail it on alignment noise.
-Two review rounds (external senior model, transcripts in session history) produced the v3 contract:
+The v3 design assumed a noise model that measurement then falsified. The measured truth of the
+vdisk+seekfp era (commit `2acf5d6`, pushed) is:
 
-1. **The witness owns intermediate-output gating.** A *witness* is a named, stable intermediate
-   output: frame 2051 main composite (`rt0`, fmt 56, 3840×2160) — the scene's principal render
-   target in heavy gameplay. Measured noise at the witness thresholds: mean ≤ 0.45 /
-   worst-cell ≤ 5.45 / hot-fraction 0.0 across clean runs.
-2. **Correspondence is evaluate-all, never picking (v3.1).** Every probe capture matching the
-   witness selector is content-compared against the golden — there is no substitution surface
-   because no candidate is ever chosen over another. Per witness:
-   - count 0 → **INVALID** (insufficient coverage — window clipped or capture refused);
-   - any candidate definite-fails → **FAIL** — a corrupt write cannot hide behind a clean
-     sibling, and the verdict names the failing capture(s);
-   - no failures but some candidate uncomparable → **INVALID** (evidence incomplete — never
-     erases a definite mismatch);
-   - all candidates pass → **PASS** — strictly stronger than count==1: every write proven correct.
-   Multiplicity is a *diagnostic*, never a failure: submission-structure variance can tag two
-   batches with the same frame number (measured in v3-clean4: s01+s13 both wrote the composite,
-   pairwise mean 0.15 — both passed budgets; the earlier count==1 contract false-invalidated
-   this clean run and was replaced). Budgets: 16×16 stride-3 cells, mean ≤ 1.0,
-   worst-cell ≤ 11.0, hot-fraction = 0.
-3. **Lane B owns the final image.** Swapchain before-captures at landmark frames, perceptual-exact
-   hybrid compare. Composite-RT comparisons are *diagnostic-only* (they ride the racy LCS
-   alignment, which is itself demoted to diagnostics — reported, never gating).
-4. **The verdict is three-valued.** FAIL beats INVALID beats PASS, aggregated over the lane's
-   gating surfaces. **INVALID is not detection** — it means the oracle cannot say, which blocks
-   any pass claim just the same. Exit codes: 0 pass / 2 fail / 3 invalid / 1 harness failure.
-5. **The comparator is validated independently of the renderer** — the `tamper` lane corrupts
-   frozen capture material offline (below).
+- **Boot and title are quasi-frame-exact** across clean runs — pixel noise there is negligible.
+- **Gameplay carries inherent episodic ±1–3-frame burst straddles.** The paired streams
+  re-converge after each burst, but inside a burst the same frame index holds different scene
+  content, and pixel chaos amplifies the difference. Mean |diff| by segment after the vdisk fix:
+  tutorial 1.52, rings 5.66, free-flight 7.91 (was 3.36/14.57/15.54 pre-fix — the fix halved
+  divergence but cannot remove it). Quiet gameplay noise floor 1–3, active scenes 5–15,
+  transient spikes to 40+.
+- The cause is **architectural CPU-work-vs-frame racing** in the recompiled engine: no harness-side
+  cadence lock can remove it. The virtual clock (`RECOMP_VIRTUAL_CLOCK_HZ=60`) makes `rt_cntvct` a
+  pure function of presented-frame count — input-scripted progression is frame-indexed — but the
+  race lives below the clock, in when CPU work lands relative to frame boundaries.
+- **Owner decision 2026-12-20:** deep job-system remediation is rejected as a direction. Residual
+  noise is accepted as inherent; the oracle must be noise-tolerant — structural signatures plus
+  per-segment calibrated pixel budgets plus input-synced stationary-segment gating.
+
+The v4 contract:
+
+1. **The witness owns intermediate-output gating** — unchanged from v3. Two witnesses now:
+   the main scene composite (`rt0`, fmt 56, 3840×2160) at frames **6501 and 6502** of the
+   frame-indexed canonical script — dual-frame cross-coverage, so a corruption visible in only
+   one of two adjacent frames still trips the gate, and each frame's independent straddle noise
+   is absorbed by its own envelope.
+2. **Correspondence is evaluate-all, never picking** (v3.1, unchanged). Every probe capture
+   matching the witness selector is content-compared against the golden. Per witness:
+   count 0 → **INVALID**; any candidate definite-fails → **FAIL**; no failures but some
+   uncomparable → **INVALID**; all candidates pass → **PASS**. Multiplicity is a diagnostic,
+   never a failure.
+3. **Gate thresholds are noise-adaptive.** `noise-study` measures the clean-noise envelope per
+   key+statistic over a recalibration corpus (N clean probes + the golden, pairwise) and freezes
+   it as `golden/noise-table.json` — per-(frame,key) for lane-a rt events, per-landmark for
+   swapchain keys, per-witness-id for the witness lane. Every gate threshold is
+   `max(base, envelope × NOISE_MARGIN)` with `NOISE_MARGIN = 2.0` (owner-ratified). Quiet frames
+   keep tight gates; active frames stop false-failing on inherent noise. **The honest cost:
+   detection sensitivity in active scenes is reduced by exactly the width of the noise envelope —
+   this is registered in blind spots, not hidden.**
+4. **Lane B owns the final image** — unchanged primacy. Swapchain before-captures at landmark
+   frames (every 1025 frames; the 220 s probe reaches ~frame 16400 → 16 landmarks), perceptual
+   compare with the same envelope-widening. Composite-RT comparisons and the fp-LCS alignment are
+   diagnostic-only, never gating.
+5. **The verdict is three-valued** — FAIL beats INVALID beats PASS. INVALID blocks any pass claim
+   without counting as detection. Exit codes: 0 pass / 2 fail / 3 invalid / 1 harness failure.
+6. **The comparator is validated independently of the renderer** — the `tamper` lane corrupts
+   frozen capture material offline (below), and `selftest` covers alignment/metric fixtures (8/8).
 
 ## Lane A (T10) — witness-gated deterministic probe
 
-`arm.py` + `canon.ks` (frame-deterministic replay) with `RECOMP_RT_SNAPSHOT=2050+2` (every RT
-submission of frames 2050–2051, heavy gameplay), `RECOMP_RENDER_SCALE=100`, swapchain captures
-shared with lane B, `--resolution 1080 --duration 100`. The runtime copies every render-target/depth
-attachment of each submission in the probe window into readback buffers, written as
-uncompressed-zlib PNGs (pure function of pixel content — sha256 ⟺ pixel identity) after the GPU wait.
+`arm.py` + `canon-frame.ks` (frame-indexed replay — input state is a pure function of the
+presentation frame, `input.cpp:736-746`) with `RECOMP_RT_SNAPSHOT=6500+4` (every RT submission of
+frames 6500–6503 — rich rings/dialogue gameplay in the post-vdisk timeline: HUD on ~4600,
+dialogue/rings-rich 6000–8000), `RECOMP_RENDER_SCALE=100`, swapchain captures shared with lane B,
+`--resolution 1080 --duration 220` (the probe reaches ~frame 8800–9500 in 140 s at ~65 fps; 220 s
+covers the window plus the landmark tail). The runtime copies every render-target/depth attachment
+of each submission in the probe window into readback buffers, written as uncompressed-zlib PNGs
+(pure function of pixel content) after the GPU wait.
 
-The gate is the witness (above). The full capture set is still collected and compared
-diagnostically (fp-LCS alignment, op-drift pairing, tiered perceptual thresholds from the v2 noise
-measurements) — reported in the verdict json, **never gating**: the diagnostic surface is where
-window-shift occurrence-count variance lives (measured: 65 vs 126 captured rt events across two
-equally-clean runs — inclusion structure varies; the witness count does not).
+The gate is the witness pair (above). The full capture set is still collected and compared
+diagnostically (fp-LCS alignment, op-drift pairing, per-key noise-adaptive thresholds) — reported
+in the verdict json, **never gating**: the diagnostic surface is where window-shift
+occurrence-count variance lives.
 
 ## Lane B (T11) — standalone final-image gate
 
 Final-image comparison only — the closest available approximation of what the player would see.
-**As of v3 the lane-b probe runs WITHOUT `RECOMP_RT_SNAPSHOT`**: the final-image gate must be
-verifiable free of the sync-forcing rt readbacks, or a synchronization-class defect could be masked
-in exactly the frames inspected (see detection matrix — this is not hypothetical).
+**The lane-b probe runs WITHOUT `RECOMP_RT_SNAPSHOT`**: the final-image gate must be verifiable
+free of the sync-forcing rt readbacks, or a synchronization-class defect could be masked in
+exactly the frames inspected.
 
 - **Swapchain present images** — `RECOMP_SWAPCHAIN_SNAPSHOT_DIR`/`EVERY=1025` read back the actual
-  swapchain image at present time. The `*_before.png` capture is the clean final frame pre-overlay.
-  GPU-side readback, **not** an OS window screenshot (occluded windows capture black on macOS).
-- **Compared landmarks: frames 2050, 3075, 4100.** Frame 1025 is masked *with evidence*: the
-  title/early region is macroscopically nondeterministic across clean runs (coarse mean diff 34.3,
-  p90 89 — not oracle material), while the heavy-gameplay landmarks measure mean 2.2/0.3.
-- Composite-RT keys frozen in `composites.json` — diagnostic-only in v3 (see above).
-
-Same perceptual thresholds as the diagnostic surface. Swapchain readbacks do themselves force some
-GPU synchronization — a cheaper one than the full rt-capture storm, but nonzero; the residual
-masking risk is registered in blind spots.
+  presented frames at GPU side (not OS screenshots — occluded windows capture black on macOS).
+  Landmark 1025 (title/early region) is masked: measured macroscopically nondeterministic across
+  clean runs, not oracle material.
+- Swapchain readbacks themselves force some GPU synchronization — cheaper than the rt-capture
+  storm, but nonzero; the residual masking risk is registered in blind spots.
 
 ## Lane C (T12) — no-snapshot soak
 
-`oracle.py lane-c`: a 180 s canon.ks run with **zero capture instrumentation**. Invariants:
+`oracle.py lane-c`: a 180 s canon-frame.ks run with **zero capture instrumentation**. Invariants:
 crash-free completion, soak length within 8 s of nominal, zero sync-timeout spam
 (`GPU not responding` / `stuck wait ended`), zero device loss, zero delivery stalls,
 scene-match `accept`, row `ok`. Lane C watches coarse health only — no pixels.
 
-## Comparator validation — the `tamper` lane (v3, PASSED 3/3)
+## Witness off-by-one motion analysis (measured 2026-12-20, golden material)
+
+The dual-frame witness choice carries a measured design tension. Inter-frame motion diff on the
+golden composite itself (witness comparator, consecutive window frames):
+
+| Pair | mean | worst-cell | hot-frac |
+|---|---|---|---|
+| 6500 vs 6501 | 0.39 | 6.91 | 0.000 |
+| 6501 vs 6502 | 0.65 | 13.51 | 0.014 |
+| 6502 vs 6503 | 0.99 | 21.76 | 0.028 |
+
+Motion **increases** across the window — the witness frames are not in a stationary segment
+(dense B-net input 5800–7400 keeps the scene advancing). Implication, honestly faced: a probe
+straddling by exactly one frame at the witness measures diffs of this magnitude — far above the
+base thresholds (WIT_MEAN 1.0 / WIT_WORST 4.2). Two regimes are possible, and the noise-study
+corpus decides which one is real:
+
+- **Straddles rarely reach the witness frames** (streams re-converge before 6500): envelopes stay
+  tight, gates stay sensitive, and a rare deep straddle false-fails — visible as such in the
+  corpus as outlier pairs, which the margin absorbs only if they recur.
+- **Straddles commonly reach the witness**: the envelope widens toward inter-frame magnitudes and
+  worst-cell corruption detection at the witness is honestly degraded — the gate then rests on
+  mean-wide corruption plus the quiet-segment keys. If the corpus shows this, the witness frames
+  must move to a stationary segment (owner-decision "input-synced stationary-segment gating"
+  made literal) or the sensitivity loss must be ratified as-is.
+
+**Answer emerging from the corpus's first probes (2026-12-20, v40cal1/2):** the second regime is
+real. Both probes fail the base witness gate with worst-cells 25–30 and hot fractions up to 0.097 —
+an order of magnitude above the base floors. A frame-alignment experiment on v40cal1 decides the
+noise *nature*: probe frame 6501 best-matches golden frame 650**3** (mean 0.56, worst 11.6) rather
+than its nominal 6501 (worst 43.7), and probe frame 6503 matches **no** golden frame well (worst
+~50 against all of 6500–6503). A clean capture-timing straddle would align every probe frame to
+*some* golden frame at near-zero diff; it does not. The simulation itself diverges — object
+trajectories in active content amplify sub-frame CPU-race jitter into genuinely different scene
+states, and no frame-indexed comparator can close that gap. Consequence: at active-content frames
+the achievable gate width is bounded below by scene chaos, and worst-cell sensitivity there is
+frames — already ratified as a direction in the owner decision — becomes the load-bearing question
+put to the owner.
+
+**Freeze-lottery control (2026-12-20, v40cal1/2):** one escape hatch is closed. If the frozen
+golden itself straddled at the witness frames, every golden-vs-probe comparison would be noisy
+while probe-vs-probe stayed quiet — a freeze artifact, curable by re-freezing. Measured: at 6501,
+probe-vs-probe mean 3.07/worst 25.9 against golden-vs-probe 1.46–2.97/worst 24.7–27.9; 6502 the
+same. The probes diverge from *each other* exactly as much as from the golden — no freeze lottery,
+the noise is systematic content chaos. A lane-b per-landmark preview shows where quiet content
+physically exists: landmark **2050 measures mean 0.03–0.09 / worst 0.7–2.25 across both probes**
+(brightness 52 — real rendered content, 27 passes/frame), while every active-gameplay landmark
+carries mean 7–37 / worst 40–190. Frame 2050's rendering is moderately rich (27 passes, 137
+desc_writes/frame — enough for dense stale-desc/no-barrier injection), but texture uploads are
+sparse there as everywhere (64 upload frames in the whole 16.7k-frame timeline, clustered at
+streaming transitions) — wrong-copy ecology constrains any relocation window choice.
+
+**Noise-study tooling upgrades landed in the same pass:** the lane-b/lane-a measurement loops are
+parallelized (order-preserving pool.map over order-independent max-absorption — bit-identical
+envelopes, ~1 h serial → minutes), and every comparison's [mean, p90, worst] sample is recorded in
+the noise table per key — the corpus distribution, not just its max. `noiseq.py` reads the table
+into p50/p90/max per key with golden-vs-probe populations split, the input the
+percentile-vs-max-absorb gating decision needs.
+
+## Noise calibration (v4 core procedure) — corpus complete 2026-12-20 (v40cal, N=15)
+
+`python3 recalibrate.py N TAG` runs N sequential lane-a `--keep-captures` probes and finishes with
+`noise-study --write-noise-table`. The noise-study:
+
+- validates every rundir (status ok, scene_match accept, no mutation env, provenance consistent
+  with the golden — binary sha, resolution, clock pin) — calibrating on contaminated material is
+  worse than no calibration;
+- measures pairwise clean-vs-clean diffs: golden-vs-probe **and** probe-vs-probe (both directions
+  are needed — a probe pair can straddle where neither golden pair does);
+- absorbs per-(frame,key) rt-event statistics over LCS-aligned pairs, per-landmark lane-b
+  statistics, and per-witness-id witness statistics;
+- writes `golden/noise-table.json` with `rt`, `lane_b`, `witness`, `witness_by_id` sections.
+
+**Corpus results (v40cal, N=15, measured 2026-12-20 18:27–18:38).** Envelope widths per key class,
+as frozen in `golden/probe/noise-table.json` (384 rt keys, 15 lane-b landmarks, 2 witnesses, n=120
+samples per witness):
+
+- **Witness composite-main-6501/6502:** envelope mean 5.78/5.82, worst-cell 57.9/58.5 → gates
+  mean ~11.6, worst ~117 after the ×2 margin. noiseq distribution: mean p50 2.7 / p90 5.1,
+  worst p50 ~26 / p90 ~50 — **systematic** (p90/max 0.86–0.87), not episodic: noise of this
+  magnitude is the norm at these frames, not a rare tail. Worst-cell sensitivity at the witness
+  is honestly degraded to large-amplitude corruption only — the owner-ratified trade, now measured.
+- **Lane-b per-landmark:** NO quiet active-gameplay content exists at N=15. Landmark means (max
+  over 120 comparisons): 12300–16400 15.9–14.5 (the quietest band, worst 88), 10250 37.8,
+  6150 18.6, 7175 24.1, 8200 31.1 — every gate wide. noiseq: all landmarks systematic
+  (p90/max 0.84–1.00).
+- **The 2-probe preview's quiet-2050 claim is FALSIFIED — small-sample luck in a bimodal
+  distribution.** At N=15, landmark 2050 measures mean max 53.5 / p90 156.9 / worst 222.5,
+  hist-delta 0.59 — macroscopic content divergence. The population split shows why the preview
+  misled: golden-vs-probe median mean 0.42 (half the probes match the golden nearly exactly)
+  against max 53.3 — the opening-cinematic region falls into (at least) two divergent content
+  modes and runs land in one or the other; v40cal1/2 happened to share the golden's mode.
+  4100 shows the same bimodality (mean p50 1.10, max 48.3). Consequence for any relocation
+  design: quiet content does NOT exist at fixed frame indices in the early timeline — "input-synced
+  stationary-segment gating" cannot mean "pick a cinematically-quiet frame index", because the
+  content at that index diverges categorically across runs. What relocation could still mean:
+  gate on segments the input script FORCES stationary (a held pause menu, a dialog wait), where
+  divergence is structurally suppressed by the input itself.
+- lane-a rt-event envelopes (diagnostic-only surface): spatial-tier max mean 20.3, worst 167.8 —
+  wide-area chaos in active content, as expected; the per-key envelopes still tighten the many
+  quiet intermediate keys (HUD/UI targets measure near-zero).
+- Margin-violation printout: present on the active keys — expected, the violations are the noise
+  the envelopes exist to absorb; they are evidence of calibration need, not of harness failure.
+
+**Validation-probe outcome:** ⏳ PENDING — lands when the v40mat sequence completes (lane-a + lane-b
+clean probes on the mutation-windowing binary, then the four matrix arms).
+
+## Comparator validation — the `tamper` lane
 
 The comparator is proven non-vacuous *offline*, independently of any renderer run, by corrupting
-frozen capture material and demanding the right verdict class:
+frozen capture material and demanding the right verdict class. Current rows (v3.2 per-pixel
+comparator):
 
-| Test | Corruption | Required | Measured |
+| Test | Corruption | Required | Status |
 |---|---|---|---|
-| T1 | witness pixels inverted in a copy of valid probe material | **FAIL** (content) | FAIL — worst-cell 39.2 > 11.0, hot-frac 0.014 > 0 |
-| T2 | witness file removed | **INVALID** (coverage) | INVALID |
-| T3 | corrupted witness + clean same-fingerprint decoy side by side, both build orders | **FAIL**, corrupt capture named, order-independent | FAIL — `named=True decoy-pass=True` in both orders |
+| W4 | GOB-scrambled witness (deswizzle/permutation class) | FAIL | PASSED historically — re-run pending |
+| W5 | channel-rotated witness (format-confusion class) | FAIL | PASSED historically — re-run pending |
+| B1 | lane-b channel-rotate | FAIL | PASSED historically — re-run pending |
+| B2 | lane-b wide-area darkening | FAIL | PASSED historically — re-run pending |
+| B3 | lane-b 64×64 black patch on real dark floor | **expected undetected** — the living honesty boundary | ⏳ re-validation against the format-4 golden pending (the frame-2050 scanout content changed in the post-vdisk timeline; the floor-region scan must be re-proven) |
 
 `python3 oracle.py tamper` exits nonzero if any row regresses. `selftest` covers the perceptual
-metrics, alignment, and threshold machinery (8/8).
+metrics, alignment, and threshold machinery (8/8 as of the v4 retrofit).
 
-## Detection matrix (T13) — measured 2026-12-19/20, v3.1 evaluate-all gate
+## Detection matrix (T13) — v3.1 historical record, superseded pending rerun
+
+> ⏳ **This matrix was measured 2026-12-19/20 against the v3.1 gate, the pre-vdisk timeline, and the
+> frame-2050 window. It is preserved as the historical record. The v4 rerun (frame-windowed
+> injections at the 6500–6503 window, against the format-4 golden and noise-table thresholds) is
+> pending — see the follow-up register. Do not cite v3.1 rows as current evidence.**
 
 Deliberate-defect injections are env-gated in `vk_render.cpp` (never enabled outside mutation arms;
 each logs its firings to console.txt as `MUTATION <kind>: N`). Each matrix row is one full probe
@@ -108,46 +237,28 @@ claimed where independently observed.**
 
 | Run | Injected defect | Fired (console evidence) | Witness | Lane B | Gate | Detection |
 |---|---|---|---|---|---|---|
-| v3-clean1 | — | — | pass (mean 0.26, worst 3.8) | pass | **PASS** | — |
-| v3-clean2 | — | — | pass (mean 0.28, worst 3.7) | pass | **PASS** | — |
-| v3-clean3 | — | — | pass (mean 0.15, worst 3.0) | pass | **PASS** | — |
-| v3-clean4 | — | — | pass — multiplicity 2 (s01+s13 both pass budgets, mean 0.37/0.32; evaluate-all v3.1) | pass | **PASS** | — |
-| v3-clean5 | — | — | pass (fresh in-run under evaluate-all v3.1) | pass | **PASS** | — |
-| v3-mut-prefill | `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` — MoltenVK prefills/replays command buffers | n/a (MVK-level) | **FAIL** mean 90.97, worst 128.0, hot 0.90, brightness 91→0 — both duplicated candidates fail (composite black) | **FAIL** brightness ratio 0.00, hist delta 0.777 | **FAIL** | **detected** — catastrophic corruption, end-to-end positive control |
-| v3-mut-wrong-copy | every 17th `upload_packaged` row-truncated by ⅓ (block-aligned, VUID-valid) | ≥1, <50 uploads truncated (rate 17; log line at 13.8 s) | pass | pass | PASS | **not detected — fired; reach unproven; no gating detection in this run** |
-| v3-mut-stale-desc | every 373rd `tex_write` dropped (accounting believes binding made; slot keeps previous view) | ≥1, <50 writes dropped (rate 373; log at 27.3 s) | pass | pass | PASS | **not detected — fired; reach unproven; no gating detection in this run** |
-| v3-mut-no-barrier | every 11th `end_render` pipeline barrier omitted | **15,500+ barriers dropped** across the run (rate 11) | pass (mean 0.2, worst 2.9) | pass | PASS | **not detected — fired massively; reach unproven; no gating detection** |
+| v3-clean1..5 | — | — | pass (means 0.15–0.37) | pass | **PASS** | — |
+| v3-mut-prefill | `MVK_CONFIG_PREFILL_METAL_COMMAND_BUFFERS=1` | n/a (MVK-level) | **FAIL** mean 90.97, worst 128.0, hot 0.90 | **FAIL** brightness ratio 0.00, hist 0.777 | **FAIL** | **detected** — catastrophic positive control |
+| v3-mut-wrong-copy | every 17th `upload_packaged` row-truncated by ⅓ | ≥1, <50 uploads | pass | pass | PASS | **not detected — fired; reach unproven** |
+| v3-mut-stale-desc | every 373rd `tex_write` dropped | ≥1, <50 writes | pass | pass | PASS | **not detected — fired; reach unproven** |
+| v3-mut-no-barrier | every 11th `end_render` barrier omitted | **15,500+ dropped** | pass | pass | PASS | **not detected — fired massively; reach unproven** |
 
-Lane C mutation rows: **NOT RUN** — the soak carries no pixel surface; its invariants are
-health-level.
+Reading the v3.1 matrix honestly:
 
-Standalone lane-B verification (v3-laneb-solo, clean): probe run with **zero rt instrumentation**
-(0 rt captures by design), swapchain landmarks 2050/3075/4100 compared → gate **PASS** on lane-b
-alone. The final-image gate is thus verified free of the rt-capture sync storm.
-
-Reading the matrix honestly:
-
-- **What the oracle is proven to catch:** catastrophic final-image/intermediate corruption
-  (black or grossly wrong frames) — witness and lane B both reject, with an enormous separation
-  margin (clean mean 0.2–0.3 vs corrupt 91; clean worst-cell ~3.7 vs corrupt 128 saturated).
-- **What it is proven NOT to catch today:** rate-based wrong-copy / stale-descriptor injections at
-  the probe-tuned rates, and missing-barrier injection even at massive amplitude. For wrong-copy /
-  stale-desc the honest reading is *reach unproven*: firings hit arbitrary boot-storm textures and
-  deduped writes, mostly invisible in frames 2050–2051 — the injection as implemented does not
-  establish that corrupted content ever entered a sampled output. For no-barrier there is a second,
-  structural suspect: **the capture machinery itself forces GPU synchronization**, potentially
-  masking exactly the sync class under test — and Metal's strong implicit ordering may make the
-  defect genuinely invisible at this cadence. These are published blind spots, not oracle failures:
-  the matrix is the acceptance deliverable of T13, and it is explicit.
-- A *proven miss* (independently observed corruption in a sampled output that the gate passed)
-  does not exist in this matrix — because reach was never independently established for the
-  subtle classes. Establishing it is the follow-up below.
+- **Proven to catch:** catastrophic final-image/intermediate corruption — enormous separation
+  margin (clean mean 0.2–0.3 vs corrupt 91).
+- **Proven NOT to catch (v3.1):** rate-based injections at probe-tuned rates. The honest reading
+  is *reach unproven*: rate-based firings hit arbitrary boot-storm textures and deduped writes,
+  mostly invisible in the compared frames. For no-barrier there is a structural suspect besides:
+  the capture machinery itself forces GPU synchronization, potentially masking the sync class
+  under test — and Metal's implicit ordering may make the defect genuinely invisible.
 
 ## How to run
 
 ```sh
 cd work/perf
 python3 oracle.py lane-a --capture-golden   # ONE TIME per machine/config: freeze golden
+python3 recalibrate.py 15 v40cal            # clean-noise corpus + noise-table (after each refreeze)
 python3 oracle.py verify-golden             # integrity-check the frozen golden (hashes)
 python3 oracle.py selftest                  # comparator/metric fixtures — must print 8/8
 python3 oracle.py tamper                    # offline comparator validation — must print PASSED
@@ -157,8 +268,7 @@ python3 oracle.py lane-a --mutation prefill # catastrophic positive control — 
 python3 oracle.py lane-c                    # 180 s no-instrumentation soak
 ```
 
-Every invocation writes `<rundir>/oracle-verdict.json` with per-key detail, including for harness
-failures and invalids — the aggregate verdict is persisted for every outcome. Passing runs discard
+Every invocation writes `<rundir>/oracle-verdict.json` with per-key detail. Passing runs discard
 bulky capture PNGs (verdict + hashes are the durable evidence); failing/invalid runs keep them.
 Runs are serial — arm.py refuses contaminated measurement.
 
@@ -166,51 +276,61 @@ Runs are serial — arm.py refuses contaminated measurement.
 
 Goldens are valid for this machine + driver + config triple only. After a driver update, GPU
 change, or deliberate rendering change that becomes the new reference: re-run
-`python3 oracle.py lane-a --capture-golden` and re-validate (selftest + tamper + 2 clean passes +
-prefill control). The freeze refuses vacuous material — including a witness count ≠ 1 in the
-golden itself. `verify-golden` re-hashes every payload against its manifest.
+`python3 oracle.py lane-a --capture-golden` and re-validate (selftest + tamper + recalibration
+corpus + validation probe + prefill control). The freeze refuses vacuous material — including a
+witness count ≠ 1 in the golden itself, and a probe-frame set inconsistent with `PROBE_FRAMES`.
+`verify-golden` re-hashes every payload against its manifest. **Every refreeze invalidates the
+noise table — recalibrate before trusting any gate.**
 
-## Known blind spots (honest residual register)
+## Known blind spots (honest residual register, v4)
 
-1. **Subtle-correction sensitivity is unproven.** The positive control (prefill) is catastrophic.
+1. **Noise-envelope sensitivity cost.** Noise-adaptive thresholds widen gates in active scenes by
+   the measured envelope width ×2. Corruption smaller than the local noise envelope passes —
+   that is the deliberate owner-ratified trade. What the gate still catches in active scenes:
+   corruption wider than the envelope (wide-area or high-amplitude). What it cannot: subtle
+   localized corruption inside burst windows. Quiet-segment keys keep tight envelopes and lose
+   nothing.
+2. **Subtle-corruption reach is unproven.** The positive control (prefill) is catastrophic.
    Detection of a *localized* regression — one wrong texture, one dropped cascade, one stale
    binding — is neither proven nor disproven: the rate-based injections never established reach.
    Closing this is the follow-up program below.
-2. **Synchronization-class masking by construction.** Lane A's rt-capture storm forces GPU
-   synchronization a real frame doesn't have; the no-barrier row (15,500 dropped barriers, clean
-   pass) is consistent with masking, though Metal's implicit ordering confounds the read. Lane B
-   now verifies the final image without the rt storm but its own swapchain readbacks still force
-   cheaper sync points. Lane C (zero instrumentation) is the counterweight but watches no pixels.
-3. **Witness coverage is one pass in one scene.** The witness contract covers the frame-2051 main
-   composite of one mission segment. Regressions confined to other passes/scenes pass. The dedup
-   refinement trusts sha256 for correspondence — a *missing* true write masked by a lone
-   same-selector capture is a coverage limitation, not a detection event.
-4. **Small-region blindness.** Corruption confined to ≤ 1 coarse cell of 16×16 stride-3 in the
-   witness passes (measured: a 64×64 block inversion scores worst-cell 15.7 — detected; smaller or
-   dimmer corruptions sink under the noise-aware budgets). Documented, not hidden.
-5. **Depth comparison is weakened by construction** (min-max-stretch normalization amplifies
+3. **Synchronization-class masking by construction.** Lane A's rt-capture storm forces GPU
+   synchronization a real frame doesn't have. Lane B's swapchain readbacks force cheaper sync
+   points. Lane C (zero instrumentation) is the counterweight but watches no pixels.
+4. **Witness coverage is two frames of one scene.** The witness contract covers the frame-6501/6502
+   main composite of one mission segment. Regressions confined to other passes/scenes/frames pass.
+5. **Small-region blindness.** Corruption confined to ≤ 1 coarse cell of the witness grid passes
+   (measured: 64×64 black patch on dark floor is invisible to ANY comparator — black on near-black
+   yields tiny per-pixel diffs by physics). Documented, not hidden.
+6. **Depth comparison is weakened by construction** (min-max-stretch normalization amplifies
    moving-edge noise without bound) — diagnostic tier only; small depth attachments presence-only.
-6. **Half-resolution rt captures** — lane A sees RTs at half scale; sub-2-pixel differences are
+7. **Half-resolution rt captures** — lane A sees RTs at half scale; sub-2-pixel differences are
    invisible there. The swapchain landmarks are full-resolution but cover only the final composite.
-7. **Same-machine goldens** — driver/GPU/config changes legitimately shift bits; re-freeze per
+8. **Same-machine goldens** — driver/GPU/config changes legitimately shift bits; re-freeze per
    the procedure above. The frozen manifest records provenance (git head, binary hash).
-8. **No frame-exactness proof outside the probe window** — the oracle validates the frames it
+9. **No frame-exactness proof outside the probe window** — the oracle validates the frames it
    inspects; the scene-matcher (T8) covers the rest of the run statistically.
 
-## Follow-up register — dependency-targeted mutation program (deferred, spec'd)
+## Follow-up register — dependency-targeted mutation program (active, frame-windowing first)
 
 The rate-based injections are vacuous *as a sensitivity proof* because they fire at arbitrary
-dependencies. The replacement program, scoped for the next correctness milestone:
+dependencies, mostly during the boot asset storm — outside the compared frames. The replacement
+program:
 
-1. **Pick a named visible dependency** — e.g. a specific scene texture the frame-2051 composite
+1. **Frame-windowed injection (in progress).** Gate the existing mutation hooks in `vk_render.cpp`
+   (`RECOMP_MUTATE_STALE_DESC` line ~3351, `RECOMP_MUTATE_NO_BARRIER` line ~4006,
+   `RECOMP_MUTATE_WRONG_COPY` line ~5737) so they fire only on events inside the probe window
+   (frames 6500–6503) — converting "reach unproven" into "reach proven by construction" for
+   content-bearing classes. Then rerun the T13 matrix against the format-4 golden.
+2. **Named visible dependency** — pick a specific scene texture the frame-6501 composite
    verifiably samples (discoverable by logging texture keys bound during the composite pass in a
    reconnaissance run), or the composite pass's own output barrier.
-2. **Single-fire, in-window injection** — corrupt/stall exactly that dependency, once, inside the
+3. **Single-fire, in-window injection** — corrupt/stall exactly that dependency, once, inside the
    probe window; log proof-of-reach (the dependency's identity + the pass that consumes it).
-3. **Paired-run design** — mutated and unmutated runs of the *same build*, same golden; the
+4. **Paired-run design** — mutated and unmutated runs of the *same build*, same golden; the
    detection claim is the pairwise difference, not an absolute threshold.
-4. **One class at a time** — wrong-copy first (most tractable: corruption is content-bearing),
+5. **One class at a time** — wrong-copy first (most tractable: corruption is content-bearing),
    then stale-descriptor, then missing-barrier (expected hardest — may be genuinely invisible on
    Metal; a negative result there is publishable knowledge, not failure).
-5. Owner decision deferred: whether mutation hooks stay env-gated in dev builds (current) or move
+6. Owner decision deferred: whether mutation hooks stay env-gated in dev builds (current) or move
    behind compile-time flags in a test branch — see the P0 closure report.
