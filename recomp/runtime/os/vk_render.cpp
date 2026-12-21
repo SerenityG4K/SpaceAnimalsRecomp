@@ -12799,7 +12799,10 @@ void surveillance_blocages() {
     }
 }
 
-bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
+bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, const nvn::StateSample* ss) {
+    // ss : état invité transporté par l'élément de file (oracle T5c, contrat v4 §8.3) —
+    // consommé par le flux de métadonnées par présentation (travail E3 séparé).
+    (void)ss;
     {
         g_gpu_images++;
         static std::once_flag une;

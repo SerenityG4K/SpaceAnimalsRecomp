@@ -73,8 +73,9 @@ void probe_tex_init(uint64_t addr);
 // injections de défauts fenêtrées (RECOMP_MUTATE_WINDOW, T13) : la fenêtre vise
 // exactement les images capturées par l'oracle.
 void note_submit_frame(uint64_t frame_ord);
-// Épingle l'ordinal de frame pour le fil de traduction (thread_local) : les hooks de mutation
-// le préfèrent au compteur global, qui peut être lu hors de toute traduction par d'autres fils.
+// Épingle l'ordinal de frame pour le fil de traduction (thread_local) : les
+// hooks de mutation le préfèrent au compteur global, qui peut être lu hors de
+// toute traduction par d'autres fils.
 void pin_submit_frame_tls(long frame_ord);
 // nvnTextureFinalize : l'image de cet objet texture perd une référence
 // (détruite plus tard si plus personne ne l'utilise, au-delà d'un cache de
@@ -92,10 +93,14 @@ uint64_t flush_async();
 // suite si c'est déjà fait)
 void when_done(uint64_t serial, std::function<void()> fn);
 void dispatch(const nvn::GfxState &s, uint32_t gx, uint32_t gy, uint32_t gz);
-bool present(uint64_t texkey, uint64_t frame,
-             const int32_t *crop =
-                 nullptr); // crop : x, y, l, h (l = 0 : tout)   // false :
-                           // Vulkan indisponible (présentation GDI)
+bool present(
+    uint64_t texkey, uint64_t frame,
+    const int32_t *crop =
+        nullptr, // crop : x, y, l, h (l = 0 : tout)   // false :
+                 // Vulkan indisponible (présentation GDI)
+    const nvn::StateSample *ss =
+        nullptr); // état invité transporté par l'élément de file
+                  // (oracle T5c — flux de métadonnées, contrat v4 §8.3)
 // Diagnostic : copie la texture (couleur) dans un PNG
 // rt_<image>_<n>_<étiquette>.png (moitié de taille, converti en RGBA8 par
 // blit), écrit après la prochaine attente du GPU.
