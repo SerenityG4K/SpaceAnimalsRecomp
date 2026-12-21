@@ -3324,6 +3324,30 @@ uint32_t mutate_rate(const char* env) {
     return r;
 }
 
+// ---- fenêtre de frames pour les injections ciblées (T13, matrice de détection v4) :
+// RECOMP_MUTATE_WINDOW=N+K (même syntaxe que RECOMP_RT_SNAPSHOT) restreint les injections aux
+// événements de la traduction des images N..N+K-1, comptés à part : le PREMIER événement en fenêtre
+// tire toujours, puis la cadence s'applique aux suivants ((n_en_fenetre - 1) % cadence == 0). La
+// portée devient prouvée par construction — fini les injections à cadence pure qui frappent surtout
+// la tempête d'envois du démarrage, hors des images comparées. La frame de référence est l'ordinal
+// structurel de soumission (frame_ord — celui-là même qui pilote RECOMP_RT_SNAPSHOT), publié par
+// nvn_execute ; PAS g.cur_frame, compteur de présentations décalé de la profondeur du pipeline.
+// Sans la variable : comportement historique (cadence pure sur tous les événements).
+std::atomic<uint64_t> g_submit_frame{0};
+void note_submit_frame(uint64_t f) { g_submit_frame.store(f, std::memory_order_relaxed); }
+struct MutWindow { bool actif; long debut, count; };
+MutWindow mutate_window() {
+    const char* e = getenv("RECOMP_MUTATE_WINDOW");
+    if (!e || !*e) return {false, 0, 0};
+    const char* p = strchr(e, '+');
+    return {true, atol(e), p ? std::max(1L, atol(p + 1)) : 1L};
+}
+bool mutate_in_window(const MutWindow& w) {
+    if (!w.actif) return true;
+    const long f = (long)g_submit_frame.load(std::memory_order_relaxed);
+    return f >= w.debut && f < w.debut + w.count;
+}
+
 void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const VkDescriptorImageInfo& ii) {
     lie_tombe(binding, element);   // cache des liaisons : ce descripteur change
     static const bool groupe = getenv("RECOMP_TEX_WRITE_BATCH") != nullptr;
@@ -3349,12 +3373,24 @@ void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const 
         }
     }
     const uint32_t mr = mutate_rate("RECOMP_MUTATE_STALE_DESC");
-    if (mr && g.tex_writes % mr == 0) {
+    static const MutWindow mw = mutate_window();
+    static uint64_t inwin = 0;
+    bool fire = false;
+    if (mr) {
+        if (!mw.actif) {
+            fire = (g.tex_writes % mr == 0);
+        } else if (mutate_in_window(mw)) {
+            inwin++;
+            fire = ((inwin - 1) % mr == 0);   // le premier événement en fenêtre tire toujours
+        }
+    }
+    if (fire) {
         // Descripteur périmé injecté : la comptabilité croit la liaison faite, l'emplacement garde la vue
         // précédente — la classe de défaut qu'une promotion de cache de descripteurs mal invalidée produirait.
         static uint64_t fired = 0;
         if (++fired == 1 || fired % 50 == 0)
-            HLOG("vk", "MUTATION stale-desc: %llu writes dropped so far (rate %u)", (unsigned long long)fired, mr);
+            HLOG("vk", "MUTATION stale-desc: %llu writes dropped so far (rate %u, frame %llu)",
+                 (unsigned long long)fired, mr, (unsigned long long)g_submit_frame.load(std::memory_order_relaxed));
         return;
     }
     g.tex_pending.push_back({binding, element, type, ii});
@@ -4004,14 +4040,25 @@ void end_render(int why) {
     di.imageMemoryBarrierCount = nib;
     di.pImageMemoryBarriers = nib ? ibs : nullptr;
     const uint32_t mr_nb = mutate_rate("RECOMP_MUTATE_NO_BARRIER");
+    static const MutWindow mw_nb = mutate_window();
+    static uint64_t nb_inwin = 0;
     static uint64_t nb_seen = 0, nb_fired = 0;
     nb_seen++;
-    if (mr_nb && nb_seen % mr_nb == 0) {
+    bool fire_nb = false;
+    if (mr_nb) {
+        if (!mw_nb.actif) {
+            fire_nb = (nb_seen % mr_nb == 0);
+        } else if (mutate_in_window(mw_nb)) {
+            nb_inwin++;
+            fire_nb = ((nb_inwin - 1) % mr_nb == 0);
+        }
+    }
+    if (fire_nb) {
         // Barrière manquante injectée : la passe se referme sans ordonnancement vers la suite — la classe
         // de défaut qu'une fusion de passes ou un allègement de barrières trop agressif produirait.
         if (++nb_fired == 1 || nb_fired % 50 == 0)
-            HLOG("vk", "MUTATION no-barrier: %llu end_render barriers dropped so far (rate %u)",
-                 (unsigned long long)nb_fired, mr_nb);
+            HLOG("vk", "MUTATION no-barrier: %llu end_render barriers dropped so far (rate %u, frame %llu)",
+                 (unsigned long long)nb_fired, mr_nb, (unsigned long long)g_submit_frame.load(std::memory_order_relaxed));
     } else {
         vkCmdPipelineBarrier2(g.cb, &di);
     }
@@ -5735,9 +5782,21 @@ bool upload_packaged(Image& im) {
         }
     }
     const uint32_t mr_wc = mutate_rate("RECOMP_MUTATE_WRONG_COPY");
+    static const MutWindow mw_wc = mutate_window();
+    static uint64_t wc_inwin = 0;
     static uint64_t wc_seen = 0, wc_fired = 0;
     wc_seen++;
-    if (mr_wc && wc_seen % mr_wc == 0 && !regions.empty() && regions[0].imageExtent.height > 3 * unit) {
+    const bool wc_eligible = !regions.empty() && regions[0].imageExtent.height > 3 * unit;
+    bool fire_wc = false;
+    if (mr_wc && wc_eligible) {
+        if (!mw_wc.actif) {
+            fire_wc = (wc_seen % mr_wc == 0);
+        } else if (mutate_in_window(mw_wc)) {
+            wc_inwin++;   // seuls les événements éligibles comptent : le premier en fenêtre tire toujours
+            fire_wc = ((wc_inwin - 1) % mr_wc == 0);
+        }
+    }
+    if (fire_wc) {
         // Copie fausse injectée : la première tranche perd son tiers de queue — contenu faux sans aucun
         // risque de débordement (raccourcir une copie ne lit que moins). La classe de défaut qu'un calcul
         // d'offset ou de niveau de copie erroné produirait ; l'amplitude est volontairement franche pour
@@ -5750,8 +5809,8 @@ bool upload_packaged(Image& im) {
         nh -= nh % unit;
         if (nh >= unit && nh < h0) regions[0].imageExtent.height = nh;
         if (++wc_fired == 1 || wc_fired % 50 == 0)
-            HLOG("vk", "MUTATION wrong-copy: %llu uploads row-truncated so far (rate %u)",
-                 (unsigned long long)wc_fired, mr_wc);
+            HLOG("vk", "MUTATION wrong-copy: %llu uploads row-truncated so far (rate %u, frame %llu)",
+                 (unsigned long long)wc_fired, mr_wc, (unsigned long long)g_submit_frame.load(std::memory_order_relaxed));
     }
     vkCmdCopyBufferToImage(g.cb, st.b, im.img, VK_IMAGE_LAYOUT_GENERAL, (uint32_t)regions.size(), regions.data());
     static const bool fast_barrier = getenv("RECOMP_FAST_UPLOAD_BARRIER") != nullptr;
