@@ -4093,23 +4093,34 @@ void end_render(int why) {
             fire_sd = ((sd_inwin - 1) % mr_sd == 0);   // le premier événement en fenêtre tire toujours
         }
         if (fire_sd) {
-            static uint32_t sd_base = 0;
             static uint64_t sd_fired = 0;
-            VkDescriptorImageInfo ii[64];
-            const VkDescriptorImageInfo di_sd = {VK_NULL_HANDLE, vue_factice(0), VK_IMAGE_LAYOUT_GENERAL};
-            for (auto& x : ii) x = di_sd;
-            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-            w.dstSet = g.texset;
-            w.dstBinding = 0;
-            w.dstArrayElement = sd_base;
-            w.descriptorCount = 64;
-            w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
-            w.pImageInfo = ii;
-            vkUpdateDescriptorSets(g.dev, 1, &w, 0, nullptr);
-            sd_base = (sd_base + 64) % 2048;
+            // Rafale ciblée sur les emplacements VIVANTS (comptabilité hôte g_slot_vue, liaisons
+            // échantillonnées 0..6) : la première version aveugle (64 emplacements consécutifs de la
+            // liaison 0 en 0..2047) ne produisait aucune corruption détectée — la scène comparée ne
+            // échantillonne pas ces emplacements (matrice v41mat, bras staledesc, gate PASS malgré un
+            // tir en fenêtre prouvé à l'image 6500). Les emplacements vivants sont précisément ceux
+            // que le jeu a liés et que la géométrie visible échantillonne.
+            std::vector<VkWriteDescriptorSet> ws;
+            std::vector<VkDescriptorImageInfo> iis;
+            ws.reserve(g_slot_vue.size());
+            iis.reserve(g_slot_vue.size());
+            for (const auto& kv : g_slot_vue) {
+                const uint32_t b = (uint32_t)(kv.first >> 20);
+                if (b > 6) continue;   // échantillonnées seulement — samplers/miroir/stockage hors classe
+                iis.push_back({VK_NULL_HANDLE, vue_factice(b), VK_IMAGE_LAYOUT_GENERAL});
+                VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+                w.dstSet = g.texset;
+                w.dstBinding = b;
+                w.dstArrayElement = (uint32_t)(kv.first & 0xfffff);
+                w.descriptorCount = 1;
+                w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                w.pImageInfo = &iis.back();
+                ws.push_back(w);
+            }
+            if (!ws.empty()) vkUpdateDescriptorSets(g.dev, (uint32_t)ws.size(), ws.data(), 0, nullptr);
             if (++sd_fired == 1 || sd_fired % 50 == 0)
-                HLOG("vk", "MUTATION stale-desc: %llu slot-bursts facticed so far (rate %u, frame %llu)",
-                     (unsigned long long)sd_fired, mr_sd, (unsigned long long)current_frame_ordinal());
+                HLOG("vk", "MUTATION stale-desc: %llu live-slot sweeps so far (%zu slots last, rate %u, frame %llu)",
+                     (unsigned long long)sd_fired, ws.size(), mr_sd, (unsigned long long)current_frame_ordinal());
         }
     }
     g.att.clear();
