@@ -359,11 +359,19 @@ The rate-based injections are vacuous *as a sensitivity proof* because they fire
 dependencies, mostly during the boot asset storm — outside the compared frames. The replacement
 program:
 
-1. **Frame-windowed injection (in progress).** Gate the existing mutation hooks in `vk_render.cpp`
-   (`RECOMP_MUTATE_STALE_DESC` line ~3351, `RECOMP_MUTATE_NO_BARRIER` line ~4006,
-   `RECOMP_MUTATE_WRONG_COPY` line ~5737) so they fire only on events inside the probe window
-   (frames 6500–6503) — converting "reach unproven" into "reach proven by construction" for
-   content-bearing classes. Then rerun the T13 matrix against the format-4 golden.
+1. **Frame-windowed injection (implemented 2026-12-20, matrix in flight).** The mutation hooks in
+   `vk_render.cpp` are frame-windowed via `RECOMP_MUTATE_WINDOW=N+K`: the first in-window event
+   always fires, then the cadence applies, and the console log carries the frame ordinal as proof
+   of reach-by-construction (commits 91862c2 + 7747974 — the frame ordinal publication needed
+   external linkage). Window evidence drove one design correction before the matrix even ran:
+   frames 6500–6503 carry ZERO texture uploads in every corpus probe, so wrong-copy moved to
+   6300+203 (uploads present in all corpus runs, causally before the 6501/6502 witnesses, recent
+   enough that re-upload healing does not erase the corruption); stale-desc/no-barrier keep the
+   probe-tight 6500+4 (dense: ~4000 desc_writes and 37 passes per frame). Residual interpretation
+   hazard, documented ahead of the results: wrong-copy fires few times in-window (sparse upload
+   ecology — typically exactly once), so a PASS+fires outcome cannot separate "corruption below
+   noise floor" from "corrupted texture never sampled by the compared frames" — reach of a
+   specific texture into the composite is the empirical question the matrix answers.
 2. **Named visible dependency** — pick a specific scene texture the frame-6501 composite
    verifiably samples (discoverable by logging texture keys bound during the composite pass in a
    reconnaissance run), or the composite pass's own output barrier.
