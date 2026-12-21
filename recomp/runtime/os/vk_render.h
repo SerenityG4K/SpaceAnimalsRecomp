@@ -73,6 +73,9 @@ void probe_tex_init(uint64_t addr);
 // injections de défauts fenêtrées (RECOMP_MUTATE_WINDOW, T13) : la fenêtre vise
 // exactement les images capturées par l'oracle.
 void note_submit_frame(uint64_t frame_ord);
+// Épingle l'ordinal de frame pour le fil de traduction (thread_local) : les hooks de mutation
+// le préfèrent au compteur global, qui peut être lu hors de toute traduction par d'autres fils.
+void pin_submit_frame_tls(long frame_ord);
 // nvnTextureFinalize : l'image de cet objet texture perd une référence
 // (détruite plus tard si plus personne ne l'utilise, au-delà d'un cache de
 // réemploi plafonné)

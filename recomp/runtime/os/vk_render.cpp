@@ -1209,6 +1209,15 @@ extern thread_local bool t_vbw_muet;
 // à l'édition de liens (premier échec de link.py).
 std::atomic<uint64_t> g_submit_frame{0};
 void note_submit_frame(uint64_t f) { g_submit_frame.store(f, std::memory_order_relaxed); }
+// Ordinal de frame propre au fil de traduction : le compteur global g_submit_frame est publié par
+// le fil execute au début de chaque nvn_execute, mais les événements hookés (tex_write, end_render)
+// peuvent être émis depuis d'autres fils ou en dehors de toute traduction — la fenêtre de mutation
+// doit viser la frame dont le contenu est traduit, pas l'instant mural de l'émission. Le fil de
+// traduction épingle l'ordinal courant à l'entrée de translate()/end_render de frame ; les autres
+// fils voient 0 et retombent sur le global (comportement historique).
+thread_local long t_submit_frame_tls = 0;
+std::atomic<uint64_t> g_tls_hits{0}, g_tls_misses{0};
+void pin_submit_frame_tls(long f) { t_submit_frame_tls = f; }
 namespace {
 
 #ifdef __APPLE__
@@ -3348,9 +3357,18 @@ MutWindow mutate_window() {
     const char* p = strchr(e, '+');
     return {true, atol(e), p ? std::max(1L, atol(p + 1)) : 1L};
 }
+long current_frame_ordinal() {
+    if (t_submit_frame_tls > 0) {
+        g_tls_hits.fetch_add(1, std::memory_order_relaxed);
+        return t_submit_frame_tls;
+    }
+    g_tls_misses.fetch_add(1, std::memory_order_relaxed);
+    return (long)g_submit_frame.load(std::memory_order_relaxed);
+}
+
 bool mutate_in_window(const MutWindow& w) {
     if (!w.actif) return true;
-    const long f = (long)g_submit_frame.load(std::memory_order_relaxed);
+    const long f = current_frame_ordinal();
     return f >= w.debut && f < w.debut + w.count;
 }
 
@@ -3378,27 +3396,9 @@ void tex_write(uint32_t binding, uint32_t element, VkDescriptorType type, const 
             g_slot_vue.erase(sk);
         }
     }
-    const uint32_t mr = mutate_rate("RECOMP_MUTATE_STALE_DESC");
-    static const MutWindow mw = mutate_window();
-    static uint64_t inwin = 0;
-    bool fire = false;
-    if (mr) {
-        if (!mw.actif) {
-            fire = (g.tex_writes % mr == 0);
-        } else if (mutate_in_window(mw)) {
-            inwin++;
-            fire = ((inwin - 1) % mr == 0);   // le premier événement en fenêtre tire toujours
-        }
-    }
-    if (fire) {
-        // Descripteur périmé injecté : la comptabilité croit la liaison faite, l'emplacement garde la vue
-        // précédente — la classe de défaut qu'une promotion de cache de descripteurs mal invalidée produirait.
-        static uint64_t fired = 0;
-        if (++fired == 1 || fired % 50 == 0)
-            HLOG("vk", "MUTATION stale-desc: %llu writes dropped so far (rate %u, frame %llu)",
-                 (unsigned long long)fired, mr, (unsigned long long)g_submit_frame.load(std::memory_order_relaxed));
-        return;
-    }
+    // (injection « descripteur périmé » déplacée dans end_render : la population d'écritures
+    // du jeu de textures est une tempête de démarrage — trace.csv.tw mesure 2 204 appels tex_write
+    // en tout et zéro en jeu stabilisé — un drop ici ne peut plus jamais viser la fenêtre de capture.)
     g.tex_pending.push_back({binding, element, type, ii});
     if (!groupe) flush_tex_writes();
 }
@@ -4069,6 +4069,49 @@ void end_render(int why) {
         vkCmdPipelineBarrier2(g.cb, &di);
     }
     if (vs_rt_all) g.vs_rt_epoch++;
+    // ---- injection « descripteur périmé » v2 (RECOMP_MUTATE_STALE_DESC, fenêtrée par RECOMP_MUTATE_WINDOW)
+    // Première version (drop d'écritures dans tex_write) déplacée ici : la population d'écritures du jeu de
+    // textures est une tempête de démarrage — trace.csv.tw mesure 2 204 appels tex_write sur toute la session
+    // et zéro en jeu stabilisé — un drop là-bas ne pouvait plus jamais viser la fenêtre de capture (matrice
+    // v40mat, bras staledesc). end_render est en revanche une source d'événements dense et correctement
+    // ordonnancée (même fil que note_submit_frame). Le tir réécrit une rafale de 64 emplacements du jeu de
+    // textures (liaison 0, échantillonnées 2D — région vivante 0..2047) avec la vue factice, SANS toucher la
+    // comptabilité hôte (g_slot_vue/g_vue_slots) : la comptabilité croit la liaison faite, l'emplacement
+    // montre un contenu périmé — exactement la classe « invalidation de cache de descripteurs ». Écriture
+    // Vulkan-valide (même type, vue réelle) : pas de perte de device, corruption purement visuelle, persistante
+    // faute de réécriture en jeu stabilisé — ce qui est précisément le défaut simulé.
+    const uint32_t mr_sd = mutate_rate("RECOMP_MUTATE_STALE_DESC");
+    if (mr_sd) {
+        static const MutWindow mw_sd = mutate_window();
+        static uint64_t sd_inwin = 0;
+        bool fire_sd = false;
+        if (!mw_sd.actif) {
+            static uint64_t sd_seen = 0;
+            fire_sd = (++sd_seen % mr_sd == 0);
+        } else if (mutate_in_window(mw_sd)) {
+            sd_inwin++;
+            fire_sd = ((sd_inwin - 1) % mr_sd == 0);   // le premier événement en fenêtre tire toujours
+        }
+        if (fire_sd) {
+            static uint32_t sd_base = 0;
+            static uint64_t sd_fired = 0;
+            VkDescriptorImageInfo ii[64];
+            const VkDescriptorImageInfo di_sd = {VK_NULL_HANDLE, vue_factice(0), VK_IMAGE_LAYOUT_GENERAL};
+            for (auto& x : ii) x = di_sd;
+            VkWriteDescriptorSet w{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            w.dstSet = g.texset;
+            w.dstBinding = 0;
+            w.dstArrayElement = sd_base;
+            w.descriptorCount = 64;
+            w.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+            w.pImageInfo = ii;
+            vkUpdateDescriptorSets(g.dev, 1, &w, 0, nullptr);
+            sd_base = (sd_base + 64) % 2048;
+            if (++sd_fired == 1 || sd_fired % 50 == 0)
+                HLOG("vk", "MUTATION stale-desc: %llu slot-bursts facticed so far (rate %u, frame %llu)",
+                     (unsigned long long)sd_fired, mr_sd, (unsigned long long)current_frame_ordinal());
+        }
+    }
     g.att.clear();
     passts_write(1);   // RECOMP_PASS_TS : borne de fin de passe (après l'émission des barrières)
 }

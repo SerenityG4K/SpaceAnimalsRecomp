@@ -315,6 +315,9 @@ void nvn_execute(const std::vector<Op> &ops, uint64_t frame_ord) {
   vkr::note_submit_frame(
       frame_ord); // injections fenêtrées (RECOMP_MUTATE_WINDOW, T13) : même
                   // ordinal que les captures
+  vkr::pin_submit_frame_tls(
+      (long)frame_ord); // ce fil traduit les commandes de frame_ord : les hooks
+                        // fenêtrés lisent l'ordinal de la frame traduite, pas l'instant mural
   const uint64_t snap_frame = frame_ord;
   const bool snap_sub = rt_snap >= 0 && snap_frame >= (uint64_t)rt_snap &&
                         snap_frame < (uint64_t)(rt_snap + rt_count);
