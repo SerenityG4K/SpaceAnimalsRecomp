@@ -633,8 +633,20 @@ MoltenVK as shipping default is defensible.
   shipping driver; no packaging work proceeds), but the shipping question is not formally closed —
   it may be revisited after Mesa/KK maturation or if KK's first-heavy-window advantage proves
   dominant in other workloads.
+- **Axis 1 final-frame decision (2026-12-21, OWNER-RESOLVED): option (i) — commission another round.**
+  On the T5b evidence the owner chose to commission a discrimination-restoring oracle-contract
+  revision plus a §7-conformant isolation-control re-run (the redesign prerequisites documented in
+  §8b), declining both immediate ratification-with-Lane-A-waived (ii) and the measurement-role
+  fallback (iii). Axis 1 stays OPEN until that round's evidence is in. The round's pre-registration
+  must solve, at minimum: oracle ceilings validated against metric mathematical bounds at design
+  time; analyzer non-vacuity proven by negative cases BEFORE any machine verdict is authority;
+  §7 seals written contemporaneously per attempt before any successor launch; golden/probe binary
+  identity or explicit attribution separation; gameplay-state continuity at required keys.
 
 *Assembly status: revision 3 complete — T5b strict-compliance follow-up executed, sol results
-review (AMEND) integrated, the commissioned evidence for requirements (a)/(b)/(c) recorded in §8b,
-decision frame sharpened in §6. Next: owner decision on axis 1 — this document awaits it; axis 2
-stays at the NO SWITCH operating recommendation, formally open.*
+review (AMEND) integrated, the commissioned evidence for requirements (a)/(b)/(c) recorded in §8b.
+Owner decision recorded: axis-1 option (i) — discrimination-restoring oracle-contract revision plus
+§7-conformant control re-run commissioned. Next: pre-registration of the follow-up round
+(design → sol adversarial review → RATIFY → execution → analysis → review), then the axis-1
+acceptance decision on that evidence; axis 2 stays at the NO SWITCH operating recommendation,
+formally open.*
