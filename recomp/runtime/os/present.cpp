@@ -401,6 +401,9 @@ HostMouse host_poll_mouse() { return {}; }
 
 #include <fcntl.h>
 #include <sys/stat.h>
+#ifdef __APPLE__
+#include <dlfcn.h>   // dladdr : post-load dispatch-owner readback (P1-T3 seam)
+#endif
 
 // Icône du jeu (JPEG tiré de la copie du joueur par preparer.py) : décodée par stb_image (domaine public / MIT,
 // third_party/stb_image.h, v2.32), JPEG seulement.
@@ -700,6 +703,46 @@ void creer_fenetre() {   // fil principal
 
 }  // namespace
 
+#ifdef __APPLE__
+// P1-T3 seam (design v3 A): select the Vulkan dispatch library BEFORE any SDL Vulkan use. Explicit arms
+// hand SDL the pinned absolute dylib path; auto keeps the legacy nullptr search. The post-load dladdr
+// readback of SDL's vkGetInstanceProcAddr proves which image owns dispatch: if Vulkan was already loaded
+// (SDL ignores the path argument in that case) or the load resolved elsewhere, the owner differs from the
+// pin and an explicit arm fails the launch — the first-load invariant is verified, never assumed.
+bool vulkan_load_selection() {
+    const char* sel = nullptr;
+    const int arm = gfx_vulkan_driver_arm(&sel);
+    if (arm < 0) {
+        HLOG("gfx", "RECOMP_VULKAN_DRIVER: unknown mode — refusing Vulkan load (explicit arms never fall back)");
+        return false;
+    }
+    if (arm && (!sel || !*sel)) {
+        HLOG("gfx", "RECOMP_VULKAN_DRIVER=%s without its absolute dylib pin (RECOMP_MOLTENVK_PATH / "
+                    "RECOMP_VULKAN_LOADER_PATH) — refusing Vulkan load", gfx_vulkan_driver_arm_name(arm));
+        return false;
+    }
+    if (!SDL_Vulkan_LoadLibrary(arm ? sel : nullptr)) return false;
+    void (*gipa)() = SDL_Vulkan_GetVkGetInstanceProcAddr();
+    Dl_info info{};
+    const char* owner = (gipa && dladdr((void*)gipa, &info)) ? info.dli_fname : nullptr;
+    HLOG("gfx", "vulkan dispatch: %s (driver arm %s%s)", owner ? owner : "(unresolved)",
+         gfx_vulkan_driver_arm_name(arm), arm ? "" : ", legacy search");
+    if (arm) {
+        char want[4096], got[4096];
+        const char* rw = realpath(sel, want);
+        const char* rg = owner ? realpath(owner, got) : nullptr;
+        if (!rw || !rg || strcmp(rw, rg)) {
+            HLOG("gfx", "vulkan dispatch owner '%s' does not match the selected '%s' — first-load invariant "
+                        "violated, aborting", rg ? rg : "(unresolvable)", rw ? rw : sel);
+            return false;
+        }
+    }
+    return true;
+}
+#else
+bool vulkan_load_selection() { return SDL_Vulkan_LoadLibrary(nullptr); }
+#endif
+
 // Fil principal : vidéo de SDL et boucle d'événements jusqu'à la fin du jeu (fini(arg) vrai)
 void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
     SDL_SetHint(SDL_HINT_APP_NAME, "StarFox Remake [recompiled]");
@@ -710,7 +753,7 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg) {
     if (g_icone_jeu) integrer_bureau(g_icone_jeu);
     SDL_SetHint(SDL_HINT_APP_ID, g_icone_jeu ? "spaceanimalsrecomp-game" : "spaceanimalsrecomp");
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "0");
-    const bool ok = SDL_InitSubSystem(SDL_INIT_VIDEO) && SDL_Vulkan_LoadLibrary(nullptr);
+    const bool ok = SDL_InitSubSystem(SDL_INIT_VIDEO) && vulkan_load_selection();
     // l'écran est mesuré AVANT de réveiller les lecteurs (g_video/g_cv) : le verrou pris juste après
     // publie l'écriture des globales, et personne ne peut lire un état à moitié mesuré. Mesurer après
     // le réveil laissait un lecteur franchir g_cv.wait et cacher pour toujours le repli 1920x1080.

@@ -3,6 +3,7 @@
 #include "hos.h"
 
 #include <cstring>
+#include <cstdlib>
 
 namespace hos {
 
@@ -17,6 +18,33 @@ void gfx_boucle_principale(bool (*fini)(void*), void* arg);
 #ifdef __APPLE__
 // Loader selected by SDL for the live window; waits for video initialization.
 void (*gfx_vk_get_proc())();
+// P1-T3 driver-selection seam: RECOMP_VULKAN_DRIVER = auto|moltenvk-direct|loader-moltenvk|loader-kk
+// (unset/empty = auto). Returns 0 auto, 1 moltenvk-direct, 2 loader-moltenvk, 3 loader-kk, -1 unknown.
+// Explicit arms pin the dispatch dylib as an ABSOLUTE path in RECOMP_MOLTENVK_PATH (arm 1) or
+// RECOMP_VULKAN_LOADER_PATH (arms 2-3); *libpath receives it. A missing/empty pin in an explicit arm
+// is a hard launch failure, never a fallback to another backend — callers must fail, not substitute.
+inline int gfx_vulkan_driver_arm(const char** libpath) {
+    if (libpath) *libpath = nullptr;
+    const char* mode = getenv("RECOMP_VULKAN_DRIVER");
+    if (!mode || !*mode || !strcmp(mode, "auto")) return 0;
+    if (!strcmp(mode, "moltenvk-direct")) {
+        if (libpath) *libpath = getenv("RECOMP_MOLTENVK_PATH");
+        return 1;
+    }
+    if (!strcmp(mode, "loader-moltenvk")) {
+        if (libpath) *libpath = getenv("RECOMP_VULKAN_LOADER_PATH");
+        return 2;
+    }
+    if (!strcmp(mode, "loader-kk")) {
+        if (libpath) *libpath = getenv("RECOMP_VULKAN_LOADER_PATH");
+        return 3;
+    }
+    return -1;
+}
+inline const char* gfx_vulkan_driver_arm_name(int arm) {
+    return arm == 0 ? "auto" : arm == 1 ? "moltenvk-direct" : arm == 2 ? "loader-moltenvk"
+           : arm == 3 ? "loader-kk" : "invalid";
+}
 #endif
 bool gfx_vk_extensions(std::vector<const char*>& ext);
 bool gfx_vk_surface(void* instance, void* gipa, uint64_t* surface);

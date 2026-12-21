@@ -37,14 +37,9 @@
 #include <vulkan/vulkan.h>
 typedef void* HWND;
 #ifdef __APPLE__
-// Only for windowless precompilation, which runs before the SDL event loop.
-HMODULE load_darwin_vulkan_for_precompile() {
-    for (const char* path : {"vulkan.framework/vulkan", "libvulkan.1.dylib",
-                             "MoltenVK.framework/MoltenVK", "libMoltenVK.dylib"}) {
-        if (void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL)) return lib;
-    }
-    return nullptr;
-}
+// Only for windowless precompilation, which runs before the SDL event loop. Defined after the
+// includes (gfx_vulkan_driver_arm lives in gfx.h) — single use is resolve_vulkan_loader below.
+HMODULE load_darwin_vulkan_for_precompile();
 #else
 inline HMODULE LoadLibraryW(const wchar_t*) {
     void* l = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_GLOBAL);
@@ -1099,6 +1094,82 @@ int choisir_carte(const std::vector<CarteVue>& cartes, bool* nommee) {
     return choix;
 }
 
+#ifdef __APPLE__
+// P1-T3 design v3 A.4: the headless/precompile path opens only the mode's resolved library. An explicit
+// arm whose pin is missing or unloadable is a hard failure (nullptr) — never the fallback search.
+HMODULE load_darwin_vulkan_for_precompile() {
+    const char* sel = nullptr;
+    const int arm = gfx_vulkan_driver_arm(&sel);
+    if (arm < 0) return nullptr;   // unknown mode: no silent fallback
+    if (arm) {
+        if (!sel || !*sel) return nullptr;
+        return dlopen(sel, RTLD_NOW | RTLD_LOCAL);
+    }
+    for (const char* path : {"vulkan.framework/vulkan", "libvulkan.1.dylib",
+                             "MoltenVK.framework/MoltenVK", "libMoltenVK.dylib"}) {
+        if (void* lib = dlopen(path, RTLD_NOW | RTLD_LOCAL)) return lib;
+    }
+    return nullptr;
+}
+
+// P1-T3 design v3 C: fail-closed driver identity. The expected driverIDs are Khronos-assigned pins
+// recorded in the design — never learned from the launch being verified. Every query emits one vkcap
+// driver_identity record (run-log attestation); in explicit arms any mismatch or unqueryable identity
+// aborts the boot. driverID cannot separate direct-vs-loader for one driver — that separation is the
+// dispatch-owner readback (present.cpp) plus harness-side manifest/dylib pins.
+uint32_t g_driver_id_reported = 0;
+
+bool driver_identity_gate(VkPhysicalDevice pd, PFN_vkGetPhysicalDeviceProperties2 props2,
+                          PFN_vkGetInstanceProcAddr gipa, const char* context, uint32_t device_count = 1) {
+    VkPhysicalDeviceDriverProperties drv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+    VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &drv};
+    const bool queried = props2 != nullptr;
+    if (queried) {
+        props2(pd, &p2);
+        g_driver_id_reported = (uint32_t)drv.driverID;
+    }
+    const int arm = gfx_vulkan_driver_arm(nullptr);
+    auto esc = [](const char* s) {
+        std::string out;
+        if (!s) return out;
+        for (unsigned char c : std::string(s)) {
+            if (c == '"' || c == '\\') out += '\\';
+            out += c < 0x20 ? ' ' : char(c);
+        }
+        return out;
+    };
+    Dl_info info{};
+    const char* owner = (gipa && dladdr((void*)gipa, &info)) ? info.dli_fname : nullptr;
+    const char* icd = getenv("VK_DRIVER_FILES");
+    HLOG("vkcap", "{\"kind\":\"driver_identity\",\"context\":\"%s\",\"arm\":\"%s\",\"driverID\":%u,"
+                  "\"driverName\":\"%s\",\"driverInfo\":\"%s\",\"dispatchOwner\":\"%s\",\"vkDriverFiles\":\"%s\","
+                  "\"deviceCount\":%u}",
+         context, gfx_vulkan_driver_arm_name(arm), queried ? (unsigned)drv.driverID : 0,
+         esc(queried ? drv.driverName : "").c_str(), esc(queried ? drv.driverInfo : "").c_str(),
+         esc(owner).c_str(), esc(icd ? icd : "").c_str(), device_count);
+    if (arm == 0) return true;    // auto: attested, never gated
+    if (arm < 0) {
+        HLOG("vk", "DRIVER IDENTITY FAILURE (%s): unknown RECOMP_VULKAN_DRIVER mode — aborting (fail-closed)", context);
+        return false;
+    }
+    const VkDriverId want = arm == 3 ? VK_DRIVER_ID_MESA_KOSMICKRISP : VK_DRIVER_ID_MOLTENVK;
+    if (!queried || drv.driverID != want) {
+        HLOG("vk", "DRIVER IDENTITY FAILURE (%s): arm %s expects driverID %u, got %s%u — aborting (fail-closed)",
+             context, gfx_vulkan_driver_arm_name(arm), (unsigned)want, queried ? "" : "unqueryable, ",
+             queried ? (unsigned)drv.driverID : 0);
+        return false;
+    }
+    // design v3 C.5c: single-ICD discovery witness — an explicit arm enumerates exactly one device
+    // from exactly one ICD; two visible devices means both ICDs leaked into the manifest set.
+    if (device_count != 1) {
+        HLOG("vk", "DRIVER IDENTITY FAILURE (%s): arm %s expects exactly 1 device (single-ICD discovery), "
+                   "enumerated %u — aborting (fail-closed)", context, gfx_vulkan_driver_arm_name(arm), device_count);
+        return false;
+    }
+    return true;
+}
+#endif
+
 PFN_vkGetInstanceProcAddr resolve_vulkan_loader(bool live_window_path) {
 #ifdef __APPLE__
     if (live_window_path) {
@@ -1191,6 +1262,11 @@ bool carte_prevue(std::string* nom, uint32_t* fabricant) {
             *nom = cartes[c].pr.deviceName;
             *fabricant = cartes[c].pr.vendorID;
             ok = true;
+#ifdef __APPLE__
+            // P1-T3 design v3 C.4: the temporary preview instance is identity-checked like any other.
+            const auto props2 = (PFN_vkGetPhysicalDeviceProperties2)gipa(inst, "vkGetPhysicalDeviceProperties2");
+            if (!driver_identity_gate(cartes[c].pd, props2, gipa, "carte_prevue", n)) ok = false;
+#endif
         }
     }
     if (detruire) detruire(inst, nullptr);
@@ -1218,6 +1294,10 @@ void note_submit_frame(uint64_t f) { g_submit_frame.store(f, std::memory_order_r
 thread_local long t_submit_frame_tls = 0;
 std::atomic<uint64_t> g_tls_hits{0}, g_tls_misses{0};
 void pin_submit_frame_tls(long f) { t_submit_frame_tls = f; }
+// P1-T3 design v2 §4 / v3 E — extern linkage like g_submit_frame (used across anonymous-namespace
+// boundaries): effective post-policy fillModeNonSolid state, set right after device creation.
+VkBool32 g_fill_mode_nonSolid = VK_TRUE;
+std::atomic<uint64_t> g_poly_clamps{0};
 namespace {
 
 #ifdef __APPLE__
@@ -1443,6 +1523,10 @@ bool init(HWND hwnd) {
     vkGetPhysicalDeviceMemoryProperties(g.pd, &g.memprops);
     HLOG("vk", "GPU: %s (Vulkan %u.%u, %s)", g.props.deviceName, VK_API_VERSION_MAJOR(g.props.apiVersion),
          VK_API_VERSION_MINOR(g.props.apiVersion), nommee ? "chosen in the settings" : "automatic choice");
+#ifdef __APPLE__
+    // P1-T3 design v3 C.4: identity gate on the main instance (windowed and headless alike).
+    if (!driver_identity_gate(g.pd, vkGetPhysicalDeviceProperties2, vkGetInstanceProcAddr, "init", n)) return false;
+#endif
     if (hwnd) {   // sans fenêtre : précompilation des pipelines (recomp_main --precompile)
 #ifdef _WIN32
         VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
@@ -1734,6 +1818,26 @@ bool init(HWND hwnd) {
 #undef REQUEST_FEATURE
     if (avec_dlss) dlss::extensions_peripherique(g.inst, g.pd, g.props, exts, dext);   // NGX : toutes ou aucune
 #ifdef __APPLE__
+    // P1-T3 design v3 B: allowlist-only feature policy. Under kosmickrisp a missing fillModeNonSolid is
+    // cleared from the REQUEST before device creation — a requested-but-unsupported bit invalidates
+    // vkCreateDevice, and severity-only downgrade is illegal. desired/queried/effective/policy are
+    // auditable in the vkcap record; the check loop then sees wanted=0 and cannot false-PASS, because the
+    // reported status reflects the EFFECTIVE state. No other feature may ever be cleared this way —
+    // unlisted mismatches keep failing the preflight.
+    if (g_driver_id_reported == (uint32_t)VK_DRIVER_ID_MESA_KOSMICKRISP && f2.features.fillModeNonSolid) {
+        VkPhysicalDeviceFeatures2 qfm{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+        vkGetPhysicalDeviceFeatures2(g.pd, &qfm);
+        if (!qfm.features.fillModeNonSolid) {
+            f2.features.fillModeNonSolid = VK_FALSE;
+            HLOG("vkcap", "{\"kind\":\"feature_policy\",\"name\":\"fillModeNonSolid\",\"desired\":1,\"queried\":0,"
+                          "\"effective\":0,\"policy\":\"ALLOWLIST_CLEARED\",\"reason\":\"kosmickrisp-fill-mode-non-solid-absent\"}");
+            HLOG("vk", "kosmickrisp: fillModeNonSolid absent — request bit cleared (allowlisted degradation); "
+                       "non-FILL polygon modes clamp to FILL");
+        } else {
+            HLOG("vkcap", "{\"kind\":\"feature_policy\",\"name\":\"fillModeNonSolid\",\"desired\":1,\"queried\":1,"
+                          "\"effective\":1,\"policy\":\"PASSTHROUGH\"}");
+        }
+    }
     cap.query_features(f2, cap.f11, cap.f12, cap.f13, cap.dcc, cap.rb2, cap.gplf,
                        cap.fsr_cm, cap.fsr_f8, cap.fault, cap.qcf, cap.mrf);
     if (!cap.finish(exts, dext, hwnd != nullptr)) {
@@ -1753,6 +1857,9 @@ bool init(HWND hwnd) {
     dci.enabledExtensionCount = (uint32_t)dext.size();
     dci.ppEnabledExtensionNames = dext.data();
     VKCHK(vkCreateDevice(g.pd, &dci, nullptr, &g.dev));
+    // Effective post-policy state: device creation succeeded with this chain, so the requested bits
+    // are the enabled ones. Drives the polygon-mode clamp (design v2 §4).
+    g_fill_mode_nonSolid = f2.features.fillModeNonSolid;
     if (!load_device_fns()) return false;
     vkGetDeviceQueue(g.dev, g.qf, 0, &g.q);
     if (avec_dlss) dlss::init(g.inst, g.pd, g.dev, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
@@ -9766,6 +9873,20 @@ PsoKey make_pso_key(const State& s, const ShaderMod* vs, const ShaderMod* fs,
     return key;
 }
 
+// P1-T3 design v2 §4 / v3 E: one effective-mode mapping shared by PSO keys and pipeline creation.
+// When fillModeNonSolid is effectively off (kosmickrisp policy clear), non-FILL modes clamp to FILL at
+// the assignment sites, so keys and creation can never diverge on invisible requested-mode bits.
+// Coarse emission accounting for now: global clamp counter + first-hit diagnosis. The design's full
+// emission-time per-draw/per-ordinal accounting and taint fencing are T5-coupled and land with its
+// column work — KK timing arms must not run before that exists.
+VkPolygonMode clamp_polygon_mode(VkPolygonMode m, unsigned guest_mode) {
+    if (m == VK_POLYGON_MODE_FILL || g_fill_mode_nonSolid) return m;
+    if (g_poly_clamps.fetch_add(1, std::memory_order_relaxed) == 0)
+        HLOG("vk", "polygon mode clamp: guest mode %u (%s) requested with fillModeNonSolid off — FILL substituted",
+             guest_mode, m == VK_POLYGON_MODE_POINT ? "POINT" : "LINE");
+    return VK_POLYGON_MODE_FILL;
+}
+
 template <class State>
 PsoDesc make_pso_desc(uint64_t kh, const State& s, ShaderMod* vs, const ShaderMod* fs,
                       const VkFormat (&rtf)[8], int nrt, VkFormat dsf, uint64_t prim,
@@ -9776,7 +9897,7 @@ PsoDesc make_pso_desc(uint64_t kh, const State& s, ShaderMod* vs, const ShaderMo
     d.fs_mod = fs ? fs->mod : VK_NULL_HANDLE;
     d.topology = topo(prim);
     const uint8_t mode = (s.poly >> 16) & 0xff;
-    d.poly_mode = mode == 0 ? VK_POLYGON_MODE_POINT : mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+    d.poly_mode = clamp_polygon_mode(mode == 0 ? VK_POLYGON_MODE_POINT : mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, mode);
     d.neg_one = !nvn::g_depth_zero_one;
     d.a2c = s.ms[1] != 0;
     d.nrt = (uint32_t)nrt;
@@ -10834,7 +10955,7 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
         static const bool flip_front = getenv("RECOMP_FLIP_FRONT") != nullptr;   // diagnostic
         if (flip_front) ccw = !ccw;
         rs.frontFace = ccw ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
-        rs.polygonMode = mode == 0 ? VK_POLYGON_MODE_POINT : mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+        rs.polygonMode = clamp_polygon_mode(mode == 0 ? VK_POLYGON_MODE_POINT : mode == 1 ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, mode);
         rs.lineWidth = 1.0f;
         rs.depthBiasEnable = ((s.poly >> 24) & 0xff) != 0;
         static const bool no_bias = getenv("RECOMP_NO_DEPTH_BIAS") != nullptr, no_cull = getenv("RECOMP_NO_CULL") != nullptr;
