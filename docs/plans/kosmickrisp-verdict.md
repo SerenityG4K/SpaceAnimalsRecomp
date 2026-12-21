@@ -1,11 +1,13 @@
 # KosmicKrisp verdict — P1-T5 acceptance / fallback decision
 
-**Date:** 2026-12-21 · **Status:** REVISION 2 — sol adversarial review (work/perf/sol-t5-review.md)
-returned **INVALIDATE** for the revision-1 verdict as written (explicitly *not* for the nine runs
-themselves); all findings integrated here. **Disposition now: Axis 1 OPEN/conditional, Axis 2 NO
-SWITCH (recommendation) — both awaiting owner decision** · **Spec:** docs/plans/specs/phase-p1-spec.md
-WS3 · **Subplan:** docs/plans/subplans/p1-subplan.md T5 · **Batch pre-registration:**
-work/perf/p1-t5-batch-design.md (commit 53f7a3057f, written before any batch result)
+**Date:** 2026-12-21 · **Status:** REVISION 3 — the owner-commissioned T5b strict-compliance
+follow-up has been executed and reviewed (sol results review verdict **AMEND**, integrated;
+work/perf/sol-t5b-results-review.md). The evidence commissioned in §10 is now in and recorded in
+§8b. **Disposition: Axis 1 OPEN — decision frame sharpened (§6), final decision pending owner;
+Axis 2 NO SWITCH (operating recommendation, formally open)** · **Spec:** docs/plans/specs/
+phase-p1-spec.md WS3 · **Subplan:** docs/plans/subplans/p1-subplan.md T5 · **Batch pre-registration:**
+work/perf/p1-t5-batch-design.md (commit 53f7a3057f, written before any batch result) ·
+**Follow-up pre-registration:** work/perf/p1-t5b-followup-design.md v5
 
 **Revision-2 changes in one paragraph:** the T5 PASS-criteria gate is no longer claimed passed —
 two of its criteria rest on spec-interpretation substitutions that were flagged but never owner-
@@ -17,6 +19,20 @@ medians and throughput but not for ordinal p90, and the pre-registration gave no
 The GPL explanation of the cold-compile asymmetry was factually wrong and is corrected. The
 "no upside at any point" claim was wrong — KK is faster in the first heavy window — and is
 corrected. What survives review is stated in §8.6.
+
+**Revision-3 changes in one paragraph:** the T5b strict-compliance follow-up commissioned in §10
+has been executed (5 of 7 capped launches consumed, zero retries, ordering unbroken) and reviewed;
+results are integrated in §8b. Requirement (a) — internal scene-target resolution — is answered
+PARTIAL: the sampled scene-class attachment extent is proven 3440×1440 (full output extent) at
+four HUD-witnessed frames, independently corroborated, but extent continuity and ≥120 s
+uninterrupted gameplay at extent are not proven. Requirement (b) — real Lane-A oracle assertions —
+is NOT DELIVERED: the ground-validation probe is INVALID-ground (the frozen oracle contract
+admitted an observed menu-vs-gameplay mismatch under effective ceilings exceeding the metrics'
+possible ranges), and attribution between input/state nondeterminism and binary/config drift is
+unseparated. Requirement (c) — the redesigned isolation control — yields a formally INVALID result
+(§7 seal sequencing not established for the control triple; the analyzer failed non-vacuity review)
+while retaining a verified descriptive sensitivity observation (>1,800× witness contrast). The
+final axis-1 decision frame is in §6; this document does not close axis 1.
 
 ---
 
@@ -300,6 +316,16 @@ owner ratification of the oracle and resolution substitutions (§7 items 3–4),
 whether the exploratory replication suffices or a formally predeclared confirmatory pass is required.
 Cost: none to shipping — witness role needs no `.app` changes.
 
+**Axis-1 revision-3 update (post-T5b).** Beyond revision 2 the follow-up establishes: the sampled
+internal scene-class attachment extent 3440×1440 == output extent on KK at 1440, at a HUD-witnessed
+four-frame capture window (independently corroborated, §8b). It does not establish: extent
+continuity, uninterrupted gameplay duration at extent, any Lane-A oracle assertion on KK, or a
+formal isolation-control verdict. The decision frame sharpens to: (i) commission a discrimination-
+restoring oracle-contract revision plus a §7-conformant control re-run (both prerequisite
+redesigns are now precisely documented in §8b), or (ii) ratify acceptance on the bit-exact f1100
+pixel witness plus the probe-2 sampled-extent evidence with Lane-A explicitly waived, or (iii)
+keep the measurement-role fallback. Axis 1 stays OPEN; this document does not close it.
+
 **Axis 2 — shipping driver candidate. Recommendation: NO SWITCH (reject).** Established inputs: KK
 is at parity in steady-state final-medians but carries a replicated heavy-content GPU-execution
 deficit of +5–8 ms/frame in both submission modes (mixture-balanced), whole-run throughput loss of
@@ -320,15 +346,26 @@ gates pass on independent inspection and there is no positive evidence of contam
    read by KK; a true prefill attempt on KK does not exist as a knob). **Post-review note:** sol
    additionally showed this control is insensitive by design (§4.2) — ratification should weigh
    whether the negative-control requirement is met at all, or needs a redesigned control.
+   **Revision-3 note:** the redesigned control mechanism demonstrably detects the mode it targets
+   (witness contrast >1,800×, §8b), but its first formal execution failed §7 sequencing and its
+   analyzer failed non-vacuity review — the requirement for a sensitive control is shown feasible,
+   not yet satisfied. OPEN.
 2. MoltenVK-async added to the spec's four arms — without it the matrix cannot answer the only
    WS3-relevant question (does the sync→async delta replicate across drivers?); +2 probes inside the
    approved budget.
 3. Oracle Lane-A sanity substituted by the frozen pixel witness (bit-exact f1100). Sol: the
    substitution is a real one-frame witness but strictly different evidence — Lane A asserts on
    internal attachments, masks, and capture completeness, which pixels alone do not cover.
+   **Revision-3 note:** OPEN, and now evidenced as blocked at contract level (§8b) — the
+   substitution cannot yet be lifted; re-running the unchanged contract would not discriminate the
+   divergence class observed.
 4. Canon harness resolution conditions vs the spec's "internal 3440×1440" wording — uniform across
    all rows, swapchain 3440×1440 evidenced, internal scene-target dimensions unattested;
    ratification requested either way.
+   **Revision-3 note:** substantially answered at the capture window — 3440×1440 proven on KK at
+   native scale, four-frame sample, independently corroborated (§8b); continuity and duration
+   components stay OPEN. The depth-IHDR literal-wording deviation needs owner ratification as an
+   exception or a conformance fix in future captures.
 
 ## 8. Batch results
 
@@ -502,6 +539,62 @@ IDs explicitly rather than globbing `newest_rundir`, and the validation tightene
 output frozen in work/perf/t5-analysis-output.txt is unaffected (same input rows, independently
 verified correct); the fix prevents silent row substitution in any future rerun.
 
+## 8b. T5b strict-compliance follow-up — execution record (2026-12-21)
+
+- Design: work/perf/p1-t5b-followup-design.md v5 (sol-ratified; AMEND×2 → RATIFY chain in
+  sol-t5b-rereview.md / sol-t5b-ratify5.md). Analysis: work/perf/p1-t5b-analysis.md revision 2,
+  integrating the sol results review (sol-t5b-results-review.md, verdict AMEND).
+- Batch evidence manifest: work/perf/t5b-batch-manifest.json. 5 of 7 capped launches consumed,
+  zero retries, launch ordering unbroken, per-row prelaunch env audits clean.
+- **Process deviation registered:** §7 per-attempt seals for control rows were written after the
+  successor launches (formal sequencing not establishable for the control triple); probe-row
+  raw-media sealing retrospective. No retro-dating; custody unrepairable for this batch.
+
+### Requirement (a) — internal scene-target resolution: PARTIAL — sampled extent proven, continuity/duration unproven
+
+Probe t5b-kk-res1440 (KK, output 3440×1440, native scale pinned): the frozen Appendix A
+discriminator — independently reproduced in review — resolves the sampled scene-class typed-triple
+attachment extent to **3440×1440 on all four captured frames f4500–4503** (full output extent),
+corroborated by source suffix, color/depth decode, and exact halving chain (full-precision
+intersection [3440,3441]×[1440,1441]). All 13 reached cadence ordinals decodable at 3440×1440;
+effective native/scale settings evidenced in-log; gameplay HUD witnessed at the four capture frames.
+**Limits, exactly:** this is a sampled attachment extent at four frames — not an active render-area
+claim, not uninterrupted extent, not a 1440 oracle result. The row's own cadence screenshots show
+the CUSTOMIZE CONTROLS modal at f6150 and later, inside the heavy segment: active uninterrupted
+gameplay duration is not proven, and ≥120 s at verified internal extent is not proven. Continuity
+stays OPEN as split evidence (design §6.2.6). One spec-wording deviation is owner-visible: depth
+attachments decode full-size (40/252), contradicting design §6.2.2's literal half-scale
+preregistration — consistent on golden and probe, so evidence rather than corruption, but a
+literal mismatch either way.
+
+### Requirement (b) — real Lane-A oracle assertions on KK: NOT DELIVERED — INVALID-ground
+
+Probe 0 (MV probe vs frozen MV reference) emitted a raw oracle PASS but failed the frozen
+admissibility overlay: the probe and reference were not at the same gameplay state at required
+f10250 (menu vs gameplay) nor across the witness window (modal vs gameplay), and the pixel
+thresholds admitted this observed mismatch. Quantitatively: lane-b counted f10250 as pass at mean
+34.46/255 with 47% hot cells, under effective ceilings that exceed the metrics' possible ranges
+(hot-fraction ceiling 1.0706 > 1.0; worst-cell ceiling 257.44 > 255) — actual lost discrimination.
+**Attribution is unseparated:** golden binary 8c2a9fd6 (worktree 2acf5d6) differs from probe
+binary fedebef4 (worktree bc9472b); input/state nondeterminism, binary/config drift, and capture
+effects were not separated by this batch. Probe 1 (KK) skipped per frozen rule; no KK Lane-A
+comparison exists. Any future Lane-A evaluation first needs a contract revision that re-establishes
+discrimination at the required keys.
+
+### Requirement (c) — redesigned isolation control: FORMAL RESULT INVALID (§7 sequencing); descriptive sensitivity evidence delivered
+
+The three control rows observably ran async → sync → async in strict order with correct
+per-row effective-mode witnesses and clean prelaunch env audits; the sync row shows a >1,800×
+final-heavy gpu_wait median contrast (12.347 ms vs ~0.006 ms, archived sync anchors ~13.3 ms) —
+a sensitivity indication for the witness detector on this workload. **However:** the machine
+verdict is retracted as authority — the analyzer demonstrably PASSes the same async rundir in all
+three slots, PASSes rows swapped out of order, and PASSes negative cases (empty CSV, DEVICE LOST,
+foreign stdout witness); and the contemporaneous §7 seals required for custody do not exist.
+Therefore **no admissible batch PASS exists**: the formal outcome (design §6.3) is INVALID / §7
+sequencing not established. What is retained is the verified descriptive observation — not
+harness-hygiene evidence in the frozen sense. T5 Q3 stays formally inconclusive regardless.
+
+
 ## 9. Sol adversarial review — integration record
 
 Review: work/perf/sol-t5-review.md (gpt-6.2-sol:xhigh, 2026-12-21, raw-trace-validated).
@@ -541,6 +634,7 @@ MoltenVK as shipping default is defensible.
   it may be revisited after Mesa/KK maturation or if KK's first-heavy-window advantage proves
   dominant in other workloads.
 
-*Assembly status: revision 2 complete — sol review integrated, owner decisions recorded. Next:
-T5b strict-compliance follow-up (pre-registration → execution → analysis → review), then the
-final axis-1 decision.*
+*Assembly status: revision 3 complete — T5b strict-compliance follow-up executed, sol results
+review (AMEND) integrated, the commissioned evidence for requirements (a)/(b)/(c) recorded in §8b,
+decision frame sharpened in §6. Next: owner decision on axis 1 — this document awaits it; axis 2
+stays at the NO SWITCH operating recommendation, formally open.*
