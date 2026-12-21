@@ -248,21 +248,51 @@ comparator):
 
 | Test | Corruption | Required | Status |
 |---|---|---|---|
-| W4 | GOB-scrambled witness (deswizzle/permutation class) | FAIL | ⏳ **below noise floor** — measured mean 6.09 / worst 49.5 against noise-tolerant gates (mean 11.6 / worst 117): reads invalid, not fail. Even wholesale GOB permutation of the witness produces smaller diffs than natural scene chaos at these frames. Row redesign pending (see note below) |
-| W5 | channel-rotated witness (format-confusion class) | FAIL | PASSED 2026-12-20 (noise-tolerant gates) |
-| B1 | lane-b channel-rotate | FAIL | PASSED 2026-12-20 |
-| B2 | lane-b wide-area darkening | FAIL | PASSED 2026-12-20 |
-| B3 | lane-b 64×64 black patch on real dark floor | **expected undetected** — the living honesty boundary | **REVALIDATED 2026-12-20** against the format-4 golden (1179,194 lum 4.1 real floor; pass mean 0.00 worst 1.1 — the boundary holds) |
+| T1 | wrong-texture-copy witness | **expected undetected** — pinned honesty boundary | MIGRATED 2026-12-21 (matrix-anchored) |
+| T3 | amplified corrupt + clean decoy (wrong-texture shape × channel rotation) | FAIL, corrupt named, order-independent | PASSED 2026-12-21 (redesigned at convictable amplitude) |
+| W4 | GOB-scrambled witness (deswizzle/permutation class) | **expected undetected** — pinned honesty boundary | MIGRATED 2026-12-21 — even wholesale permutation measures mean 6.09 / worst 49.5 against gates 11.6/117; the mechanism is saturated below the floor |
+| W5 | channel-rotated witness (format-confusion class) | FAIL | PASSED 2026-12-21 |
+| B1 | lane-b channel-rotate | FAIL | PASSED 2026-12-21 — after the landmark-key collision fix below |
+| B2 | lane-b wide-area darkening | FAIL | PASSED 2026-12-21 — same fix |
+| B3 | lane-b 64×64 black patch on real dark floor | **expected undetected** — the living honesty boundary | **REVALIDATED 2026-12-21** (1179,194 lum 4.1 real floor; pass mean 0.00 worst 1.1 — the boundary holds) |
 
-**Tamper-lane noise-tolerance consequence (measured 2026-12-20):** T1 (wrong-texture-copy, mean ~5.9),
-T3 (corrupt+decoy) and W4 now read **invalid** instead of fail — their corruption amplitudes are
-below the noise-tolerant witness gates. This is not comparator breakage: it is the owner-ratified
-trade made literal — sub-noise corruption is indistinguishable from noise *by design*, and the gate
-honestly reports "cannot convict, cannot acquit". Consequence for the lane's design: rows requiring
-FAIL must corrupt at amplitudes ABOVE the noise gates (the matrix arms' measured amplitudes calibrate
-what realistic above-noise corruption is), and sub-noise rows belong in the expected-undetected
-register beside B3. Redesign pending the matrix outcome; `oracle.py tamper` currently exits nonzero
-on these three rows — a known, understood state, not a regression hunt.
+**Tamper-lane noise-tolerance consequence — redesign DECIDED 2026-12-21 on matrix amplitude
+evidence.** T1 (wrong-texture-copy, mean ~5.9), T3 (corrupt+decoy) and W4 (mean 6.09 / worst 49.5)
+read **invalid** instead of fail — their corruption amplitudes are below the noise-tolerant witness
+gates. The v4 matrix supplies the calibration the redesign was waiting for: real corruption of the
+staleness class measures mean 19.6 (detected, 1.7× the mean gate), real single-upload wrong-copy
+corruption measures amplitude ~1–2 (undetected), catastrophic prefill mean 144 (detected). Against
+those anchors:
+
+- **W4 and T1 migrate to the expected-undetected register beside B3.** Amplification is not a
+  redesign option for them: even *wholesale* GOB permutation of the witness produces mean 6.09 —
+  the mechanism is saturated below the floor, and the matrix proves real wrong-copy corruption is
+  lower still. Their sub-noise status is realism-aligned, not a comparator gap: at these frames,
+  natural scene chaos dominates permutation classes by physics. What is preserved: the rows still
+  run and their verdicts are pinned — a future comparator or golden change that makes them
+  *detectable* is itself a regression signal (the honesty boundary works both directions).
+- **T3 (corrupt+decoy) is redesigned at convictable amplitude.** The row's purpose is selection
+  integrity — the comparator must convict the *corrupt* candidate, not be seduced by a decoy —
+  which is amplitude-independent. Amplifying the corruption into the detected band (matrix-anchored:
+  mean ≥ 20) is legitimate for a comparator-mechanics test and does not misrepresent realism,
+  because the row never claimed to model an amplitude class.
+
+This is not comparator breakage and never was: it is the owner-ratified trade made literal —
+sub-noise corruption is indistinguishable from noise *by design*, and the gate honestly reports
+"cannot convict, cannot acquit". After the migration `oracle.py tamper` returns to exit-zero green;
+the pre-migration nonzero state was a known, understood state, not a regression hunt.
+
+**Landmark-key collision — found and fixed during the redesign (2026-12-21).** The synthetic lane-b
+rows B1/B2 had silently keyed their synthetic landmark as `2050_before` — a *real* noise-table
+landmark. After the noise-table regeneration widened that frame's envelope (brightness band
+included), the synthetic comparisons inherited real-noise limits and even full channel rotation
+was absorbed: B1/B2 false-passed, i.e. the tamper lane reported FAIL-rows as green while the
+mechanics under test were no longer exercised at convictable amplitude. The synthetic landmark now
+lives off the real keyspace (`tamper_before`, frame 9999 — no noise entry, no mask), so lane-b
+mechanics rows compare at base thresholds as designed. B3 deliberately keeps the real key — its
+purpose is pinning real noise-floor behavior, envelopes included. Lesson registered: synthetic
+fixtures must never share identifiers with the production noise/manifest keyspace; absorption by
+inherited envelope is silent.
 
 `python3 oracle.py tamper` exits nonzero if any row regresses. `selftest` covers the perceptual
 metrics, alignment, and threshold machinery (8/8 as of the v4 retrofit).
