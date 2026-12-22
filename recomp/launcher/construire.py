@@ -60,7 +60,7 @@ def linux():
            *("-L" + l for l in libs), "-Wl,-rpath-link," + ":".join(libs), "-Wl,-rpath,$ORIGIN/lib",
            "-lSDL3", "-lpangocairo-1.0", "-lpango-1.0", "-lgobject-2.0", "-lglib-2.0", "-lcairo", "-lfontconfig",
            "-ldl", "-lpthread"]
-    r = subprocess.run(cmd, cwd=ICI, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=ICI, capture_output=True, text=True, encoding="utf-8", errors="replace")
     messages = (r.stdout + r.stderr).strip()
     if messages:
         print(messages[:12000])
@@ -86,7 +86,7 @@ def main():
     gxx = outil("g++")
     env["PATH"] = os.path.dirname(gxx) + os.pathsep + env.get("PATH", "")
     res = os.path.join(ICI, "build", "lanceur_res.o")
-    r = subprocess.run([outil("windres"), "lanceur.rc", "-O", "coff", "-o", res], cwd=ICI, env=env, capture_output=True, text=True)
+    r = subprocess.run([outil("windres"), "lanceur.rc", "-O", "coff", "-o", res], cwd=ICI, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         print(r.stdout + r.stderr)
         return 1
@@ -99,7 +99,7 @@ def main():
     vide = os.path.join(sans_manifeste, "vide.c")
     open(os.path.join(ICI, vide), "w").close()
     r = subprocess.run([gxx, "-c", "-x", "c", vide, "-o", os.path.join(sans_manifeste, "default-manifest.o")], cwd=ICI, env=env,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         print(r.stdout + r.stderr)
         return 1
@@ -116,7 +116,7 @@ def main():
            "-static-libstdc++", "-I" + vulkan, "-I" + os.path.join("..", "runtime"),
            "-I" + os.path.join("..", "runtime", "os"), *classe,
            "-B" + sans_manifeste + "/", *SOURCES, res, "-o", sortie, *LIBS]
-    r = subprocess.run(cmd, cwd=ICI, env=env, capture_output=True, text=True)
+    r = subprocess.run(cmd, cwd=ICI, env=env, capture_output=True, text=True, encoding="utf-8", errors="replace")
     messages = (r.stdout + r.stderr).strip()
     if messages:
         print(messages[:12000])
