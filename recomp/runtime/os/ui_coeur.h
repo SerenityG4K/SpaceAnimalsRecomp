@@ -260,10 +260,15 @@ void ouvrir_page_de(int g, const std::string& page);
 // ---- saisie d'une ligne de texte et clavier à l'écran
 extern bool g_saisie;                 // une ligne de texte prend le clavier
 extern std::string g_saisie_tampon;
+extern int g_saisie_pos;              // le curseur : le nombre de caractères du tampon avant lui
 extern bool g_clavier_maj;
 extern int g_clavier_page, g_clavier_x, g_clavier_y;
-void inserer(const Desc& d, uint32_t cp);   // un caractère tapé ; 8 : retour arrière
+void inserer(const Desc& d, uint32_t cp);   // un caractère tapé, au curseur ; 8 : retour arrière
 int caracteres(const std::string& t);
+size_t octet_de(const std::string& t, int n);   // où commence le caractère n (la taille de t au-delà du dernier)
+// la manette pendant une saisie : LB et RB déplacent le curseur, le bouton de gauche (X) efface, Start garde le texte
+enum class Saisie { GAUCHE, DROITE, EFFACER, FINIR };
+void agir_saisie(Surface& s, Saisie a);
 bool saisie_finir(Surface& s);              // faux tant que min_chars n'est pas atteint
 std::vector<std::vector<Touche>> touches_de(uint32_t drapeaux);
 void clavier_presser(Surface& s, const Touche& t);

@@ -2485,6 +2485,12 @@ void clavier_greffon() {
     float tw = 0;
     if (vu.empty() && !d.sous.empty()) texte(w8(d.sous), F_VALEUR, x0 + bord + 8, cy0 + 3, GRIS, 0.8f);
     else tw = texte(w8(vu), F_VALEUR, x0 + bord + 8, cy0 + 3, BLANC, 1.f, 0.f, 0, w - 2 * bord - 20);
+    // le curseur, dans le texte (une espace juste avant lui compte)
+    if (!vu.empty() && uic::g_saisie_pos < uic::caracteres(vu)) {
+        const std::wstring avant = w8(vu.substr(0, uic::octet_de(vu, uic::g_saisie_pos)));
+        const float point = largeur_texte(mise(L".", F_VALEUR, 1000.f, 0.f));
+        tw = avant.empty() ? -1.f : std::min(tw, largeur_texte(mise(avant + L".", F_VALEUR, 20000.f, 0.f)) - point);
+    }
     if (GetTickCount64() % 1000 < 600) ligne(x0 + bord + 10 + tw, cy0 + 4, x0 + bord + 10 + tw, cy1 - 4, VERT, 1.f, 1.2f);
     // les touches
     float y = y0 + bord + hc + ec;

@@ -2359,6 +2359,22 @@ void manette_naviguer() {
         }
         return;
     }
+    if (greffons::saisie() && g.capture < 0) {   // une ligne de texte d'un mod : LB et RB déplacent le curseur, X efface
+                                                 // (tenus, ils se répètent), Start garde le texte, B annule
+        static ULONGLONG repete = 0;
+        int acte = -1;
+        bool premier = false;
+        for (const auto& [p, a] : {std::make_pair((int)P_EPAULE_G, (int)greffons::S_GAUCHE), std::make_pair((int)P_EPAULE_D, (int)greffons::S_DROITE),
+                                   std::make_pair((int)P_OUEST, (int)greffons::S_EFFACER)})
+            if (acte < 0 && (m >> p & 1)) acte = a, premier = appui(p);
+        if (acte >= 0 && (premier || t >= repete)) {
+            repete = t + (premier ? 400 : 80);
+            greffons::saisie_agir((greffons::ActSaisie)acte);
+        }
+        if (appui(P_EST)) greffons::retour();
+        else if (appui(P_START)) greffons::saisie_agir(greffons::S_FINIR);
+        return;
+    }
     if (appui(P_EST)) {   // comme Échap
         if (g.capture >= 0) g.capture = -1;
         else if (!greffons::retour()) g.page = Page::Aucune;   // d'abord ce qu'un mod a ouvert
@@ -2590,6 +2606,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (greffons::saisie()) {   // une ligne de texte d'un mod : Entrée garde le texte, Échap l'annule (WM_CHAR tape)
             if (w == VK_RETURN) greffons::entree();
             else if (w == VK_ESCAPE) greffons::retour();
+            else if (w == 0x25) greffons::saisie_agir(greffons::S_GAUCHE);   // VK_LEFT
+            else if (w == 0x27) greffons::saisie_agir(greffons::S_DROITE);   // VK_RIGHT
 #ifndef _WIN32
             else if (w == VK_BACK) greffons::caractere(8);   // Windows le donne aussi en WM_CHAR, SDL non
 #endif

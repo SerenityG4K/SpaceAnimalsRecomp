@@ -771,6 +771,8 @@ void touche_menu(const Ev& e) {
     if (mods::saisie()) {   // une ligne de texte d'un mod : les caractères viennent de WM_CHAR (retour arrière compris)
         if (e.tv == TV_ENTREE && !e.repetee) mods::saisie_valider();   // (pas la touche choisie du clavier à l'écran)
         else if (e.tv == TV_ECHAP && !e.repetee) agir(A_RETOUR);
+        else if (e.tv == TV_GAUCHE) mods::saisie_agir(mods::S_GAUCHE);
+        else if (e.tv == TV_DROITE) mods::saisie_agir(mods::S_DROITE);
         return;
     }
     if (e.tv == TV_F2 && !e.repetee) {   // la notification d'un mod la plus récente
@@ -908,6 +910,28 @@ void manette_menu() {
         }
     }
     if ((nouveaux & bit(Settings::P_BACK)) && !(e & bit(Settings::P_START))) mods::presser_notification();
+    // une ligne de texte d'un mod : LB et RB déplacent le curseur, le bouton de gauche efface (tenus, ils se répètent),
+    // Start garde le texte
+    if (mods::saisie()) {
+        static int tenu = -1;
+        static steady_clock::time_point tenu_t;
+        int acte = -1;
+        if (e & bit(Settings::P_EPAULE_G)) acte = mods::S_GAUCHE;
+        else if (e & bit(Settings::P_EPAULE_D)) acte = mods::S_DROITE;
+        else if ((e & bit(Settings::P_OUEST)) && Settings::P_OUEST != entree_valider() && Settings::P_OUEST != entree_retour()) acte = mods::S_EFFACER;
+        if (acte != tenu) {
+            tenu = acte;
+            tenu_t = t + milliseconds(380);
+            if (acte >= 0) mods::saisie_agir((mods::ActSaisie)acte);
+        } else if (acte >= 0 && t >= tenu_t) {
+            tenu_t = t + milliseconds(70);
+            mods::saisie_agir((mods::ActSaisie)acte);
+        }
+        if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
+        else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
+        else if ((nouveaux & bit(Settings::P_START)) && !(e & bit(Settings::P_BACK))) mods::saisie_agir(mods::S_FINIR);
+        return;
+    }
     if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
     else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
     else if (nouveaux & bit(Settings::P_EPAULE_G)) agir(A_ONGLET_G);

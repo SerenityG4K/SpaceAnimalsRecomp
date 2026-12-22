@@ -515,10 +515,12 @@ void dessiner_descs(Ctx& c, Surface& s, ImVec2 a, ImVec2 b, std::string* aide, b
                 c.d->AddRect(ImVec2(x0, ym - 14 * u), ImVec2(xr, ym + 14 * u), ecrit ? kVert : kTrait, 4 * u, 0, trait);
                 c.d->PushClipRect(ImVec2(x0 + 6 * u, ym - 14 * u), ImVec2(xr - 6 * u, ym + 14 * u), true);
                 const float tw = taille_de(c.f.texte, 16 * u, t.c_str()).x;
-                const float tx0 = std::min(x0 + 8 * u, xr - 12 * u - tw);
+                // le curseur reste dans le cadre : un texte plus large se décale sous lui
+                const float cw = ecrit ? taille_de(c.f.texte, 16 * u, t.substr(0, octet_de(t, g_saisie_pos)).c_str()).x : tw;
+                const float tx0 = std::max(x0 + 8 * u - cw, std::min(x0 + 8 * u, xr - 12 * u - tw));
                 texte_milieu(c, c.f.texte, 16 * u, tx0, ym, indice ? kGris : kBlanc, t.c_str());
                 if (ecrit && std::fmod(ImGui::GetTime(), 1.0) < 0.6)
-                    c.d->AddLine(ImVec2(tx0 + tw + 2 * u, ym - 9 * u), ImVec2(tx0 + tw + 2 * u, ym + 9 * u), kVert, trait);
+                    c.d->AddLine(ImVec2(tx0 + cw + 1 * u, ym - 9 * u), ImVec2(tx0 + cw + 1 * u, ym + 9 * u), kVert, trait);
                 c.d->PopClipRect();
             } else {   // choix, action
                 const bool fleches = foc && d.g == D_CHOIX;
@@ -596,15 +598,24 @@ void dessiner_clavier(Ctx& c, Surface& s) {
         vu.clear();
         for (int k = caracteres(g_saisie_tampon); k > 0; k--) vu += "\xE2\x80\xA2";   // •
     }
-    const ImVec2 c0(a.x + bord, a.y + bord + 20 * u), c1(b.x - bord, a.y + bord + hc - 4 * u);
+    // à la manette : L et R de part et d'autre du texte (le curseur), X sur Effacer, Start sur OK
+    const float epaule = c.pad ? 36 * u : 0;
+    const ImVec2 c0(a.x + bord + epaule, a.y + bord + 20 * u), c1(b.x - bord - epaule, a.y + bord + hc - 4 * u);
+    if (c.pad) {
+        const Invite g{kTouche_, "", "L"}, dr{kTouche_, "", "R"};
+        const float spx = 13 * u, sy = (c0.y + c1.y) * 0.5f - (spx + 10 * u) * 0.5f;
+        signe(c, spx, ImVec2(a.x + bord, sy), g, true);
+        signe(c, spx, ImVec2(b.x - bord - signe(c, spx, ImVec2(0, 0), dr, false), sy), dr, true);
+    }
     c.d->AddRectFilled(c0, c1, rvb(0x020503), 4 * u);
     c.d->AddRect(c0, c1, kVert, 4 * u, 0, std::max(1.0f, u));
     c.d->PushClipRect(ImVec2(c0.x + 6 * u, c0.y), ImVec2(c1.x - 6 * u, c1.y), true);
     const float tw = taille_de(c.f.texte, 17 * u, vu.c_str()).x, ym = (c0.y + c1.y) * 0.5f;
-    const float tx0 = std::min(c0.x + 10 * u, c1.x - 14 * u - tw);
+    const float cw = taille_de(c.f.texte, 17 * u, vu.substr(0, octet_de(vu, g_saisie_pos)).c_str()).x;
+    const float tx0 = std::max(c0.x + 10 * u - cw, std::min(c0.x + 10 * u, c1.x - 14 * u - tw));
     if (vu.empty() && !d.sous.empty()) texte_milieu(c, c.f.texte, 17 * u, tx0, ym, kGris, d.sous.c_str());
     else texte_milieu(c, c.f.texte, 17 * u, tx0, ym, kBlanc, vu.c_str());
-    if (std::fmod(ImGui::GetTime(), 1.0) < 0.6) c.d->AddLine(ImVec2(tx0 + tw + 2 * u, ym - 10 * u), ImVec2(tx0 + tw + 2 * u, ym + 10 * u), kVert, std::max(1.0f, u));
+    if (std::fmod(ImGui::GetTime(), 1.0) < 0.6) c.d->AddLine(ImVec2(tx0 + cw + 1 * u, ym - 10 * u), ImVec2(tx0 + cw + 1 * u, ym + 10 * u), kVert, std::max(1.0f, u));
     c.d->PopClipRect();
     // les touches
     float y = a.y + bord + hc + ec;
@@ -624,6 +635,11 @@ void dessiner_clavier(Ctx& c, Surface& s) {
             c.d->AddRect(p0, p1, sel ? kVert : actif ? kVertPale : kTrait, 5 * u, 0, sel ? 2 * u : std::max(1.0f, u));
             texte_milieu_centre(c, k.genre == TG_CAR ? c.f.texte : c.f.gras, k.genre == TG_CAR ? 20 * u : 15 * u, (p0.x + p1.x) * 0.5f,
                                 (p0.y + p1.y) * 0.5f, sel ? kBlanc : k.genre == TG_OK && !actif ? kEteint : kTexte, k.t.c_str());
+            if (c.pad && (k.genre == TG_EFFACER || k.genre == TG_OK)) {
+                const Invite in{k.genre == TG_EFFACER ? kOuest : kTouche_, "", "START"};
+                const float spx = k.genre == TG_EFFACER ? 11 * u : 9 * u, sw = signe(c, spx, ImVec2(0, 0), in, false);
+                signe(c, spx, ImVec2(p1.x - sw - 6 * u, (p0.y + p1.y) * 0.5f - (spx + 10 * u) * 0.5f), in, true);
+            }
             g_zones_clavier.push_back({p0, p1, lx, ly});
             x += unite * k.poids;
         }
@@ -756,9 +772,15 @@ void traiter_demandes() {
             if (page == "core:mods") menu::mods::ouvrir_onglet(-1);
             continue;
         }
-        if (!menu::ouvert()) {   // menu fermé : la page vient en fenêtre surgissante
+        if (!menu::ouvert()) {   // menu fermé : un tiroir vient à droite, toute autre page en fenêtre surgissante
+            uint32_t present = SAR_UI_PRESENT_PAGE;
+            {
+                std::lock_guard<std::mutex> lk(g_mx);
+                const auto it = g_gr[g].pages.find(page);
+                if (it != g_gr[g].pages.end()) present = it->second.present;
+            }
             g_surg = std::make_unique<Surface>(surface_page(g, page));
-            g_surg->present = SAR_UI_PRESENT_POPUP;
+            g_surg->present = present == SAR_UI_PRESENT_DRAWER ? SAR_UI_PRESENT_DRAWER : SAR_UI_PRESENT_POPUP;
             g_surg_seule = true;
             continue;
         }
@@ -853,6 +875,10 @@ void caractere(uint32_t cp) {
 void saisie_valider() {
     if (!g_saisie) return;
     if (Surface* s = surface_active()) saisie_finir(*s);
+}
+void saisie_agir(ActSaisie a) {
+    static const Saisie k[] = {Saisie::GAUCHE, Saisie::DROITE, Saisie::EFFACER, Saisie::FINIR};
+    if (Surface* s = surface_active()) agir_saisie(*s, k[a]);
 }
 void survol(float x, float y) {
     if (g_saisie) return;

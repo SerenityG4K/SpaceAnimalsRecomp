@@ -45,6 +45,9 @@ void caractere(uint32_t cp);
 // Entrée au clavier du PC : le texte saisi est gardé (Valider à la manette presse la touche choisie du clavier à
 // l'écran)
 void saisie_valider();
+// la manette pendant une saisie : curseur à gauche, à droite, effacer, garder le texte
+enum ActSaisie { S_GAUCHE, S_DROITE, S_EFFACER, S_FINIR };
+void saisie_agir(ActSaisie a);
 // souris : survol (le focus suit) et clic gauche dans le contenu ; vrai : pris
 void survol(float x, float y);
 bool clic(float x, float y);

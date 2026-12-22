@@ -72,6 +72,8 @@ bool retour();                   // B, Échap : saisie, question, dessus, page ;
 bool modal();                    // une question, la saisie, un tiroir ou une fenêtre tient les entrées (Jouer attend)
 bool saisie();                   // une ligne de texte prend le clavier (WM_CHAR)
 void caractere(uint32_t cp);
+enum ActSaisie { S_GAUCHE, S_DROITE, S_EFFACER, S_FINIR };
+void saisie_agir(ActSaisie a);   // manette pendant une saisie : curseur (LB, RB), effacer (X), garder le texte (Start)
 void entree();                   // Entrée au clavier du PC : garde le texte saisi, sinon presse la zone choisie
 bool raccourci(uint32_t bouton); // SAR_UI_BUTTON_Y / X sur l'accueil ; vrai : pris
 bool presser_notification();     // bouton Vue : la plus récente qui s'ouvre

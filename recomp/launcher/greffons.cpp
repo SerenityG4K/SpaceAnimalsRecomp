@@ -1011,6 +1011,11 @@ void caractere(uint32_t cp) {
     if (f >= 0) uic::inserer(s->descs[f], cp);
 }
 
+void saisie_agir(ActSaisie a) {
+    static const uic::Saisie k[] = {uic::Saisie::GAUCHE, uic::Saisie::DROITE, uic::Saisie::EFFACER, uic::Saisie::FINIR};
+    if (uic::Surface* s = active()) uic::agir_saisie(*s, k[a]);
+}
+
 void entree() {
     uic::Surface* s = active();
     if (uic::g_saisie && s) uic::saisie_finir(*s);
