@@ -77,6 +77,11 @@ void note_submit_frame(uint64_t frame_ord);
 // hooks de mutation le préfèrent au compteur global, qui peut être lu hors de
 // toute traduction par d'autres fils.
 void pin_submit_frame_tls(long frame_ord);
+// Horodatage de production du flux de métadonnées §8.3 (oracle T5c) : à
+// appeler une fois à l'entrée de chaque nvn_execute, avant toute exécution
+// d'opération du lot. Incrémente la génération de soumission GPU et attribute
+// ce numéro au frame_ord structural reçu. Rend la génération du lot.
+uint64_t meta_begin_submission(uint64_t frame_ord);
 // nvnTextureFinalize : l'image de cet objet texture perd une référence
 // (détruite plus tard si plus personne ne l'utilise, au-delà d'un cache de
 // réemploi plafonné)

@@ -71,6 +71,13 @@ inline void* GetProcAddress(HMODULE m, const char* nom) { return dlsym(m, nom); 
 void rt_stall_begin();
 void rt_stall_end();
 uint64_t rt_stall_cache_ms();
+// Horloge invitée/virtuelle (runtime.cpp) pour la cible de vblank du flux de
+// métadonnées §8.3. Même motif que rt_stall_* : déclarations locales pour ne
+// pas toucher cpu.h, dont l'empreinte recompile tout le jeu recompilé.
+uint64_t rt_cntvct();
+uint64_t rt_cntfrq();
+double rt_vclock_hz();
+uint64_t rt_vclock_frames();
 
 #include <algorithm>
 #include <array>
@@ -91,6 +98,7 @@ uint64_t rt_stall_cache_ms();
 #include <immintrin.h>     // désentrelacement (AVX2, écritures non temporelles)
 #endif
 #include <thread>
+#include <unordered_map>
 #include <unordered_set>
 #ifdef __APPLE__
 #include "vk_retype.h"   // retypage des entrées entières : portée fichier, pas dans l'espace hos::vkr
@@ -7520,6 +7528,445 @@ void snapshot(Image& im, uint64_t frame, const int32_t* crop) {
 
 }  // namespace
 
+// ================================================================ métadonnées d'étendue (P1-T5c E3)
+// Flux meta.log épinglé par work/perf/meta-log-format.md : identités par valeur, générations de
+// soumission et événements de passe réellement consommés. Aucun raster n'est écrit ici ; la
+// mutation fenêtrée ci-dessous ne touche que la copie sérialisée des preuves, jamais le rendu.
+struct MetaCfg {
+    bool on = false;
+    std::string path;
+};
+const MetaCfg& meta_cfg() {
+    static const MetaCfg c = [] {
+        MetaCfg c;
+        const char* mp = getenv("RECOMP_META_LOG");
+        const char* ep = getenv("RECOMP_EXTENT_METADATA");
+        const char* sel = nullptr;
+        if (mp && *mp && strcmp(mp, "0")) sel = mp;
+        else if (ep && *ep && strcmp(ep, "0")) sel = ep;
+        if (!sel) return c;
+        c.on = true;
+        c.path = !strcmp(sel, "1") ? "meta.log" : sel;
+        return c;
+    }();
+    return c;
+}
+
+FILE* meta_open() {
+    const MetaCfg& cfg = meta_cfg();
+    if (!cfg.on) return nullptr;
+    static FILE* f = nullptr;
+    static bool tried = false;
+    if (!tried) {
+        tried = true;
+        f = fopen(cfg.path.c_str(), "w");
+        if (f) {
+            fputs("{\"version\":1,\"stream\":\"extent-meta\"}\n", f);
+            fflush(f);
+            HLOG("meta", "extent metadata log: %s", cfg.path.c_str());
+        } else {
+            HLOG("meta", "RECOMP_EXTENT_METADATA/RECOMP_META_LOG=%s: cannot open, metadata disabled", cfg.path.c_str());
+        }
+    }
+    return f;
+}
+
+struct MetaIdent {
+    uint32_t sid = 0;
+    uint64_t key = 0;
+    uint32_t fmt = 0, w = 0, h = 0;
+};
+struct MetaEvent {
+    uint64_t gen = 0;
+    uint8_t mask = 0;
+    uint32_t sid[3] = {0, 0, 0};   // ordre de rôle : rt0, rt1, profondeur
+    uint64_t view = 0;
+};
+struct MetaFrame {
+    uint64_t last_gen = 0, nbatches = 0;
+    std::vector<MetaEvent> events;
+};
+
+uint64_t g_meta_generation = 0;
+uint64_t g_meta_cur_frame = 0, g_meta_cur_gen = 0;
+std::map<uint64_t, MetaFrame> g_meta_frames;
+std::vector<MetaIdent> g_meta_by_sid;   // index sid-1 ; immutable après émission
+std::unordered_map<uint64_t, std::vector<uint32_t>> g_meta_key_sids;
+std::vector<MetaIdent> g_meta_pending_ids;
+
+uint64_t meta_begin_submission(uint64_t frame_ord) {
+    const uint64_t gen = ++g_meta_generation;
+    g_meta_cur_frame = frame_ord;
+    g_meta_cur_gen = gen;
+    if (!meta_cfg().on) return gen;
+    MetaFrame& fr = g_meta_frames[frame_ord];
+    fr.last_gen = gen;
+    fr.nbatches++;
+    return gen;
+}
+
+const MetaIdent* meta_ident(uint32_t sid) {
+    if (!sid || sid > g_meta_by_sid.size()) return nullptr;
+    return &g_meta_by_sid[sid - 1];
+}
+
+uint32_t meta_intern(uint64_t key, const Image* im) {
+    if (!key || !im) return 0;
+    auto& vec = g_meta_key_sids[key];
+    for (uint32_t sid : vec) {
+        const MetaIdent& d = g_meta_by_sid[sid - 1];
+        if (d.fmt == im->nvnfmt && d.w == im->w && d.h == im->h) return sid;
+    }
+    MetaIdent d;
+    d.sid = (uint32_t)g_meta_by_sid.size() + 1;
+    d.key = key;
+    d.fmt = im->nvnfmt;
+    d.w = im->w;
+    d.h = im->h;
+    g_meta_by_sid.push_back(d);
+    g_meta_pending_ids.push_back(d);
+    vec.push_back(d.sid);
+    return d.sid;
+}
+
+uint64_t meta_encode_view(uint32_t l0, uint32_t a0, uint32_t l1, uint32_t a1, uint32_t ld, uint32_t ad) {
+    uint64_t v = (uint64_t)(l0 & 0xf) | ((uint64_t)(l1 & 0xf) << 4) | ((uint64_t)(ld & 0xf) << 8) |
+                 ((uint64_t)(a0 & 0xffff) << 12) | ((uint64_t)(a1 & 0xffff) << 28) | ((uint64_t)(ad & 0xffff) << 44);
+    if (l0 > 15 || l1 > 15 || ld > 15 || a0 > 65535 || a1 > 65535 || ad > 65535) v |= 1ull << 63;
+    return v;
+}
+
+uint32_t meta_level(uint64_t view, int role) { return (uint32_t)((view >> (4 * role)) & 0xf); }
+uint32_t meta_layer(uint64_t view, int role) { return (uint32_t)((view >> (12 + 16 * role)) & 0xffff); }
+
+uint64_t meta_set_role_view(uint64_t view, int role, uint32_t level, uint32_t layer) {
+    const uint64_t lm = 0xfull << (4 * role);
+    const uint64_t am = 0xffffull << (12 + 16 * role);
+    view &= ~(lm | am);
+    view |= (uint64_t)(level & 0xf) << (4 * role);
+    view |= (uint64_t)(layer & 0xffff) << (12 + 16 * role);
+    if (level > 15 || layer > 65535) view |= 1ull << 63;
+    return view;
+}
+
+bool meta_effective_dims(uint32_t sid, uint64_t view, int role, uint32_t* w, uint32_t* h) {
+    if (view & (1ull << 63)) return false;
+    const MetaIdent* d = meta_ident(sid);
+    if (!d || !d->w || !d->h) return false;
+    const uint32_t level = meta_level(view, role);
+    *w = std::max(1u, d->w >> level);
+    *h = std::max(1u, d->h >> level);
+    return true;
+}
+
+bool meta_role_relevant(const Image* im) {
+    return im && (im->nvnfmt == 63 || im->nvnfmt == 19 || im->nvnfmt == 54);
+}
+
+// Passe dynamique réellement ouverte : les clés NVN déjà résolues en Image* sont la consommation
+// Vulkan, pas seulement l'intention de l'état NVN. Appelé une fois par vkCmdBeginRendering.
+void meta_note_pass(const nvn::GfxState& s, Image* const* rts, int nrt, const Image* ds) {
+    if (!meta_cfg().on || !g_meta_cur_frame || !g_meta_cur_gen) return;
+    const Image* r0 = nrt > 0 ? rts[0] : nullptr;
+    const Image* r1 = nrt > 1 ? rts[1] : nullptr;
+    if (!meta_role_relevant(r0) && !meta_role_relevant(r1) && !meta_role_relevant(ds)) return;
+    auto it = g_meta_frames.find(g_meta_cur_frame);
+    if (it == g_meta_frames.end()) return;
+    MetaEvent ev;
+    ev.gen = g_meta_cur_gen;
+    if (r0) {
+        ev.sid[0] = meta_intern(s.rt[0], r0);
+        if (ev.sid[0]) ev.mask |= 1;
+    }
+    if (r1) {
+        ev.sid[1] = meta_intern(s.rt[1], r1);
+        if (ev.sid[1]) ev.mask |= 2;
+    }
+    if (ds) {
+        ev.sid[2] = meta_intern(s.depth, ds);
+        if (ev.sid[2]) ev.mask |= 4;
+    }
+    if (!ev.mask) return;
+    // Les champs de vue des rôles absents sont canoniquement zéro : ils sont hors contrat et
+    // ne doivent pas fuiter une valeur périmée de l'état NVN persistant.
+    ev.view = meta_encode_view((ev.mask & 1) ? s.rt_level[0] : 0, (ev.mask & 1) ? s.rt_layer[0] : 0,
+                               (ev.mask & 2) ? s.rt_level[1] : 0, (ev.mask & 2) ? s.rt_layer[1] : 0,
+                               (ev.mask & 4) ? s.depth_level : 0, (ev.mask & 4) ? s.depth_layer : 0);
+    it->second.events.push_back(ev);
+}
+
+bool meta_valid_triple(const MetaEvent& ev, uint32_t* ew, uint32_t* eh) {
+    if (ev.mask != 7 || (ev.view & (1ull << 63))) return false;
+    static const uint32_t need[3] = {63, 19, 54};
+    uint32_t w0 = 0, h0 = 0;
+    for (int role = 0; role < 3; role++) {
+        const MetaIdent* d = meta_ident(ev.sid[role]);
+        if (!d || d->fmt != need[role]) return false;
+        uint32_t w = 0, h = 0;
+        if (!meta_effective_dims(ev.sid[role], ev.view, role, &w, &h)) return false;
+        if (!role) w0 = w, h0 = h;
+        else if (w != w0 || h != h0) return false;
+    }
+    *ew = w0;
+    *eh = h0;
+    return true;
+}
+
+struct MetaMutWindow {
+    bool actif = false;
+    long debut = 0, count = 0;
+};
+MetaMutWindow meta_mut_window(const char* env) {
+    const char* e = getenv(env);
+    if (!e || !*e) return {};
+    char* fin = nullptr;
+    const long debut = strtol(e, &fin, 10);
+    long count = 1;
+    bool bad = fin == e || debut <= 0;
+    if (!bad && *fin == '+') {
+        char* fin2 = nullptr;
+        count = strtol(fin + 1, &fin2, 10);
+        bad = fin2 == fin + 1 || *fin2 || count <= 0;
+    } else if (!bad && *fin) bad = true;
+    if (bad) {
+        HLOG("meta", "%s=%s: malformed N+K mutation window, fixture disabled", env, e);
+        return {};
+    }
+    return {true, debut, count};
+}
+
+bool meta_window_active(const MetaMutWindow& w, uint64_t frame) {
+    return w.actif && frame >= (uint64_t)w.debut && frame < (uint64_t)(w.debut + w.count);
+}
+
+struct MetaTripleInfo {
+    size_t index = 0;
+    uint32_t w = 0, h = 0;
+    uint32_t sid[3] = {0, 0, 0};
+    uint64_t view = 0;
+};
+struct MetaRt0Variant {
+    uint32_t sid = 0, level = 0, layer = 0, w = 0, h = 0;
+};
+
+void meta_apply_mutations(uint64_t frame, MetaFrame& fr) {
+    if (fr.events.empty()) return;
+    static const MetaMutWindow mw_role = meta_mut_window("RECOMP_MUTATE_META_WRONG_ROLE");
+    static const MetaMutWindow mw_size = meta_mut_window("RECOMP_MUTATE_META_WRONG_SIZE");
+    static const MetaMutWindow mw_scratch = meta_mut_window("RECOMP_MUTATE_META_SCRATCH");
+    const bool do_role = meta_window_active(mw_role, frame);
+    const bool do_size = meta_window_active(mw_size, frame);
+    const bool do_scratch = meta_window_active(mw_scratch, frame);
+    if (!do_role && !do_size && !do_scratch) return;
+
+    // Les candidats sont calculés sur la preuve non mutée : les substitutions ne cascadent pas.
+    std::vector<MetaTripleInfo> triples;
+    std::vector<MetaRt0Variant> rt0vars;
+    for (size_t i = 0; i < fr.events.size(); i++) {
+        const MetaEvent& ev = fr.events[i];
+        uint32_t w = 0, h = 0;
+        if (meta_valid_triple(ev, &w, &h)) {
+            MetaTripleInfo t;
+            t.index = i;
+            t.w = w;
+            t.h = h;
+            memcpy(t.sid, ev.sid, sizeof t.sid);
+            t.view = ev.view;
+            triples.push_back(t);
+        }
+        if ((ev.mask & 1) && !(ev.view & (1ull << 63))) {
+            const MetaIdent* d = meta_ident(ev.sid[0]);
+            uint32_t vw = 0, vh = 0;
+            if (d && d->fmt == 63 && meta_effective_dims(ev.sid[0], ev.view, 0, &vw, &vh)) {
+                MetaRt0Variant v;
+                v.sid = ev.sid[0];
+                v.level = meta_level(ev.view, 0);
+                v.layer = meta_layer(ev.view, 0);
+                v.w = vw;
+                v.h = vh;
+                rt0vars.push_back(v);
+            }
+        }
+    }
+
+    if (do_role) {
+        size_t n = 0;
+        for (const MetaTripleInfo& t : triples) {
+            MetaEvent& ev = fr.events[t.index];
+            std::swap(ev.sid[0], ev.sid[1]);
+            const uint32_t l0 = meta_level(ev.view, 0), a0 = meta_layer(ev.view, 0);
+            const uint32_t l1 = meta_level(ev.view, 1), a1 = meta_layer(ev.view, 1);
+            ev.view = meta_set_role_view(ev.view, 0, l1, a1);
+            ev.view = meta_set_role_view(ev.view, 1, l0, a0);
+            n++;
+        }
+        HLOG("meta", "frame %llu: wrong-role metadata mutation %s (%zu triple events)", (unsigned long long)frame,
+             n ? "injected" : "requested but no eligible triple", n);
+    }
+
+    if (do_size) {
+        size_t n = 0;
+        for (const MetaTripleInfo& t : triples) {
+            const MetaRt0Variant* sel = nullptr;
+            for (const MetaRt0Variant& v : rt0vars)
+                if (v.w != t.w || v.h != t.h) {
+                    sel = &v;
+                    break;
+                }
+            if (!sel) continue;
+            MetaEvent& ev = fr.events[t.index];
+            ev.sid[0] = sel->sid;
+            ev.view = meta_set_role_view(ev.view, 0, sel->level, sel->layer);
+            n++;
+        }
+        HLOG("meta", "frame %llu: wrong-size f63 metadata mutation %s (%zu triple events)", (unsigned long long)frame,
+             n ? "injected" : "requested but no alternate extent", n);
+    }
+
+    if (do_scratch) {
+        size_t scene = 0;
+        uint64_t best = 0;
+        for (size_t i = 0; i < triples.size(); i++) {
+            const uint64_t area = (uint64_t)triples[i].w * triples[i].h;
+            if (area > best) best = area, scene = i;
+        }
+        const MetaTripleInfo* donor = nullptr;
+        if (!triples.empty()) {
+            const uint32_t sw = triples[scene].w, sh = triples[scene].h;
+            for (const MetaTripleInfo& t : triples)
+                if (t.w != sw || t.h != sh) {
+                    donor = &t;
+                    break;
+                }
+        }
+        size_t n = 0;
+        if (donor) {
+            for (const MetaTripleInfo& t : triples) {
+                MetaEvent& ev = fr.events[t.index];
+                memcpy(ev.sid, donor->sid, sizeof ev.sid);
+                ev.view = donor->view;
+                n++;
+            }
+        }
+        HLOG("meta", "frame %llu: scratch-target metadata substitution %s (%zu triple events)", (unsigned long long)frame,
+             n ? "injected" : "requested but no distinct coherent tuple", n);
+    }
+}
+
+// Miroir de la cible vblank de nvn_gpu.cpp. Sous horloge virtuelle, rt_vclock_frames ne consomme
+// pas de micro-pas ; quand tout l'intervalle possible du micro-pas a le même quotient de vblank
+// (notamment vclock Hz == refresh Hz, configuration gelée des lignes T5c), la cible est exacte
+// sans perturber l'horloge. Sinon, repli exact-local sur rt_cntvct (limitation documentée).
+uint64_t meta_mirror_vb() {
+    static uint64_t last = 0;
+    const uint64_t per = vi_vblank_period();
+    if (!per) return 0;
+    uint64_t now = 0;
+    bool have = false;
+    const double vc = rt_vclock_hz();
+    if (vc > 0.0) {
+        const uint64_t frames = rt_vclock_frames();
+        const double budget = (double)rt_cntfrq() / vc;
+        const uint64_t base = (uint64_t)((double)frames * budget);
+        const uint64_t cap = budget > 1.0 ? (uint64_t)budget - 1 : 0;
+        const uint64_t hi = base + cap;
+        if (base / per == hi / per) {
+            now = base;
+            have = true;
+        }
+    }
+    if (!have) now = rt_cntvct();
+    uint64_t vb = (now / per + 1) * per;
+    if (vb <= last) vb = last + per;
+    last = vb;
+    return vb;
+}
+
+void meta_write_event(FILE* f, const MetaEvent& ev) {
+    fprintf(f, "[%u", (unsigned)ev.mask);
+    if (ev.mask & 1) fprintf(f, ",%u", ev.sid[0]);
+    if (ev.mask & 2) fprintf(f, ",%u", ev.sid[1]);
+    if (ev.mask & 4) fprintf(f, ",%u", ev.sid[2]);
+    if (ev.view) fprintf(f, ",%llu", (unsigned long long)ev.view);
+    fputc(']', f);
+}
+
+// Émis une fois par présentation exécutée, même si Vulkan échoue ensuite : l'ordinal ne dépend
+// pas de la réussite de la copie swapchain. Les frames plus anciennes sans présentation sont
+// abandonnées ici ; leur absence est déjà un trou d'ordinal fail-closed dans le flux.
+void meta_emit_present(uint64_t frame, const nvn::StateSample* ss, std::chrono::steady_clock::time_point t_in) {
+    if (!meta_cfg().on) return;
+    MetaFrame fr;
+    for (auto it = g_meta_frames.begin(); it != g_meta_frames.end();) {
+        if (it->first < frame) it = g_meta_frames.erase(it);
+        else ++it;
+    }
+    if (auto it = g_meta_frames.find(frame); it != g_meta_frames.end()) {
+        fr = std::move(it->second);
+        g_meta_frames.erase(it);
+    }
+    const uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(t_in.time_since_epoch()).count();
+    const uint64_t vb = meta_mirror_vb();
+    FILE* f = meta_open();
+    if (!f) {
+        g_meta_pending_ids.clear();
+        return;
+    }
+    meta_apply_mutations(frame, fr);
+    static const MetaMutWindow mw_suppress = meta_mut_window("RECOMP_MUTATE_META_SUPPRESS");
+    if (meta_window_active(mw_suppress, frame)) {
+        HLOG("meta", "frame %llu: metadata record suppressed by fixture", (unsigned long long)frame);
+        return;
+    }
+
+    fprintf(f, "{\"f\":%llu,\"us\":%llu,\"vb\":%llu,\"em\":%u,\"ev\":", (unsigned long long)frame,
+            (unsigned long long)us, (unsigned long long)vb, ss ? ss->mask : 0u);
+    const int nstate = ss ? std::min<int>(ss->n, 8) : 0;
+    if (!nstate) {
+        fputs("null", f);
+    } else {
+        fputc('[', f);
+        for (int i = 0; i < nstate; i++) {
+            if (i) fputc(',', f);
+            if (ss->mask & (1u << i)) fprintf(f, "%u", (unsigned)ss->val[i]);
+            else fputs("null", f);
+        }
+        fputc(']', f);
+    }
+    fprintf(f, ",\"gg\":[%llu,%llu],\"ids\":[", (unsigned long long)(fr.nbatches ? fr.last_gen : g_meta_generation),
+            (unsigned long long)fr.nbatches);
+    for (size_t i = 0; i < g_meta_pending_ids.size(); i++) {
+        const MetaIdent& d = g_meta_pending_ids[i];
+        fprintf(f, "%s[%u,\"%llx\",%u,%u,%u]", i ? "," : "", d.sid, (unsigned long long)d.key, d.fmt, d.w, d.h);
+    }
+    g_meta_pending_ids.clear();
+    fputs("],\"rt\":[", f);
+
+    std::map<uint64_t, std::vector<const MetaEvent*>> bygen;
+    for (const MetaEvent& ev : fr.events) bygen[ev.gen].push_back(&ev);
+    bool first_group = true;
+    if (fr.nbatches) {
+        const uint64_t first_gen = fr.last_gen - fr.nbatches + 1;
+        for (const auto& [gen, evs] : bygen) {
+            fprintf(f, "%s[%llu,[", first_group ? "" : ",", (unsigned long long)(gen - first_gen));
+            first_group = false;
+            bool first_ev = true;
+            for (const MetaEvent* ev : evs) {
+                if (!first_ev) fputc(',', f);
+                first_ev = false;
+                meta_write_event(f, *ev);
+            }
+            fputs("]]", f);
+        }
+    } else {
+        // nb=0 : aucune génération de production n'existe pour cette image. Encore sérialiser
+        // les groupes serait une contradiction ; ils sont impossibles par construction.
+    }
+    fputs("]}\n", f);
+    fflush(f);
+}
+
+
 // ================================================================ interface (vk_render.h)
 bool available() { return g.ok; }
 
@@ -10811,6 +11258,9 @@ void draw_verrouille(const DrawCall& d, DrawTimer& dtm) {
             ds->ever_rt = true;
         }
         memcpy(g.cur_rt, rtkey, sizeof rtkey);
+        // Oracle T5c §8.3 : la passe dynamique vient d'être ouverte avec ces vues ;
+        // c'est le point de consommation exact des cibles, une fois par passe et non par dessin.
+        meta_note_pass(s, rts, nrt, ds);
         if (true) {   // g_seg sert aussi à RECOMP_PASS_TS : capture inconditionnelle (coût négligeable)
             g_seg.open = true;
             g_seg.depth_key = s.depth;
@@ -12800,9 +13250,8 @@ void surveillance_blocages() {
 }
 
 bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, const nvn::StateSample* ss) {
-    // ss : état invité transporté par l'élément de file (oracle T5c, contrat v4 §8.3) —
-    // consommé par le flux de métadonnées par présentation (travail E3 séparé).
-    (void)ss;
+    // ss : état invité transporté par l'élément de file (oracle T5c, contrat v4 §8.3),
+    // sérialisé dans meta.log à l'entrée verrouillée de la présentation ci-dessous.
     {
         g_gpu_images++;
         static std::once_flag une;
@@ -12824,6 +13273,9 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop, const nvn::St
     std::lock_guard<std::mutex> lk(g_vk_lk);
     double t_lock = ms_since(t_in);
     g_fw.lock_ms += t_lock;
+    // Une ligne meta.log par présentation de la file, avant tout retour prématuré de Vulkan :
+    // l'ordinal de couverture ne doit jamais dépendre de la réussite de la copie swapchain.
+    meta_emit_present(frame, ss, t_in);
     ensure_init();
     if (!g.ok) return false;
     begin_frame();

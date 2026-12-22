@@ -317,7 +317,13 @@ void nvn_execute(const std::vector<Op> &ops, uint64_t frame_ord) {
                   // ordinal que les captures
   vkr::pin_submit_frame_tls(
       (long)frame_ord); // ce fil traduit les commandes de frame_ord : les hooks
-                        // fenêtrés lisent l'ordinal de la frame traduite, pas l'instant mural
+                        // fenêtrés lisent l'ordinal de la frame traduite, pas
+                        // l'instant mural
+  // Génération de soumission §8.3 (oracle T5c) : une incrémentation par lot
+  // Cmds exécuté sur ce fil GPU, avant pré-analyse ou exécution de la moindre
+  // opération. Les présentations ne l'incrémentent pas ; meta.log rattache
+  // chaque passe consommée au numéro rendu ici.
+  (void)vkr::meta_begin_submission(frame_ord);
   const uint64_t snap_frame = frame_ord;
   const bool snap_sub = rt_snap >= 0 && snap_frame >= (uint64_t)rt_snap &&
                         snap_frame < (uint64_t)(rt_snap + rt_count);
