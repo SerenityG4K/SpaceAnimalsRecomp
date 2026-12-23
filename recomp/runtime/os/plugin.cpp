@@ -81,11 +81,30 @@ std::string parent(const std::string& d) {
 // racine du jeu : dossier de lanceur.exe et de recomp/ (l'exécutable est dans <racine>/recomp/build/full)
 std::string racine() { return parent(parent(parent(dossier_exe()))); }
 
-void creer_dossier(const std::string& d) {
+// Dossier du joueur (save_dir_path : UTF-8, comme data_dir et cfg_get pour les mods). Sous Windows, ses chemins sont
+// ouverts en UTF-16 : en page de code ANSI (fopen, CreateDirectoryA), un nom d'utilisateur accentué (« José ») donnait
+// un autre dossier, qui n'existe pas, et les réglages des mods n'étaient ni lus ni enregistrés (relevé le 2026-12-18
+// avec l'issue GitHub n° 105 ; corrigé dans la 1.3.2). Le launcher les ouvre déjà ainsi (greffons.cpp).
 #ifdef _WIN32
-    CreateDirectoryA(d.c_str(), nullptr);
+std::wstring large_u8(const std::string& s) {
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring w(n > 0 ? (size_t)n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &w[0], n);
+    return w;
+}
+#endif
+void creer_dossier(const std::string& d_u8) {
+#ifdef _WIN32
+    CreateDirectoryW(large_u8(d_u8).c_str(), nullptr);
 #else
-    mkdir(d.c_str(), 0755);
+    mkdir(d_u8.c_str(), 0755);
+#endif
+}
+FILE* ouvrir_u8(const std::string& chemin_u8, const char* mode) {
+#ifdef _WIN32
+    return _wfopen(large_u8(chemin_u8).c_str(), large_u8(mode).c_str());
+#else
+    return fopen(chemin_u8.c_str(), mode);
 #endif
 }
 
@@ -309,7 +328,7 @@ std::string fichier_reglages(const Greffon& g) {
 void reglages_lire_fichier(Greffon& g) {
     if (g.reglages_lus) return;
     g.reglages_lus = true;
-    FILE* f = fopen(fichier_reglages(g).c_str(), "rb");
+    FILE* f = ouvrir_u8(fichier_reglages(g), "rb");
     if (!f) return;
     char b[4096];
     while (fgets(b, sizeof b, f)) {
@@ -350,17 +369,19 @@ int reglage_ecrire(int i, const char* k_, const char* v_) {
     else g.reglages.erase(k);
     // écrit à côté puis mis en place d'un seul coup : un arrêt brutal laisse l'ancien fichier ou le nouveau
     const std::string f = fichier_reglages(g), part = f + ".part";
-    FILE* w = fopen(part.c_str(), "wb");
+    FILE* w = ouvrir_u8(part, "wb");
     if (!w) return 0;
     bool ok = true;
     for (auto& [cle, val] : g.reglages) ok = ok && fprintf(w, "%s=%s\n", cle.c_str(), val.c_str()) > 0;
     ok = fclose(w) == 0 && ok;
 #ifdef _WIN32
-    ok = ok && MoveFileExA(part.c_str(), f.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    ok = ok && MoveFileExW(large_u8(part).c_str(), large_u8(f).c_str(),
+                           MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) DeleteFileW(large_u8(part).c_str());
 #else
     ok = ok && rename(part.c_str(), f.c_str()) == 0;
-#endif
     if (!ok) remove(part.c_str());
+#endif
     return ok ? 1 : 0;
 }
 

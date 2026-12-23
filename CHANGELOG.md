@@ -1,5 +1,18 @@
 # Changelog
 
+## 1.3.2 — fixes for launcher crashes and accented folder names
+
+- #129, #131: with 1.3.1, on Windows and Linux, the launcher could crash at a random moment while building the game.
+  Fixed. If it happened to you, update and start the build again: what was already compiled is kept.
+- #105: on Windows, the game closed right at startup when its folder had an accented letter in its path (for
+  example a user name like "José"). It starts now. Linux was not affected.
+- **Mods, on Windows:** with an accented letter in your Windows user name, a mod's settings (such as your gamertag in
+  SpaceAnimalsMP) were neither read nor saved by the game. They are now.
+- #96: when the game was already built, PLAY started it even if your copy of the game (.nup) had been moved or
+  deleted. The launcher now tells you and asks you to pick your copy again.
+- #122: after a long build, the launcher window could stay stuck. It no longer waits for the background video, and if
+  the window still gets stuck, the log now says where, so we can find the rest.
+
 ## 1.3.1 — launcher in six languages, modding guide, fix for building on Windows
 
 - **Windows:** with 1.3.0, building the game failed right away with the bundled Python ("No module named

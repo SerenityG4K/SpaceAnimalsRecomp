@@ -430,6 +430,9 @@ const Texte TEXTES[] = {
      L"Incomplete copy: %.1f GB instead of %.1f GB (copy interrupted?)."},
     {"copie_non_reconnue", L"Copie non reconnue : il faut Star Fox avec la mise à jour 1.2.0 (v131072).",
      L"Copy not recognized: Star Fox with update 1.2.0 (v131072) is required."},
+    // JOUER alors que la copie n'est plus là (issue n° 96) : le choix de la copie s'ouvre ensuite
+    {"copie_perdue", L"Votre copie du jeu est introuvable : remettez-la à sa place ou choisissez-la de nouveau.",
+     L"Your game copy cannot be found: put it back where it was or choose it again."},
     // fermeture du launcher pendant une tâche
     {"quitter_tache_q", L"Une tâche est en cours (construction, shaders, mise à jour ou déplacement). L'arrêter et quitter ?",
      L"A task is running (build, shaders, update or move). Stop it and quit?"},

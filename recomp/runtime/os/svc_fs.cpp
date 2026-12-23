@@ -348,10 +348,23 @@ std::shared_ptr<Service> make_romfs_storage() {
 }
 
 // ---------------------------------------------------------------- systèmes de fichiers hôtes
-fs::path host_root(const char* sub) {
-    char exe[MAX_PATH];
+// Dossier de l'exécutable. Sous Windows, lu en UTF-16 : le chemin en page de code ANSI (GetModuleFileNameA) d'un
+// dossier qui a une lettre accentuée (« C:\Jeux vidéo\… », dossier personnel « José ») faisait lever une exception à
+// fs::path, qui y lit de l'UTF-8 (« Cannot convert character sequence: Illegal byte sequence ») ; personne ne la
+// rattrapait : arrêt du jeu au démarrage (issue GitHub n° 105, 1.2.0 à 1.3.1). Linux : chemins déjà en UTF-8.
+fs::path dossier_exe() {
+#ifdef _WIN32
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+#else
+    char exe[MAX_PATH] = {};
     GetModuleFileNameA(nullptr, exe, MAX_PATH);
-    fs::path p = fs::path(exe).parent_path() / sub;
+#endif
+    return fs::path(exe).parent_path();
+}
+
+fs::path host_root(const char* sub) {
+    fs::path p = dossier_exe() / sub;
     std::error_code ec;
     fs::create_directories(p, ec);
     return p;
@@ -374,10 +387,13 @@ size_t compter_fichiers(const fs::path& p) {
 const fs::path& save_root() {
     static const fs::path racine = [] {
         std::error_code ec;
-        char exe[MAX_PATH];
-        GetModuleFileNameA(nullptr, exe, MAX_PATH);
-        const fs::path ancien = fs::path(exe).parent_path() / "save";
-        if (const char* alt = getenv("RECOMP_SAVE_DIR"); alt && *alt) {
+        const fs::path ancien = dossier_exe() / "save";
+#ifdef _WIN32
+        const wchar_t* alt = _wgetenv(L"RECOMP_SAVE_DIR");   // en UTF-16, comme le dossier de l'exécutable
+#else
+        const char* alt = getenv("RECOMP_SAVE_DIR");
+#endif
+        if (alt && *alt) {
             fs::path p = fs::absolute(fs::path(alt), ec);
             fs::create_directories(p, ec);
             HLOG("fs", "saves: %s (RECOMP_SAVE_DIR, %zu file(s))", p.u8string().c_str(), compter_fichiers(p));

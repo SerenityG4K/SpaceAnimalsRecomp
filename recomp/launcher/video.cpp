@@ -21,19 +21,28 @@
 namespace lz {
 namespace {
 
-std::mutex g_lk;
-std::vector<uint8_t> g_px;
-uint32_t g_w = 0, g_h = 0;
-uint64_t g_numero = 0;
-double g_t = 0, g_duree = 0;
+// Fils de la vidéo : jamais attendus par la fenêtre (issue GitHub n° 122). Jusqu'à la 1.3.1, video_arreter attendait
+// le fil de la vidéo (join) sans limite ; un décodeur Media Foundation bloqué dans ReadSample (PC saturé par une
+// construction) figeait alors le launcher, juste à la fin de la construction (fond_relancer). Chaque fil a son numéro
+// de génération ; arrêter la vidéo change le numéro courant, et l'ancien fil finit seul, sans plus écrire d'image. Les
+// données partagées ne sont jamais détruites (un ancien fil peut encore les lire pendant la fermeture du launcher).
+struct Partage {
+    std::mutex lk;
+    std::vector<uint8_t> px;
+    uint32_t w = 0, h = 0;
+    uint64_t numero = 0;
+    double t = 0, duree = 0;
+};
+Partage& g_v = *new Partage;
+std::atomic<uint64_t> g_generation{0};   // celle du fil qui doit tourner ; 0 : aucun
 std::atomic<bool> g_marche{false};
 std::atomic<int> g_nombre{0};
-std::thread g_fil;
+bool en_cours(uint64_t gen) { return g_generation.load() == gen; }
 
 #ifdef _WIN32
 template <class T> void liberer(T*& p) { if (p) p->Release(), p = nullptr; }
 
-void lire(const std::wstring& chemin, std::vector<uint8_t>& px) {
+void lire(const std::wstring& chemin, std::vector<uint8_t>& px, uint64_t gen) {
     IMFAttributes* at = nullptr;
     MFCreateAttributes(&at, 1);
     at->SetUINT32(MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, TRUE);   // conversion en RGB32
@@ -70,7 +79,7 @@ void lire(const std::wstring& chemin, std::vector<uint8_t>& px) {
     }
     px.resize((size_t)w * h * 4);
     const auto t0 = std::chrono::steady_clock::now();
-    while (g_marche) {
+    while (en_cours(gen)) {
         DWORD idx = 0, drapeaux = 0;
         LONGLONG ts = 0;
         IMFSample* s = nullptr;
@@ -81,7 +90,7 @@ void lire(const std::wstring& chemin, std::vector<uint8_t>& px) {
         }
         if (!s) continue;
         const double du = ts / 1e7;
-        while (g_marche) {   // attente de l'instant de l'image
+        while (en_cours(gen)) {   // attente de l'instant de l'image
             const double maintenant = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (maintenant >= du) break;
             Sleep((DWORD)std::clamp((du - maintenant) * 1000.0, 1.0, 20.0));
@@ -108,17 +117,19 @@ void lire(const std::wstring& chemin, std::vector<uint8_t>& px) {
             liberer(b);
             // RGB32 de Media Foundation : 4e octet à 0 ; les effets Direct2D le liraient comme transparent
             for (size_t i = 3; i < px.size(); i += 4) px[i] = 255;
-            std::lock_guard<std::mutex> l(g_lk);
-            g_px = px;
-            g_w = w, g_h = h, g_t = du, g_duree = duree;
-            g_numero++;
+            std::lock_guard<std::mutex> l(g_v.lk);
+            if (en_cours(gen)) {   // (vidéo arrêtée pendant le décodage : l'image n'est plus montrée)
+                g_v.px = px;
+                g_v.w = w, g_v.h = h, g_v.t = du, g_v.duree = duree;
+                g_v.numero++;
+            }
         }
         liberer(s);
     }
     liberer(rd);
 }
 #else
-void lire(const std::wstring& chemin, std::vector<uint8_t>& px) {
+void lire(const std::wstring& chemin, std::vector<uint8_t>& px, uint64_t gen) {
     plm_t* plm = plm_create_with_filename(plat_chemin(chemin).c_str());
     if (!plm) return;
     plm_set_audio_enabled(plm, 0);
@@ -130,26 +141,27 @@ void lire(const std::wstring& chemin, std::vector<uint8_t>& px) {
     const double duree = plm_get_duration(plm);
     px.assign((size_t)w * h * 4, 255);   // (plm_frame_to_bgra laisse l'alpha : opaque)
     const auto t0 = std::chrono::steady_clock::now();
-    while (g_marche) {
+    while (en_cours(gen)) {
         plm_frame_t* f = plm_decode_video(plm);
         if (!f) break;
         const double du = f->time;
-        while (g_marche) {   // attente de l'instant de l'image
+        while (en_cours(gen)) {   // attente de l'instant de l'image
             const double maintenant = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
             if (maintenant >= du) break;
             Sleep((DWORD)std::clamp((du - maintenant) * 1000.0, 1.0, 20.0));
         }
         plm_frame_to_bgra(f, px.data(), w * 4);
-        std::lock_guard<std::mutex> l(g_lk);
-        g_px = px;
-        g_w = (uint32_t)w, g_h = (uint32_t)h, g_t = du, g_duree = duree;
-        g_numero++;
+        std::lock_guard<std::mutex> l(g_v.lk);
+        if (!en_cours(gen)) break;   // (vidéo arrêtée pendant le décodage : l'image n'est plus montrée)
+        g_v.px = px;
+        g_v.w = (uint32_t)w, g_v.h = (uint32_t)h, g_v.t = du, g_v.duree = duree;
+        g_v.numero++;
     }
     plm_destroy(plm);
 }
 #endif
 
-void boucle(std::wstring dossier) {
+void boucle(std::wstring dossier, uint64_t gen) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 #ifdef _WIN32
     MFStartup(MF_VERSION, MFSTARTUP_LITE);
@@ -162,11 +174,11 @@ void boucle(std::wstring dossier) {
         while (FindNextFileW(h, &fd));
         FindClose(h);
     }
-    g_nombre = (int)extraits.size();
+    if (en_cours(gen)) g_nombre = (int)extraits.size();
     std::mt19937 alea((unsigned)GetTickCount64());
     std::shuffle(extraits.begin(), extraits.end(), alea);
     std::vector<uint8_t> px;
-    for (size_t k = 0; g_marche && !extraits.empty(); k++) lire(extraits[k % extraits.size()], px);
+    for (size_t k = 0; en_cours(gen) && !extraits.empty(); k++) lire(extraits[k % extraits.size()], px, gen);
 #ifdef _WIN32
     MFShutdown();
 #endif
@@ -177,31 +189,32 @@ void boucle(std::wstring dossier) {
 
 void video_demarrer(const std::wstring& dossier) {
     if (g_marche) return;
-    if (g_fil.joinable()) g_fil.join();
     g_marche = true;
-    g_fil = std::thread(boucle, dossier);
+    static uint64_t prochaine = 0;   // (appelée par le fil de la fenêtre seulement)
+    g_generation = ++prochaine;
+    std::thread(boucle, dossier, prochaine).detach();
 }
 
 void video_arreter() {
     g_marche = false;
-    if (g_fil.joinable()) g_fil.join();
-    std::lock_guard<std::mutex> l(g_lk);
-    g_px.clear();
-    g_numero++;
+    g_generation = 0;   // le fil en cours s'arrête de lui-même, au plus une image plus tard ; il n'est plus attendu
+    std::lock_guard<std::mutex> l(g_v.lk);
+    g_v.px.clear();
+    g_v.numero++;
 }
 
 int video_nombre() { return g_nombre; }
 
 bool video_image(uint64_t& numero, std::vector<uint8_t>& px, uint32_t& w, uint32_t& h, double& t, double& duree) {
-    std::lock_guard<std::mutex> l(g_lk);
-    if (numero == g_numero) return false;
-    numero = g_numero;
-    if (g_px.empty()) {
+    std::lock_guard<std::mutex> l(g_v.lk);
+    if (numero == g_v.numero) return false;
+    numero = g_v.numero;
+    if (g_v.px.empty()) {
         px.clear();
         return true;
     }
-    px = g_px;
-    w = g_w, h = g_h, t = g_t, duree = g_duree;
+    px = g_v.px;
+    w = g_v.w, h = g_v.h, t = g_v.t, duree = g_v.duree;
     return true;
 }
 

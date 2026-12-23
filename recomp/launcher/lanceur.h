@@ -59,7 +59,7 @@ constexpr float LARGEUR = 1000.f, HAUTEUR = 600.f;   // taille logique de la fen
 // les clics restent dans le repère logique de 1000 × 600 : c'est l'échelle d'affichage (g.dpi) qui est multipliée
 // (lanceur.cpp, dpi_fenetre). Réduit de lui-même sur un écran trop petit.
 constexpr float ECHELLE = 1.2f;
-constexpr const wchar_t* VERSION = L"1.3.1";            // si recomp/VERSION est absent
+constexpr const wchar_t* VERSION = L"1.3.2";            // si recomp/VERSION est absent
 constexpr const wchar_t* NOM = L"StarFox Remake [recompiled]";
 constexpr const wchar_t* DEPOT = L"SerenityG4K/SpaceAnimalsRecomp";   // releases GitHub (mises à jour)
 

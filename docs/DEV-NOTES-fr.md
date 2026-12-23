@@ -4336,7 +4336,7 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   **Pas vérifié** : la vraie release (jamais téléchargée : code natif d'un tiers), le clic dans le launcher jusqu'au
   bout, le mod en jeu, Linux.
 
-## Version 1.3.0 ; redirections de la mise à jour contrôlées (2026-12-16 ; pas publié)
+## Version 1.3.0 ; redirections de la mise à jour contrôlées (2026-12-16 ; publié dans la 1.3.0)
 
 - Numéro 1.3.0 (`recomp/VERSION`, `lanceur.h`, `lanceur.rc`), confirmé par l'utilisateur. Contenu : mods natifs et
   journaux qui en tiennent compte, SpaceAnimalsMP depuis le launcher, PR 109 et 106, issue n° 115, et les correctifs
@@ -4353,7 +4353,7 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   contrôle rapide. **Pas vérifié** : une vraie mise à jour depuis GitHub avec ce `maj.py` (la première sera celle
   d'après la 1.3.0).
 
-## Reconstruction avec un mod et Python fourni ; essai en ligne (2026-12-16 ; pas publié)
+## Reconstruction avec un mod et Python fourni ; essai en ligne (2026-12-16 ; correctif publié dans la 1.3.1)
 
 - Défaut trouvé par l'utilisateur dans la 1.3.0 avant sa sortie : avec un mod qui a un `hooks.txt` (SpaceAnimalsMP),
   « Reconstruire » échouait aussitôt (`ModuleNotFoundError: No module named 'crochets_mods'`). Le Python fourni sous
@@ -4368,7 +4368,7 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   Discord (18 ans, compte de plus de 7 jours, membre de leur Discord) et d'accepter sa politique ; c'est à
   l'utilisateur.
 
-## Version 1.3.1 : la recompilation sous Windows (2026-12-16 ; à publier)
+## Version 1.3.1 : la recompilation sous Windows (2026-12-16 ; publié)
 
 - La 1.3.0 était déjà publiée (vers 6 h 20) quand le défaut de `crochets_mods` a été trouvé : sous Windows, toute
   recompilation y échoue (installation neuve, mod qui a un `hooks.txt`) ; la mise à jour depuis la 1.2.0 (« lier »
@@ -4383,7 +4383,7 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
 - Fichiers dans `recomp/out/release-1.3.1` ; `recomp/out/release-1.3.0-corrige-non-publie` ne correspond pas à la
   1.3.0 de GitHub (fichiers refaits avant de savoir qu'elle était publiée).
 
-## Launcher en six langues ; guide du modding (2026-12-16 ; pas publié)
+## Launcher en six langues ; guide du modding (2026-12-16 ; publié dans la 1.3.1)
 
 - Demande de l'utilisateur : « Ajoute aussi d'autres langues pour le launcher comme espagnol, allemand portugais
   etc... ». Le launcher parle français, anglais, espagnol, allemand, italien et portugais du Brésil. En haut à droite,
@@ -4403,3 +4403,54 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   locuteurs natifs.
 - Guide du modding : `recomp/MODDING.md`, exporté en `docs/MODDING.md` (`depot.py`), écrit par un agent d'après le
   code (ses exemples compilés avec la GCC 16.2 et le Clang 23 des outils ; commandes Linux et zig pas essayées).
+
+## Version 1.3.2 : dossier accentué, copie introuvable, launcher figé (2026-12-18 ; pas publié)
+
+- Demande de l'utilisateur, relayée par la session des issues (ses mots : « Oui, prépare la 1.3.2 ») : les correctifs
+  des issues n° 105, 96 et 122. Numéro dans `VERSION`, `lanceur.h`, `lanceur.rc`. Depuis la 1.3.1, la mise à jour ne
+  refait que « lier » (contrôle rapide, étape maj).
+- **#105** (Windows, 1.2.0 à 1.3.1) : le jeu s'arrêtait au démarrage quand le dossier d'installation a une lettre
+  accentuée. `svc_fs.cpp` faisait `fs::path` du chemin ANSI de `GetModuleFileNameA` ; la libstdc++ y lit de l'UTF-8 et
+  lève « Cannot convert character sequence: Illegal byte sequence », que personne ne rattrapait. Le dossier de
+  l'exécutable est maintenant lu en UTF-16 (`GetModuleFileNameW`), `RECOMP_SAVE_DIR` par `_wgetenv`. C'est le seul
+  fichier du runtime qui utilise `std::filesystem` ; les autres chemins passent par les fonctions ANSI (`fopen`,
+  `GetFileAttributesA`), qui acceptent ces lettres. `arret_imprevu` (`host_main.cpp`) écrit maintenant au journal le
+  message d'une exception non rattrapée.
+- Essai de #105 : jeu d'essai du contrôle rapide dans `%TEMP%\sar_vérif_José\…`, sauvegarde dans un dossier accentué.
+  L'exécutable 1.3.1 s'y arrête à 18,4 s, juste après « hid 3112 », comme dans le journal du joueur ; le 1.3.2 tourne
+  (60 s, 3 000 images) et monte la sauvegarde. Gestionnaire d'arrêt essayé à part avec GCC 16.2 : « uncaught
+  exception: filesystem error: Cannot convert character sequence: Illegal byte sequence ».
+- **#96** : JOUER est refusé si la copie que le jeu lirait (celle du launcher, sinon celle du manifeste) n'existe plus :
+  message `copie_perdue` (six langues), puis le choix de la copie s'ouvre ; une copie reconnue choisie là, la partie
+  part. Essayé sur un launcher d'essai et une installation sans copie : refus, message à l'écran (français, allemand),
+  une ligne dans `lanceur.log`, aucun jeu lancé. **Pas essayé** : le choix de la copie qui s'ouvre ensuite (le mode
+  vérification s'arrête avant), Linux.
+- **#122** : `video_arreter` n'attend plus le fil de la vidéo du fond (numéro de génération : un ancien fil finit seul
+  sans plus écrire d'image ; données partagées jamais détruites). Chien de garde (Windows) : chaque seconde,
+  `IsHungAppWindow` ; `lanceur.log` dit « window not responding for 5 s (last message …, step: …) », puis « window
+  responding again after … s ». Essayé : fil de la fenêtre suspendu 8 s de l'extérieur, les deux lignes écrites ;
+  launcher fermé pendant la vidéo, code 0 trois fois. La cause du gel chez le joueur reste une piste, pas une preuve.
+- **Réglages des mods avec un nom d'utilisateur accentué** (ajouté le 2026-12-22, l'utilisateur : « Oui, ajoute-le ») :
+  `save_dir_path()` rend de l'UTF-8 (comme `data_dir` et `cfg_get` pour les mods) que `plugin.cpp` passait à des
+  fonctions ANSI (`fopen`, `CreateDirectoryA`, `MoveFileExA`) : avec un nom d'utilisateur Windows accentué
+  (« José »), les réglages des mods (`mod-settings`) n'étaient ni lus ni enregistrés et `mod-data` n'était pas créé.
+  Sous Windows, ces chemins sont maintenant ouverts en UTF-16 (`ouvrir_u8`, `CreateDirectoryW`, `MoveFileExW`) ; le
+  launcher le faisait déjà. Essayé : un mod d'essai (une DLL qui relit puis enregistre un réglage) chargé par le jeu
+  d'essai 1.3.2, dossier du joueur dans `…\profil_José\…` : premier lancement « written 1 », second « read before 1
+  (valeur é 1.3.2) », puis 30 s de jeu normales. L'ancienne façon (fopen d'un chemin UTF-8) échoue même sur un fichier
+  qui existe (programme à part).
+- **#129 et #131 : launcher arrêté pendant les constructions** (0xC0000374 ; versé le 2026-12-22, l'utilisateur :
+  « Oui, verse-le »). Depuis la 1.3.1, `texte()` (`dessin.cpp`) appelait `mise()` une seconde fois pour mesurer la
+  largeur naturelle du texte (contrôle des débordements des traductions) ; si ce second appel trouvait plus de 600
+  entrées, il vidait le cache des mises en page, y compris celle que `texte()` dessinait ensuite : mémoire libérée,
+  tas corrompu. Les lignes du journal d'une construction remplissent vite le cache. Le cache n'est maintenant vidé
+  qu'au début d'une image (`dessin_image`), et la seconde mesure ne se fait que sous `LANCEUR_DEBORDEMENTS`.
+  Reproduit sur des copies des sources (construction simulée, 60 lignes par seconde, vidéo du fond active, fenêtre
+  d'essai hors de l'écran) : launcher non corrigé arrêté 3 fois sur 3 en 5 à 9 s ; launcher corrigé (copie à part puis
+  arbre) toujours en marche après 5 min. Sans la vidéo du fond, le défaut ne se voyait pas en 5 min : la mémoire
+  libérée était reprise par une mise en page neuve.
+- Contrôle rapide 14 sur 14 (dossier de travail accentué), refait le 2026-12-22 après ces deux correctifs. Fichiers
+  dans `recomp/out/release-1.3.2` (reconstruits le 2026-12-22 vers 14 h 55) ; launcher dans `recomp/out/lanceur-1.3.2` (celui de la
+  racine reste le 1.3.1 du joueur).
+- Reste : les lettres hors de la page de code ANSI (cyrillique sur un Windows français…) sont perdues partout où le
+  runtime prend des chemins ANSI (`GetModuleFileNameA`, `fopen`).

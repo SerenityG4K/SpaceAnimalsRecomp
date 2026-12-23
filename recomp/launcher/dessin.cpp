@@ -117,14 +117,18 @@ void vider_cache() {
     g_cache.clear();
 }
 
-// mise en page mise en cache : texte, format, largeur max., interlettrage, retour à la ligne
+// mise en page mise en cache : texte, format, largeur max., interlettrage, retour à la ligne. Le pointeur rendu reste
+// valable jusqu'à la fin de l'image : le cache n'est vidé qu'au début d'une image (dessin_image). Jusqu'à la 1.3.1, un
+// appel qui trouvait plus de 600 entrées vidait le cache sur-le-champ, même pendant que texte() se servait encore d'une
+// mise en page rendue juste avant : utilisation de mémoire libérée, launcher arrêté (0xC0000374) pendant les
+// constructions, où les lignes du journal remplissent vite le cache (issues GitHub n° 129 et 131, reproduit le
+// 2026-12-22 avec une construction simulée et la vidéo du fond : arrêt en 5 à 9 s).
 IDWriteTextLayout* mise(const std::wstring& s, Fmt f, float largeur = 2000.f, float espace = 0.f, bool lignes = false) {
     wchar_t cle[64];
     swprintf(cle, 64, L"%d|%.1f|%.1f|%d|", (int)f, largeur, espace, (int)lignes);
     std::wstring k = cle + s;
     auto it = g_cache.find(k);
     if (it != g_cache.end()) return it->second;
-    if (g_cache.size() > 600) vider_cache();
     IDWriteTextLayout* l = nullptr;
     if (FAILED(g_dw->CreateTextLayout(s.c_str(), (UINT32)s.size(), g_fmt[f], largeur, 1000.f, &l))) return nullptr;
     if (lignes) l->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
@@ -152,10 +156,13 @@ float hauteur_texte(IDWriteTextLayout* l) {
 
 // vérification (LANCEUR_DEBORDEMENTS, captures des langues) : un texte plus large que sa place, une ligne par texte
 // dans lanceur.log
-void debordement(const std::wstring& s, float w, float place) {
+bool debordements_actifs() {
     static const bool actif = _wgetenv(L"LANCEUR_DEBORDEMENTS") != nullptr;
+    return actif;
+}
+void debordement(const std::wstring& s, float w, float place) {
     static std::set<std::wstring> vus;
-    if (!actif || w <= place + 1.f || !vus.insert(s).second) return;
+    if (!debordements_actifs() || w <= place + 1.f || !vus.insert(s).second) return;
     jlog(L"layout: text %.0f px wider than its %.0f px: %ls", w - place, place, s.c_str());
 }
 
@@ -164,7 +171,8 @@ float texte(const std::wstring& s, Fmt f, float x, float y, uint32_t rgb, float 
             float largeur = 2000.f) {
     IDWriteTextLayout* l = mise(s, f, largeur, espace);
     if (!l) return 0;
-    if (largeur < 2000.f) debordement(s, largeur_texte(mise(s, f, 2000.f, espace)), largeur);   // (sans « … »)
+    // largeur naturelle (sans « … ») mesurée seulement pendant les vérifications : une seconde entrée du cache par texte
+    if (largeur < 2000.f && debordements_actifs()) debordement(s, largeur_texte(mise(s, f, 2000.f, espace)), largeur);
     const float w = std::min(largeur, largeur_texte(l));
     if (align == 1) x -= w / 2;
     if (align == 2) x -= w;
@@ -2668,6 +2676,7 @@ void menu_langues() {
 
 void dessin_image() {
     if (!g_dc || !g_cible) return;
+    if (g_cache.size() > 600) vider_cache();   // entre deux images seulement (voir mise)
     const float t = (GetTickCount64() - g.t0) / 1000.f;
     g_zones.clear();
     g_sels.clear();

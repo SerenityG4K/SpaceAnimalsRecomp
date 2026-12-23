@@ -310,6 +310,7 @@ const TexteL ES[] = {
     {"desinst_en_cours", L"Desinstalando…"},
 #endif
     {"copie_introuvable", L"Copia no encontrada: "},
+    {"copie_perdue", L"No se encuentra tu copia del juego: vuelve a ponerla en su sitio o elígela de nuevo."},
     {"copie_incomplete", L"Copia incompleta: %.1f GB en lugar de %.1f GB (¿copia interrumpida?)."},
     {"copie_non_reconnue", L"Copia no reconocida: se necesita Star Fox con la actualización 1.2.0 (v131072)."},
     {"quitter_tache_q", L"Hay una tarea en curso (recompilación, shaders, actualización o traslado). ¿Detenerla y salir?"},
@@ -630,6 +631,7 @@ const TexteL DE[] = {
     {"desinst_en_cours", L"Deinstallation läuft…"},
 #endif
     {"copie_introuvable", L"Kopie nicht gefunden: "},
+    {"copie_perdue", L"Deine Kopie des Spiels wurde nicht gefunden: Lege sie zurück an ihren Platz oder wähle sie erneut."},
     {"copie_incomplete", L"Unvollständige Kopie: %.1f GB statt %.1f GB (Kopiervorgang unterbrochen?)."},
     {"copie_non_reconnue", L"Kopie nicht erkannt: Benötigt wird Star Fox mit Update 1.2.0 (v131072)."},
     {"quitter_tache_q", L"Eine Aufgabe läuft gerade (Kompilieren, Shader, Update oder Verschieben). Abbrechen und beenden?"},
@@ -950,6 +952,7 @@ const TexteL IT[] = {
     {"desinst_en_cours", L"Disinstallazione in corso…"},
 #endif
     {"copie_introuvable", L"Copia non trovata: "},
+    {"copie_perdue", L"La tua copia del gioco non si trova: rimettila al suo posto o sceglila di nuovo."},
     {"copie_incomplete", L"Copia incompleta: %.1f GB invece di %.1f GB (copia interrotta?)."},
     {"copie_non_reconnue", L"Copia non riconosciuta: serve Star Fox con l'aggiornamento 1.2.0 (v131072)."},
     {"quitter_tache_q", L"È in corso un'attività (ricompilazione, shader, aggiornamento o spostamento). Vuoi fermarla e uscire?"},
@@ -1270,6 +1273,7 @@ const TexteL PT_BR[] = {
     {"desinst_en_cours", L"Desinstalando…"},
 #endif
     {"copie_introuvable", L"Cópia não encontrada: "},
+    {"copie_perdue", L"Sua cópia do jogo não foi encontrada: coloque-a de volta no lugar ou escolha-a novamente."},
     {"copie_incomplete", L"Cópia incompleta: %.1f GB em vez de %.1f GB (cópia interrompida?)."},
     {"copie_non_reconnue", L"Cópia não reconhecida: é preciso o Star Fox com a atualização 1.2.0 (v131072)."},
     {"quitter_tache_q", L"Uma tarefa está em andamento (recompilação, shaders, atualização ou mudança de pasta). Interromper e sair?"},

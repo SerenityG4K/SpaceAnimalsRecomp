@@ -870,7 +870,22 @@ void plus_de_memoire() {
     g_manque_memoire = true;
     arret_net("memory allocation refused by Windows");
 }
-void arret_imprevu() { arret_net("unexpected program exit (abort or std::terminate)"); }
+// std::terminate après une exception que personne n'a rattrapée : son message va au journal. Jusqu'à la 1.3.1, le
+// journal ne disait que « abort or std::terminate » (issue GitHub n° 105 : c'était « filesystem error: Cannot convert
+// character sequence », un dossier d'installation accentué, trouvé seulement en refaisant l'essai ici).
+void arret_imprevu() {
+    char quoi[600] = "unexpected program exit (abort or std::terminate)";
+    if (std::exception_ptr e = std::current_exception()) {
+        try {
+            std::rethrow_exception(e);
+        } catch (const std::exception& x) {
+            snprintf(quoi, sizeof quoi, "unexpected program exit (uncaught exception: %s)", x.what());
+        } catch (...) {
+            snprintf(quoi, sizeof quoi, "unexpected program exit (uncaught exception of an unknown type)");
+        }
+    }
+    arret_net(quoi);
+}
 
 // Jeu construit par une autre version que celle installée. preparer.py note dans .preparation\version.ok, à côté de
 // l'exécutable, la version des sources qui a construit le jeu en entier ; recomp\VERSION (deux dossiers plus haut) est

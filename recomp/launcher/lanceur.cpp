@@ -118,6 +118,49 @@ constexpr bool g_desinstallation = false;
 #endif
 constexpr UINT_PTR MINUTEUR_MAJ = 1;
 
+// ---------------------------------------------------------------- chien de garde de la fenêtre (issue GitHub n° 122)
+// Un joueur a vu le launcher « ne plus répondre » vers la fin d'une construction, sans un mot dans lanceur.log. Un fil
+// à part regarde chaque seconde si Windows tient la fenêtre pour figée (IsHungAppWindow : aucun message pris depuis
+// 5 s ; une boîte de dialogue ouverte prend les messages, elle ne compte pas) ; lanceur.log dit alors le dernier
+// message reçu et l'étape en cours, puis le moment où la fenêtre répond de nouveau. Rien n'est arrêté ni relancé.
+// Windows seulement (l'issue est sous Windows ; la couche Linux n'a pas d'équivalent d'IsHungAppWindow).
+std::atomic<UINT> g_message_recu{0};
+std::atomic<const wchar_t*> g_etape{L"none"};
+std::thread::id g_fil_fenetre;
+
+// Étape longue du fil de la fenêtre, le temps d'un bloc (ignorée sur les autres fils)
+struct Etape {
+    const wchar_t* avant = nullptr;
+    const bool fenetre;
+    explicit Etape(const wchar_t* e) : fenetre(std::this_thread::get_id() == g_fil_fenetre) {
+        if (fenetre) avant = g_etape.exchange(e);
+    }
+    ~Etape() {
+        if (fenetre) g_etape = avant;
+    }
+};
+
+void chien_de_garde() {
+    g_fil_fenetre = std::this_thread::get_id();
+#ifdef _WIN32
+    std::thread([] {
+        ULONGLONG depuis = 0;
+        for (;;) {
+            Sleep(1000);
+            const bool fige = g.hwnd && IsHungAppWindow(g.hwnd);
+            if (fige && !depuis) {
+                depuis = GetTickCount64();
+                jlog(L"window not responding for 5 s (last message 0x%04x, step: %ls)", g_message_recu.load(),
+                     g_etape.load());
+            } else if (!fige && depuis) {
+                jlog(L"window responding again after %.0f s", (GetTickCount64() - depuis) / 1000.0 + 5);
+                depuis = 0;
+            }
+        }
+    }).detach();
+#endif
+}
+
 // Une seule instance par classe de fenêtre. Version d'essai (construire.py --classe) : une autre classe, pour tourner à
 // côté du launcher du joueur sans le toucher.
 #ifndef LANCEUR_CLASSE
@@ -1357,6 +1400,7 @@ std::wstring entre_guillemets(const std::wstring& p) {
 
 // lance une commande sans fenêtre et rend sa sortie (vide si elle n'a pas démarré)
 std::string sortie_commande(std::wstring cmd, DWORD delai_ms) {
+    Etape e(L"waiting for a command (Python)");
     std::string sortie;
     SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
     HANDLE lecture = nullptr, ecriture = nullptr;
@@ -1528,11 +1572,43 @@ void annuler_construction() {
 
 // ---------------------------------------------------------------- jeu
 void lancer_jeu();
+// La copie du jeu (.nup) que le jeu lira : celle du launcher (RECOMP_NUP), sinon celle du manifeste de la construction
+// (runtime/os/loader.cpp, copie_retrouvee). Le jeu lit ses données dans la copie à chaque partie.
+bool copie_pour_le_jeu() {
+    if (!g.copie.empty() && existe(g.copie)) return true;
+    FILE* f = _wfopen((g.jeu + ch(L"/manifest.txt")).c_str(), L"rb");
+    if (!f) return false;
+    char b[4096];
+    bool trouvee = false;
+    while (!trouvee && fgets(b, sizeof b, f)) {
+        if (strncmp(b, "nup ", 4)) continue;
+        std::string p = b + 4;
+        while (!p.empty() && (p.back() == '\n' || p.back() == '\r' || p.back() == ' ')) p.pop_back();
+        trouvee = !p.empty() && existe(wide(p));
+    }
+    fclose(f);
+    return trouvee;
+}
+
 // JOUER : d'abord les shaders compilés pour ce GPU (au premier lancement, après une mise à jour ou un nouveau pilote ;
 // sinon fini en une fraction de seconde), puis le jeu
 void jouer() {
+    Etape e(L"game start");
     if (g_desinstallation) return;
     if (greffons::jouer_retenu()) return;   // une étape de bienvenue d'un mod doit être faite d'abord (sar_ui.h)
+    // Copie du jeu introuvable (déplacée, supprimée, disque débranché) : jusqu'à la 1.3.1, le jeu partait quand même et
+    // s'arrêtait au chargement (« game data read FAILED », issue GitHub n° 96). Le launcher le dit et ouvre le choix
+    // de la copie ; une copie reconnue choisie là, la partie part. (Shaders seuls, sans le jeu : la copie ne sert pas.)
+    if (!g.sans_jeu && !copie_pour_le_jeu()) {
+        jlog(L"game: game copy not found (%ls), start refused", g.copie.empty() ? L"none chosen" : g.copie.c_str());
+        g.statut_jeu = T("copie_perdue");
+        if (_wgetenv(L"LANCEUR_ACTION")) return;   // vérification : pas de dialogue
+        choisir_copie();
+        if (!g.copie.empty() && existe(g.copie) && !g.copie_ok) g.statut_jeu = g.copie_message;   // autre fichier choisi
+        if (!g.copie_ok || !copie_pour_le_jeu()) return;
+        jlog(L"game: game copy chosen again");
+        g.statut_jeu.clear();
+    }
     manettes_fermer();   // les manettes sont au jeu (onglet Manette ouvert : SDL arrêté dans le launcher)
     // Le jeu engage environ 12 Go de mémoire validable (RAM + fichier d'échange ; 12,06 Go mesurés après 3 min 30 de
     // partie le 2026-11-11). S'il en reste moins de 13, il s'arrêterait
@@ -1609,6 +1685,7 @@ void lancer_jeu() {
 }
 
 void fond_relancer() {
+    Etape e(L"background video restart");
     video_arreter();
     if (g.fond_video && compter(g.extraits + MOTIF_EXTRAITS) > 0) video_demarrer(g.extraits);
 }
@@ -2477,6 +2554,7 @@ bool lettre(WPARAM w, char c) {
 
 LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     static bool suivi = false;
+    g_message_recu = m;   // (chien de garde)
     if (m == WM_CLOSE && g.question.active) {   // fermeture (Alt+F4…) pendant une question : elle reçoit « non », comme
         g.question.reponse = 0;                  // une boîte de Windows
         return 0;
@@ -2647,7 +2725,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_SIZE:
         if (w != SIZE_MINIMIZED) dessin_redim();
         return 0;
-    case WM_JEU_FINI:
+    case WM_JEU_FINI: {
+        Etape e(L"end of the game");
         g.jeu_lance = false;
         // le menu en jeu (F1) a pu changer des réglages pendant la partie : recomp.ini et le volume sont relus, sans
         // quoi le prochain changement fait ici les effacerait (reglages_ecrire et config_ecrire écrivent tout)
@@ -2666,7 +2745,9 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         fond_relancer();
         greffons::charger();
         return 0;
+    }
     case WM_CONS_FINIE: {
+        Etape e(L"end of a task (build, shaders, update or move)");
         Tache t;
         bool ok;
         {
@@ -2942,6 +3023,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                              zt.left + (zt.right - zt.left - w) / 2, zt.top + (zt.bottom - zt.top - hh) / 2, w, hh, nullptr, nullptr,
                              inst, nullptr);
     if (!g.hwnd) return 1;
+    chien_de_garde();
     const RECT zf = zone_de_travail(g.hwnd);
     const float d = dpi_fenetre((float)GetDpiForWindow(g.hwnd), zf);
     if (d != g.dpi) {   // écran de la fenêtre à une autre échelle que l'écran principal : taille refaite, recentrée
