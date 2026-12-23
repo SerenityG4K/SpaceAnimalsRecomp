@@ -16,6 +16,7 @@
 #include "menu_ui.h"
 #include "settings.h"
 #include "ui_mods.h"
+#include "plugin/sar_ui.h"   // SAR_UI_BUTTON_* : les raccourcis des mods
 
 #include <algorithm>
 #include <atomic>
@@ -39,7 +40,7 @@ namespace {
 enum : unsigned {
     TV_RETOUR = 0x08, TV_TAB = 0x09, TV_ENTREE = 0x0D, TV_ECHAP = 0x1B, TV_ESPACE = 0x20, TV_PAGE_HAUT = 0x21,
     TV_PAGE_BAS = 0x22, TV_GAUCHE = 0x25, TV_HAUT = 0x26, TV_DROITE = 0x27, TV_BAS = 0x28, TV_INSER = 0x2D,
-    TV_SUPPR = 0x2E, TV_E = 0x45, TV_Q = 0x51, TV_F1 = 0x70, TV_F2 = 0x71,
+    TV_SUPPR = 0x2E, TV_E = 0x45, TV_F = 0x46, TV_Q = 0x51, TV_X = 0x58, TV_F1 = 0x70, TV_F2 = 0x71,
 };
 constexpr unsigned SC_INSER = 0xE052;   // scancode de la touche Inser
 
@@ -514,6 +515,7 @@ std::vector<Ev> g_evs;   // évènements de la fenêtre, en attente du fil qui p
 std::atomic<bool> g_ouvert{false};
 std::atomic<bool> g_relache{false};   // menu juste fermé : le jeu ne reçoit rien tant qu'un bouton reste appuyé
 std::atomic<uint32_t> g_pad{0};
+std::atomic<uint32_t> g_pris{0};   // entrées (bits Settings::P_*) qu'une notification à tenir prend au jeu
 std::atomic<int32_t> g_pad_lx{0}, g_pad_ly{0}, g_pad_ry{0};
 
 bool g_pret = false;
@@ -752,6 +754,14 @@ mods::Act act_mods(int a) {
     }
 }
 
+// les invites des raccourcis des mods à la dernière image : un clic dessus les active
+struct ZoneRaccourci {
+    ImVec2 a, b;
+    int g;
+    std::string id;
+};
+std::vector<ZoneRaccourci> g_zones_raccourcis;
+
 // ---------------------------------------------------------------- entrées
 void touche_menu(const Ev& e) {
     g_pad_dernier = false;
@@ -777,6 +787,8 @@ void touche_menu(const Ev& e) {
         mods::presser_notification();
         return;
     }
+    // le raccourci d'un mod (SAR_UI_HOME_SHORTCUT) : F pour le bouton Y, X pour X
+    if ((e.tv == TV_F || e.tv == TV_X) && !e.repetee && mods::raccourci(e.tv == TV_F ? SAR_UI_BUTTON_Y : SAR_UI_BUTTON_X)) return;
     switch (e.tv) {
     case TV_HAUT: agir(A_HAUT); break;
     case TV_BAS: agir(A_BAS); break;
@@ -826,6 +838,11 @@ void clic_menu(int bouton) {
         if (g_seule && !mods::modal()) fermer();
         return;
     }
+    for (const ZoneRaccourci& z : g_zones_raccourcis)
+        if (x >= z.a.x && x < z.b.x && y >= z.a.y && y < z.b.y) {
+            mods::activer_raccourci(z.g, z.id);
+            return;
+        }
     if (g_vue == V_MOD && mods::clic(x, y)) return;
     const Zone* z = zone_sous(x, y, Z_LIGNE);
     if (!z) return;
@@ -908,6 +925,10 @@ void manette_menu() {
         }
     }
     if ((nouveaux & bit(Settings::P_BACK)) && !(e & bit(Settings::P_START))) mods::presser_notification();
+    // le raccourci d'un mod : le bouton du haut (Y) ou de gauche (X) de la façade, quand il ne valide ni ne revient
+    for (const auto& [p, b] : {std::make_pair((int)Settings::P_NORD, (uint32_t)SAR_UI_BUTTON_Y),
+                               std::make_pair((int)Settings::P_OUEST, (uint32_t)SAR_UI_BUTTON_X)})
+        if ((nouveaux & bit(p)) && p != entree_valider() && p != entree_retour() && mods::raccourci(b)) return;
     if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
     else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
     else if (nouveaux & bit(Settings::P_EPAULE_G)) agir(A_ONGLET_G);
@@ -1176,11 +1197,26 @@ void dessiner_menu(ui::Ctx& c) {
             if (!page) v.push_back({kOnglets, T("i_onglet")});
             v.push_back({kRetour, T(page ? "i_retour" : "i_fermer"), echap});
         }
+        // les raccourcis des mods (SAR_UI_HOME_SHORTCUT) d'abord, à gauche de celles du runtime (sar_ui.h)
+        g_zones_raccourcis.clear();
+        const std::vector<mods::Raccourci> rs = g_attente ? std::vector<mods::Raccourci>() : mods::raccourcis();
+        for (size_t i = 0; i < rs.size(); i++) {
+            const uint32_t bt = rs[i].bouton;
+            Invite in{bt == SAR_UI_BUTTON_Y ? kNord : bt == SAR_UI_BUTTON_X ? kOuest : kSansSigne, rs[i].titre.c_str()};
+            in.eteinte = !rs[i].actif;
+            v.insert(v.begin() + (long)i, in);
+        }
         float ipx = 15 * s;
         const float place = pw - 2 * bord;
         while (ipx > 9 * s && invites(c, ImVec2(0, 0), v.data(), (int)v.size(), ipx, false) > place) ipx -= s;
         const float iw = invites(c, ImVec2(0, 0), v.data(), (int)v.size(), ipx, false), ih = ipx + 10 * s;
-        invites(c, ImVec2(b.x - bord - iw, y + (h_invites - ih) * 0.5f), v.data(), (int)v.size(), ipx, true);
+        const ImVec2 p0(b.x - bord - iw, y + (h_invites - ih) * 0.5f);
+        invites(c, p0, v.data(), (int)v.size(), ipx, true);
+        for (size_t i = 0; i < rs.size(); i++) {   // la place de chacun : ce qui le précède, puis lui
+            const float x0 = p0.x + (i ? invites(c, ImVec2(0, 0), v.data(), (int)i, ipx, false) + 22 * s : 0);
+            const float w = invites(c, ImVec2(0, 0), &v[i], 1, ipx, false);
+            g_zones_raccourcis.push_back({ImVec2(x0 - 6 * s, y), ImVec2(x0 + w + 6 * s, y + h_invites), rs[i].g, rs[i].id});
+        }
     }
 
     // ---- souris : la ligne sous le curseur est choisie quand il bouge (jamais pendant une attente)
@@ -1337,6 +1373,7 @@ namespace {
 std::atomic<bool> g_saisie_texte{false};   // mods::saisie(), relu à chaque image par a_dessiner
 }
 bool saisie_texte() { return g_saisie_texte.load(std::memory_order_relaxed); }
+uint32_t entrees_prises() { return g_pris.load(std::memory_order_relaxed); }
 
 bool a_dessiner() {
     if (!g_pret) init();
@@ -1385,6 +1422,10 @@ bool a_dessiner() {
     }
     // la fenêtre surgissante d'un mod, demandée menu fermé : le menu s'ouvre pour elle seule (le jeu n'a plus les entrées)
     const bool dessus = mods::a_dessiner();
+    {   // la notification d'un mod à répondre pendant la partie : ses boutons ne vont plus au jeu (input.cpp)
+        const int entree[5] = {0, Settings::P_NORD, Settings::P_OUEST, entree_valider(), entree_retour()};
+        g_pris.store(mods::tenir_notifications(!g_ouvert, g_pad.load(), entree), std::memory_order_relaxed);
+    }
     if (!g_ouvert && mods::surgissante_seule()) {
         ouvrir();
         g_seule = true;

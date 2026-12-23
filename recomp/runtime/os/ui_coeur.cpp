@@ -289,10 +289,21 @@ int ui_toast(void* ctx, const SarUiToast* t) {
     n.page = t->page ? t->page : "";
     n.activer = t->activate;
     n.user = t->user;
+    if (LU(t, SarUiToast, dismissed)) {   // à répondre pendant la partie
+        if (t->hold_button > SAR_UI_BUTTON_B || t->dismiss_button > SAR_UI_BUTTON_B) {
+            journal(g, "ui: toast '%s' refused: hold_button and dismiss_button are SAR_UI_BUTTON_*", n.id.c_str());
+            return 0;
+        }
+        n.tenir = t->hold_button;
+        n.ecarter = t->dismiss_button;
+        n.tenir_s = t->hold_seconds > 0 ? std::clamp(t->hold_seconds, 0.3f, 5.0f) : 1.0f;
+        n.ecartee = t->dismissed;
+    }
     std::lock_guard<std::mutex> lk(g_mx);
     if (!n.id.empty())
         for (auto& e : g_notifs)
             if (e.g == g && e.id == n.id) {   // même id : remplacée sur place, le décompte repart
+                n.num = e.num;                // (la même carte : un appui tenu continue)
                 e = std::move(n);
                 return 1;
             }
@@ -301,9 +312,11 @@ int ui_toast(void* ctx, const SarUiToast* t) {
     if (du_greffon >= 4)   // une cinquième remplace la plus ancienne
         for (auto it = g_notifs.begin(); it != g_notifs.end(); ++it)
             if (it->g == g) {
+                ecarter_sous_verrou(*it);
                 g_notifs.erase(it);
                 break;
             }
+    n.num = ++g_seq;
     g_notifs.push_back(std::move(n));
     return 1;
 }
@@ -340,6 +353,8 @@ int ui_remove(void* ctx, uint32_t genre, const char* id_) {
     if (tout || genre == SAR_UI_WELCOME) n += (int)g_bienvenues.erase({g, id});
     if (tout || genre == SAR_UI_TOAST) {
         const size_t avant = g_notifs.size();
+        for (const NotifR& e : g_notifs)
+            if (e.g == g && e.id == id) ecarter_sous_verrou(e);
         g_notifs.erase(std::remove_if(g_notifs.begin(), g_notifs.end(), [&](const NotifR& e) { return e.g == g && e.id == id; }),
                        g_notifs.end());
         n += (int)(avant - g_notifs.size());
@@ -740,6 +755,31 @@ int ui_popup(void* ctx, const char* page_) {
     return 1;
 }
 
+// open_entry : l'entrée de la barre latérale à choisir quand la page (greffon, page) se construit (sous g_mx)
+std::map<std::pair<int, std::string>, std::string> g_entrees_voulues;
+
+int ui_open_entry(void* ctx, const char* page_, const char* entree_) {
+    const int g = greffon_de(ctx);
+    if (g < 0) return 0;
+    const std::string page = copie(page_, 127), entree = copie(entree_, 127);
+    std::lock_guard<std::mutex> lk(g_mx);
+    auto it = g_gr[g].pages.find(page);
+    if (it == g_gr[g].pages.end() || it->second.disposition != SAR_UI_LAYOUT_SIDEBAR_CONTENT) {
+        journal(g, "ui: open_entry('%s', '%s'): no such SIDEBAR_CONTENT page of the mod", page.c_str(), entree.c_str());
+        return 0;
+    }
+    bool trouvee = false;
+    for (const NavR& n : g_gr[g].navs)
+        if (n.page == page && n.id == entree && !(n.drapeaux & SAR_UI_HIDDEN)) trouvee = true;
+    if (!trouvee) {
+        journal(g, "ui: open_entry('%s', '%s'): no such shown entry of the page", page.c_str(), entree.c_str());
+        return 0;
+    }
+    g_entrees_voulues[{g, page}] = entree;
+    g_ouvertures.push_back({g, page});
+    return 1;
+}
+
 void remplir_table(int g) {
     Greffe& gr = g_gr[g];
     SarUiApi& a = gr.api;
@@ -784,6 +824,7 @@ void remplir_table(int g) {
     a.text = ui_text;
     a.format = ui_format;
     a.popup = ui_popup;
+    a.open_entry = ui_open_entry;
 }
 
 // ======================================================================== rappels sous garde
@@ -811,6 +852,9 @@ void effacer_inscriptions(int g) {   // sous g_mx
     g_ouvertures.erase(std::remove_if(g_ouvertures.begin(), g_ouvertures.end(), [g](const auto& o) { return o.first == g; }), g_ouvertures.end());
     g_surgissantes.erase(std::remove_if(g_surgissantes.begin(), g_surgissantes.end(), [g](const auto& o) { return o.first == g; }),
                          g_surgissantes.end());
+    for (auto it = g_entrees_voulues.begin(); it != g_entrees_voulues.end();)
+        if (it->first.first == g) it = g_entrees_voulues.erase(it);
+        else ++it;
 }
 
 void en_panne(int g, const char* quoi, const FauteGardee& f) {
@@ -1083,7 +1127,8 @@ void b_progress(const SarUiBuilder* b, const char* label, float part, const char
         d->valeur = tx(b, texte);
         d->part = part == part ? part : -1;   // NaN : la roue
         d->ton = ton;
-        if (d->valeur.empty() && d->part >= 0) d->valeur = std::to_string((int)std::lround(std::clamp(d->part, 0.0f, 1.0f) * 100)) + " %";
+        // NULL : le pour cent du runtime ; "" : aucun texte (la barre seule)
+        if (!texte && d->part >= 0) d->valeur = std::to_string((int)std::lround(std::clamp(d->part, 0.0f, 1.0f) * 100)) + " %";
     }
 }
 int b_ask(const SarUiBuilder* b, const char* id, const char* titre, const char* texte, const char* const* reponses, int n,
@@ -1118,9 +1163,37 @@ const char* b_trf(const SarUiBuilder* b, const char* cle, const char* repli, con
     c->textes.push_back(couper(remplacer(texte_de(c->g, cle, repli), noms, valeurs, n).c_str(), 1023));
     return c->textes.back().c_str();
 }
-// colonnes : les descripteurs suivent les uns sous les autres (la colonne du menu est étroite : comme sous 900 unités)
-void b_column(const SarUiBuilder*, const SarUiColumn*) {}
-void b_columns_end(const SarUiBuilder*) {}
+// colonnes : l'hôte les met côte à côte (à partir de 900 unités de large) ou l'une sous l'autre ; le fond compte parmi
+// les 8 toiles d'un build. Quatre au plus par groupe : la suite d'une cinquième reste dans la quatrième (sar_ui.h)
+void b_column(const SarUiBuilder* b, const SarUiColumn* col) {
+    SarUiColumn defaut{};
+    defaut.size = sizeof defaut;
+    if (!col) col = &defaut;
+    if (!LU(col, SarUiColumn, weight)) return;
+    Cons* c = cons(b);
+    int groupe = 0;
+    for (size_t i = c->out->size(); i-- > 0 && (*c->out)[i].g != D_FIN_COLONNES;) groupe += (*c->out)[i].g == D_COLONNE;
+    if (groupe >= 4) return;
+    SarUiDrawFn fond = LU(col, SarUiColumn, background) ? col->background : nullptr;
+    if (fond) {
+        if (c->toiles >= 8) {
+            if (c->toiles++ == 8) journal(c->g, "ui: a build gave over 8 canvases: the rest is left empty");
+            fond = nullptr;
+        } else {
+            c->toiles++;
+        }
+    }
+    const std::string id = "#colonne" + std::to_string(c->out->size());   // la toile du fond : son horloge (dt)
+    if (Desc* d = ajouter(b, D_COLONNE, id.c_str())) {
+        d->part = col->weight > 0 && col->weight == col->weight ? std::min(col->weight, 100.0f) : 1.0f;
+        d->style = LU(col, SarUiColumn, align) && col->align == SAR_UI_ALIGN_CENTER ? SAR_UI_ALIGN_CENTER : SAR_UI_ALIGN_START;
+        d->hauteur = LU(col, SarUiColumn, inset) && col->inset == col->inset ? std::clamp(col->inset, 0.0f, 120.0f) : 0.0f;
+        d->dessin = fond;
+        d->dessin_user = LU(col, SarUiColumn, user) ? col->user : nullptr;
+        d->drapeaux = LU(col, SarUiColumn, flags) ? col->flags : 0;
+    }
+}
+void b_columns_end(const SarUiBuilder* b) { ajouter(b, D_FIN_COLONNES); }
 
 // un build du greffon g : fn(b, user) → descripteurs (sans g_mx : le greffon peut inscrire pendant son build)
 void construire(int g, SarUiBuildFn fn, void* user, Etat& e, std::vector<Desc>& out) {
@@ -1204,6 +1277,35 @@ void deplacer_focus(Surface& s, int sens) {
     k = std::clamp(k + sens, 0, (int)f.size() - 1);
     s.etat.focus = s.descs[f[k]].id;
     s.etat.sous_focus = 0;
+}
+// Gauche ou droite entre des colonnes (SarUiBuilder.column) : le focus passe à la colonne voisine du même groupe qui a
+// quelque chose à choisir, au même rang si elle l'a, sinon à son dernier. false : pas de colonne de ce côté.
+bool changer_colonne(Surface& s, int sens) {
+    const int cur = index_focus(s);
+    if (cur < 0) return false;
+    std::map<int, std::vector<int>> cols;   // du groupe de cur : la colonne → ses descripteurs à choisir, dans l'ordre
+    int col = 0, la_col = 0;                // 0 : hors des colonnes
+    for (int i = 0; i < (int)s.descs.size(); i++) {
+        if (s.descs[i].g == D_FIN_COLONNES) {
+            if (la_col) break;              // le groupe de cur est fini
+            cols.clear();
+            col = 0;
+        } else if (s.descs[i].g == D_COLONNE) {
+            col++;
+        } else if (col && s.descs[i].focalisable()) {
+            cols[col].push_back(i);
+            if (i == cur) la_col = col;
+        }
+    }
+    if (!la_col) return false;
+    const std::vector<int>& ici = cols[la_col];
+    const size_t rang = (size_t)(std::find(ici.begin(), ici.end(), cur) - ici.begin());
+    auto it = cols.find(la_col);
+    if (sens > 0 ? ++it == cols.end() : it == cols.begin()) return false;
+    if (sens < 0) --it;
+    s.etat.focus = s.descs[it->second[std::min(rang, it->second.size() - 1)]].id;
+    s.etat.sous_focus = 0;
+    return true;
 }
 
 // une valeur changée par le joueur : rendue au prochain build par sa ligne
@@ -1503,6 +1605,7 @@ bool agir_surface(Surface& s, Act a) {
             if (d->g != D_BASCULE || (d->courant != 0) != (sens > 0)) valider(s, *d, sens);
         } else if (d && d->g == D_ELEMENT && !d->noms.empty()) {
             s.etat.sous_focus = std::clamp(s.etat.sous_focus + sens, 0, (int)d->noms.size());
+        } else if (changer_colonne(s, sens)) {
         } else if (nav && a == Act::GAUCHE) {
             s.etat.dans_nav = true;
         }
@@ -1541,6 +1644,51 @@ bool presser(size_t i) {
     }
     if (n.activer) sous_garde(n.g, "toast activate", [&] { n.activer(n.user); });
     return true;
+}
+
+bool presser_num(uint64_t num) {
+    NotifR n;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        auto it = std::find_if(g_notifs.begin(), g_notifs.end(), [num](const NotifR& e) { return e.num == num; });
+        if (it == g_notifs.end()) return false;
+        n = *it;
+        g_notifs.erase(it);
+        if (!n.page.empty()) g_ouvertures.push_back({n.g, n.page});
+    }
+    if (n.activer) sous_garde(n.g, "toast activate", [&] { n.activer(n.user); });
+    return true;
+}
+
+// ---- notifications écartées (dismissed)
+std::vector<NotifR> g_ecartees;   // sous g_mx
+void ecarter_sous_verrou(const NotifR& n) {
+    if (n.ecartee && n.g >= 0 && n.g < kMax && !g_gr[n.g].panne) g_ecartees.push_back(n);
+}
+bool ecarter_num(uint64_t num) {
+    std::lock_guard<std::mutex> lk(g_mx);
+    for (auto it = g_notifs.begin(); it != g_notifs.end(); ++it)
+        if (it->num == num) {
+            ecarter_sous_verrou(*it);
+            g_notifs.erase(it);
+            return true;
+        }
+    return false;
+}
+void ecartees_traiter() {
+    std::vector<NotifR> v;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        v.swap(g_ecartees);
+    }
+    for (const NotifR& n : v) {
+        bool panne;
+        {
+            std::lock_guard<std::mutex> lk(g_mx);
+            panne = g_gr[n.g].panne;
+        }
+        if (!panne) sous_garde(n.g, "toast dismissed", [&] { n.ecartee(n.user); });
+    }
 }
 
 // la question de la file en cours : (greffon, titre…) copiés ; faux s'il n'y en a pas
@@ -1590,6 +1738,11 @@ void rafraichir_greffon(Surface& s) {
                     if (n.page == s.page && !(n.drapeaux & SAR_UI_HIDDEN)) v.push_back(&n);
                 std::stable_sort(v.begin(), v.end(), [](const NavR* a, const NavR* b) { return a->ordre != b->ordre ? a->ordre < b->ordre : a->seq < b->seq; });
                 const NavR* choisie = nullptr;
+                // open_entry : l'entrée demandée, une fois, à la première construction de la page qui suit
+                if (auto w = g_entrees_voulues.find({s.g, s.page}); w != g_entrees_voulues.end()) {
+                    s.etat.nav = w->second;
+                    g_entrees_voulues.erase(w);
+                }
                 for (const NavR* n : v) {
                     s.nav_ids.push_back(n->id);
                     s.nav_labels.push_back(titre_de(s.g, n->label, n->label_cle));

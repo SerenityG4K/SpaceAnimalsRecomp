@@ -2090,6 +2090,9 @@ float hauteur_desc(const uic::Surface& s, const uic::Desc& d, float l) {
     }
     case uic::D_PROGRES: return 32;
     case uic::D_LISTE_VIDE: return 28;
+    // colonnes : l'une sous l'autre sur l'écran de démarrage, sans leur fond (une toile, que le launcher ne dessine pas)
+    case uic::D_COLONNE:
+    case uic::D_FIN_COLONNES: return 0;
     case uic::D_DOCUMENT: {
         float h = 0;
         for (const uic::Bloc& b : uic::blocs_de(uic::doc_de(s, d.id)))

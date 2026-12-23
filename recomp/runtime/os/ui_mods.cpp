@@ -55,6 +55,12 @@ std::vector<std::string> g_mods_ids;          // onglet Mods : mod de chaque lig
 struct Boite {
     float y0, y1;
     int desc;
+    float x0 = 0, x1 = 0;   // dans la largeur du contenu (0 à l) : toute, ou sa colonne
+    bool centre = false;    // sa colonne est SAR_UI_ALIGN_CENTER
+};
+struct BoiteColonne {       // une colonne : sa boîte entière (son fond), marge comprise
+    float x0, x1, y0, y1;
+    int desc;               // son D_COLONNE
 };
 struct Zone {
     ImVec2 a, b;
@@ -179,6 +185,8 @@ float hauteur(Ctx& c, const Surface& s, const Desc& d, float l) {
     }
     case D_ELEMENT: return (d.sous.empty() ? 44 : 58) * u;
     case D_BOUTON: return 48 * u;
+    case D_COLONNE:
+    case D_FIN_COLONNES: return 0;
     case D_DOCUMENT: {
         float h = 0;
         for (const Bloc& b : blocs_de(doc_de(s, d.id)))
@@ -188,6 +196,77 @@ float hauteur(Ctx& c, const Surface& s, const Desc& d, float l) {
     }
     default: return 40 * u;   // les lignes
     }
+}
+
+bool a_colonnes(const Surface& s) {
+    for (const Desc& d : s.descs)
+        if (d.g == D_COLONNE) return true;
+    return false;
+}
+
+// mise en page dans la largeur l : une boîte par descripteur (boites[i] est celle de s.descs[i]) et une par colonne ;
+// rend la hauteur totale. Des colonnes (SarUiBuilder.column jusqu'à columns_end ou la fin) côte à côte à partir de
+// 900 unités de large, leur largeur selon leur poids ; plus étroit, l'une sous l'autre, chacune de toute la largeur.
+// La marge (inset) entoure les descripteurs de la colonne ; la boîte de la colonne, marge comprise, est aussi haute
+// que la plus haute du groupe : son fond la couvre.
+float mise_en_page(Ctx& c, const Surface& s, float l, std::vector<Boite>& boites, std::vector<BoiteColonne>& cols) {
+    const float k = unite_k(c), ecart = 24 * k;
+    const bool cote = l >= 900 * k;
+    const int n = (int)s.descs.size();
+    boites.assign(n, Boite{0, 0, 0});
+    for (int i = 0; i < n; i++) boites[i].desc = i;
+    cols.clear();
+    float y = 0;
+    int i = 0;
+    while (i < n) {
+        const Desc& d = s.descs[i];
+        if (d.g != D_COLONNE) {   // hors colonnes : toute la largeur
+            const float h = hauteur(c, s, d, l);
+            boites[i].y0 = y, boites[i].y1 = y + h, boites[i].x0 = 0, boites[i].x1 = l;
+            y += h, i++;
+            continue;
+        }
+        // un groupe : les colonnes jusqu'à columns_end (ou la fin)
+        std::vector<int> debut;   // le D_COLONNE de chaque colonne
+        int j = i;
+        for (; j < n && s.descs[j].g != D_FIN_COLONNES; j++)
+            if (s.descs[j].g == D_COLONNE) debut.push_back(j);
+        const int fin = j;   // columns_end, ou n
+        float poids = 0;
+        for (int dc : debut) poids += s.descs[dc].part;
+        const float dispo = cote ? l - ecart * (debut.size() - 1) : l;
+        float x = 0, haut = 0;
+        const size_t premiere = cols.size();
+        for (size_t q = 0; q < debut.size(); q++) {
+            const Desc& col = s.descs[debut[q]];
+            const int a = debut[q] + 1, b = q + 1 < debut.size() ? debut[q + 1] : fin;
+            const float w = cote ? dispo * col.part / std::max(poids, 0.001f) : l;
+            const float m = std::min(col.hauteur * k, w * 0.25f), li = std::max(w - 2 * m, 40 * k);
+            const float y0 = cote ? y : y + haut;
+            float yy = y0 + m;
+            boites[debut[q]].y0 = boites[debut[q]].y1 = y0, boites[debut[q]].x0 = x, boites[debut[q]].x1 = x + w;
+            for (int e = a; e < b; e++) {
+                const float h = hauteur(c, s, s.descs[e], li);
+                boites[e].y0 = yy, boites[e].y1 = yy + h, boites[e].x0 = x + m, boites[e].x1 = x + m + li;
+                boites[e].centre = col.style == SAR_UI_ALIGN_CENTER;
+                yy += h;
+            }
+            const float hc = yy + m - y0;
+            cols.push_back({x, x + w, y0, y0 + hc, debut[q]});
+            if (cote) {
+                haut = std::max(haut, hc);
+                x += w + ecart;
+            } else {
+                haut += hc + (q + 1 < debut.size() ? ecart * 0.5f : 0);
+            }
+        }
+        if (cote)   // côte à côte : toutes aussi hautes que la plus haute
+            for (size_t q = premiere; q < cols.size(); q++) cols[q].y1 = cols[q].y0 + haut;
+        y += haut;
+        if (fin < n) boites[fin].y0 = boites[fin].y1 = y, boites[fin].x1 = l;
+        i = fin + 1;
+    }
+    return y;
 }
 
 ImU32 couleur_ton(uint32_t ton) {
@@ -345,15 +424,10 @@ void dessiner_toile(Ctx& c, Surface& s, const Desc& d, ImVec2 a, ImVec2 b) {
 // dessine les descripteurs de s dans [a, b] ; aide : la description de l'élément qui a le focus
 void dessiner_descs(Ctx& c, Surface& s, ImVec2 a, ImVec2 b, std::string* aide, bool focus_actif) {
     g_echelle = unite_k(c);
-    const float u = c.s, bord = 22 * u, l = b.x - a.x - 2 * bord, px = 18 * u;
+    const float u = c.s, bord = 22 * u, lc = b.x - a.x - 2 * bord, px = 18 * u;
     std::vector<Boite> boites;
-    float y = 0;
-    for (int i = 0; i < (int)s.descs.size(); i++) {
-        const float h = hauteur(c, s, s.descs[i], l);
-        boites.push_back({y, y + h, i});
-        y += h;
-    }
-    const float total = y, vue = b.y - a.y - 8 * u;
+    std::vector<BoiteColonne> cols;
+    const float total = mise_en_page(c, s, lc, boites, cols), vue = b.y - a.y - 8 * u;
     const int f = index_focus(s);
     if (f >= 0 && focus_actif && s.etat.focus != s.etat.focus_vu) {   // le focus devient visible quand il change
         s.etat.focus_vu = s.etat.focus;
@@ -365,49 +439,77 @@ void dessiner_descs(Ctx& c, Surface& s, ImVec2 a, ImVec2 b, std::string* aide, b
     const float y0 = a.y + 4 * u - s.etat.defil;
     c.d->PushClipRect(a, b, true);
     const float trait = std::max(1.0f, u);
+    for (const BoiteColonne& bc : cols) {   // le fond de chaque colonne, sous ses descripteurs
+        const ImVec2 p0(a.x + bord + bc.x0, y0 + bc.y0), p1(a.x + bord + bc.x1, y0 + bc.y1);
+        if (p1.y >= a.y && p0.y <= b.y) dessiner_toile(c, s, s.descs[bc.desc], p0, p1);
+    }
     for (const Boite& bx : boites) {
         const float ya = y0 + bx.y0, yb = y0 + bx.y1, ym = (ya + yb) * 0.5f;
         if (yb < a.y || ya > b.y) continue;
         Desc& d = s.descs[bx.desc];
+        if (d.g == D_COLONNE || d.g == D_FIN_COLONNES) continue;
         const bool foc = focus_actif && bx.desc == f;
         if (foc && aide) *aide = d.aide;
         const ImU32 texte_col = d.inerte ? kEteint : foc ? kBlanc : kTexte;
-        const float xl = a.x + bord, xr = b.x - bord;
-        if (d.focalisable()) g_zones.push_back({ImVec2(a.x, std::max(ya, a.y)), ImVec2(b.x, std::min(yb, b.y)), &s, bx.desc});
+        const float xl = a.x + bord + bx.x0, xr = a.x + bord + bx.x1, l = xr - xl;
+        // la ligne entière hors colonnes ; dans une colonne, sa largeur
+        const bool pleine = bx.x0 <= 0 && bx.x1 >= lc;
+        const float za = pleine ? a.x : xl - 8 * u, zb = pleine ? b.x : xr + 8 * u;
+        if (d.focalisable()) g_zones.push_back({ImVec2(za, std::max(ya, a.y)), ImVec2(zb, std::min(yb, b.y)), &s, bx.desc});
         if (foc && d.g != D_BOUTON && d.g != D_CARTE) {
-            c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(b.x - trait, yb), kFondLigne);
-            c.d->AddRectFilled(ImVec2(a.x + trait, ya), ImVec2(a.x + trait + 3 * u, yb), kVert);
+            c.d->AddRectFilled(ImVec2(za + trait, ya), ImVec2(zb - trait, yb), kFondLigne);
+            c.d->AddRectFilled(ImVec2(za + trait, ya), ImVec2(za + trait + 3 * u, yb), kVert);
         }
+        // SAR_UI_ALIGN_CENTER : le décalage qui centre une largeur w dans la colonne
+        auto centrer = [&](float w) { return bx.centre ? std::max(0.0f, (l - w) * 0.5f) : 0.0f; };
+        // un texte d'une ligne centré ; plus long, il revient à la ligne depuis la gauche
+        auto une_ligne = [&](ImFont* f_, float t, const std::string& s_) {
+            const float w = taille_de(f_, t, s_.c_str()).x;
+            return w <= l ? centrer(w) : 0.0f;
+        };
         switch (d.g) {
         case D_SECTION:
             texte_milieu(c, c.f.gras, 14 * u, xl, ya + 20 * u, kVert, d.label.c_str());
             c.d->AddLine(ImVec2(xl, ya + 31 * u), ImVec2(xr, ya + 31 * u), kTrait, trait);
             break;
-        case D_TITRE: paragraphe(c, c.f.titre, 22 * u, ImVec2(xl, ya + 6 * u), kBlanc, d.label.c_str(), l); break;
-        case D_TEXTE: paragraphe(c, c.f.texte, 16 * u, ImVec2(xl, ya + 4 * u), couleur_ton(d.ton), d.label.c_str(), l); break;
+        case D_TITRE: {
+            const float dx = une_ligne(c.f.titre, 22 * u, d.label);
+            paragraphe(c, c.f.titre, 22 * u, ImVec2(xl + dx, ya + 6 * u), kBlanc, d.label.c_str(), l - dx);
+            break;
+        }
+        case D_TEXTE: {
+            const float dx = une_ligne(c.f.texte, 16 * u, d.label);
+            paragraphe(c, c.f.texte, 16 * u, ImVec2(xl + dx, ya + 4 * u), couleur_ton(d.ton), d.label.c_str(), l - dx);
+            break;
+        }
         case D_OCCUPE:
             roue(c, ImVec2(xl + 9 * u, ym), 8 * u);
             texte_milieu(c, c.f.texte, 16 * u, xl + 26 * u, ym, kTexte, d.label.c_str());
             break;
         case D_LISTE_VIDE: texte_milieu(c, c.f.texte, 16 * u, xl, ym, kGris, d.label.c_str()); break;
         case D_IMAGE: {
-            const float w = d.part > 0 ? std::min(l, d.part * unite_k(c)) : l;
+            const float w = d.part > 0 ? std::min(l, d.part * unite_k(c)) : l, dx = centrer(w);
             if (const uint64_t id = texture_de(s.g, d.texture) ? textures::id(d.texture) : 0)
-                c.d->AddImage(ImTextureRef((ImTextureID)id), ImVec2(xl, ya), ImVec2(xl + w, yb));
+                c.d->AddImage(ImTextureRef((ImTextureID)id), ImVec2(xl + dx, ya), ImVec2(xl + dx + w, yb));
             break;
         }
         case D_TOILE: {
-            const float w = d.part > 0 ? std::min(l, d.part * unite_k(c)) : l;
-            dessiner_toile(c, s, d, ImVec2(xl, ya), ImVec2(xl + w, yb));
+            const float w = d.part > 0 ? std::min(l, d.part * unite_k(c)) : l, dx = centrer(w);
+            dessiner_toile(c, s, d, ImVec2(xl + dx, ya), ImVec2(xl + dx + w, yb));
             break;
         }
         case D_ESPACE: break;
         case D_PROGRES: {
             texte_milieu(c, c.f.texte, 16 * u, xl, ym, kTexte, d.label.c_str());
-            const float x1 = xr - 70 * u, x0 = x1 - 220 * u, ep = 4 * u;
+            // le texte à droite a sa place (au moins celle de « 100 % »), la barre ce qui reste jusqu'au libellé, 220
+            // points au plus : un long texte n'est plus dessiné sur la barre
+            const float tw = d.valeur.empty() ? 0 : taille_de(c.f.gras, 15 * u, d.valeur.c_str()).x;
+            const float lw = d.label.empty() ? 0 : taille_de(c.f.texte, 16 * u, d.label.c_str()).x + 16 * u;
+            const float x1 = xr - std::max(70 * u, tw + 14 * u), ep = 4 * u;
+            const float x0 = std::max(x1 - 220 * u, xl + lw);
             if (d.part < 0) {
                 roue(c, ImVec2(x1 - 10 * u, ym), 8 * u);
-            } else {
+            } else if (x1 - x0 >= 24 * u) {   // (plus de place pour la barre : le libellé et le texte seuls)
                 c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x1, ym + ep), alpha(kVertFonce, 0.45f), ep);
                 c.d->AddRectFilled(ImVec2(x0, ym - ep), ImVec2(x0 + (x1 - x0) * std::clamp(d.part, 0.0f, 1.0f), ym + ep),
                                    d.ton ? couleur_ton(d.ton) : kVert, ep);
@@ -426,8 +528,8 @@ void dessiner_descs(Ctx& c, Surface& s, ImVec2 a, ImVec2 b, std::string* aide, b
             break;
         }
         case D_BOUTON: {
-            const float bw = std::min(l, taille_de(c.f.gras, px, d.label.c_str()).x + 48 * u);
-            const ImVec2 p0(xl, ya + 6 * u), p1(xl + bw, yb - 6 * u);
+            const float bw = std::min(l, taille_de(c.f.gras, px, d.label.c_str()).x + 48 * u), dx = centrer(bw);
+            const ImVec2 p0(xl + dx, ya + 6 * u), p1(xl + dx + bw, yb - 6 * u);
             const ImU32 fond = d.style == SAR_UI_BUTTON_PRIMARY ? kVertFonce : d.style == SAR_UI_BUTTON_DANGER ? rvb(0x7A1F1F) : rvb(0x0C1F14);
             c.d->AddRectFilled(p0, p1, d.inerte ? alpha(fond, 0.4f) : fond, 5 * u);
             c.d->AddRect(p0, p1, foc ? kVert : kTrait, 5 * u, 0, foc ? 2 * trait : trait);
@@ -681,13 +783,52 @@ struct ZoneNotif {
     size_t i;
 };
 std::vector<ZoneNotif> g_zones_notifs;
+
+// la notification à répondre pendant la partie qui a les boutons (la plus récente avec hold_button ou dismiss_button,
+// menu fermé) : tenir_notifications la suit à chaque image, le dessin montre ses boutons et l'anneau
+struct Tenue {
+    uint64_t num = 0;               // NotifR.num ; 0 : aucune
+    float part = 0;                 // l'anneau, 0 à 1
+    bool arme_t = false, arme_e = false;   // le bouton a été relâché depuis que la carte est là
+};
+Tenue g_tenue;
+Signe signe_bouton(uint32_t b) {   // SAR_UI_BUTTON_* → le signe des invites
+    return b == SAR_UI_BUTTON_A ? kValider : b == SAR_UI_BUTTON_B ? kRetour : b == SAR_UI_BUTTON_Y ? kNord : kOuest;
+}
+// la ligne des boutons d'une carte à tenir : « (A) Maintenir pour accepter   (B) Ignorer », l'anneau autour du premier
+void dessiner_tenue(Ctx& c, const NotifR& n, float x, float yc) {
+    const float u = c.s, px = 13 * u, hh = px + 10 * u;
+    Ctx cp = c;
+    cp.pad = true;   // (seule la manette répond pendant la partie)
+    auto bouton = [&](uint32_t b, const char* mot, bool anneau) {
+        const Invite in{signe_bouton(b), mot};
+        const float w = signe(cp, px, ImVec2(x, yc - hh * 0.5f), in, true);
+        if (anneau) {
+            const ImVec2 m(x + w * 0.5f, yc);
+            const float r = hh * 0.5f + 3 * u;
+            c.d->AddCircle(m, r, alpha(kVertFonce, 0.6f), 40, 2 * u);
+            if (g_tenue.part > 0) {
+                const float a0 = -1.5707963f;
+                c.d->PathArcTo(m, r, a0, a0 + 6.2831853f * std::min(1.0f, g_tenue.part), 40);
+                c.d->PathStroke(kVert, 0, 3 * u);
+            }
+            x += 4 * u;
+        }
+        x += w + 7 * u;
+        texte_milieu(c, c.f.texte, px, x, yc, kTexte, mot);
+        x += taille_de(c.f.texte, px, mot).x + 18 * u;
+    };
+    if (n.tenir) bouton(n.tenir, T("Hold to accept", "Maintenir pour accepter"), true);
+    if (n.ecarter) bouton(n.ecarter, T("Dismiss", "Ignorer"), false);
+}
+
 void dessiner_notifications(Ctx& c) {
     std::vector<NotifR> v;
     {
         std::lock_guard<std::mutex> lk(g_mx);
         const auto t = Horloge::now();
         for (auto it = g_notifs.begin(); it != g_notifs.end();)
-            if (!notification_vivante(*it, t)) it = g_notifs.erase(it);
+            if (!notification_vivante(*it, t)) ecarter_sous_verrou(*it), it = g_notifs.erase(it);
             else ++it;
         v.assign(g_notifs.begin(), g_notifs.end());
     }
@@ -697,13 +838,15 @@ void dessiner_notifications(Ctx& c) {
     for (size_t i = v.size(); i-- > 0;) {   // la plus récente en haut
         const NotifR& n = v[i];
         const float ht = n.texte.empty() ? 0 : paragraphe(c, c.f.texte, 14 * u, ImVec2(0, 0), 0, n.texte.c_str(), l, false) + 4 * u;
-        const float h = 34 * u + ht + 8 * u;
+        const bool tenue = g_tenue.num && g_tenue.num == n.num;   // elle a les boutons : leur ligne sous le texte
+        const float h = 34 * u + ht + 8 * u + (tenue ? 32 * u : 0);
         const ImVec2 a(c.w - m - w, y), b(c.w - m, y + h);
         c.d->AddRectFilled(a, b, rvb(0x030604, 225), 6 * u);
         c.d->AddRectFilled(a, ImVec2(a.x + 4 * u, b.y), n.ton ? couleur_ton(n.ton) : kVert, 2 * u);
         texte_milieu(c, c.f.gras, 16 * u, a.x + 16 * u, a.y + 18 * u, kBlanc, n.titre.c_str());
         if (!n.texte.empty()) paragraphe(c, c.f.texte, 14 * u, ImVec2(a.x + 16 * u, a.y + 32 * u), kTexte, n.texte.c_str(), l);
-        if (!n.page.empty() || n.activer) texte_milieu_droite(c, c.f.texte, 12 * u, b.x - 10 * u, a.y + 18 * u, kGris, "F2");
+        if (tenue) dessiner_tenue(c, n, a.x + 16 * u, b.y - 20 * u);
+        else if (!n.page.empty() || n.activer) texte_milieu_droite(c, c.f.texte, 12 * u, b.x - 10 * u, a.y + 18 * u, kGris, "F2");
         g_zones_notifs.push_back({a, b, i});
         y += h + 8 * u;
         if (y > c.h * 0.6f) break;
@@ -712,6 +855,7 @@ void dessiner_notifications(Ctx& c) {
 
 // ---- demandes des greffons (open, popup) traitées sur le fil qui présente
 void traiter_demandes() {
+    ecartees_traiter();   // les rappels dismissed des notifications parties
     std::vector<std::pair<int, std::string>> ouv, surg;
     std::vector<int> pannes;
     int onglet = -2;   // la place de l'onglet ouvert parmi ceux montrés : -1 s'il n'y est plus
@@ -987,9 +1131,12 @@ void dessiner_dessus(Ctx& c, bool menu_ouvert) {
         rafraichir(s);
         const float u = c.s;
         const bool tiroir = s.present == SAR_UI_PRESENT_DRAWER;
-        const float w = tiroir ? std::min(c.w * 0.45f, 507 * u) : std::min(c.w - 40 * u, 480 * u);
-        float hc = 0;
-        for (const Desc& d : s.descs) hc += hauteur(c, s, d, w - 44 * u);
+        // une fenêtre dont la page a des colonnes : 1280 unités de large, autant que l'image le permet (sar_ui.h)
+        const float w = tiroir ? std::min(c.w * 0.45f, 507 * u)
+                               : std::min(c.w - 40 * u, a_colonnes(s) ? 1280 * unite_k(c) : 480 * u);
+        std::vector<Boite> bt;
+        std::vector<BoiteColonne> bc;
+        const float hc = mise_en_page(c, s, w - 44 * u, bt, bc);
         const float hmax = tiroir ? c.h : c.h * 0.85f, hh = 56 * u, hi = 44 * u, haide = 0;
         const float h = tiroir ? c.h : std::min(hmax, hh + hc + 16 * u + hi + haide);
         const ImVec2 a(tiroir ? c.w - w : (c.w - w) * 0.5f, tiroir ? 0 : (c.h - h) * 0.5f), b(a.x + w, a.y + h);
@@ -1035,6 +1182,120 @@ bool clic_notification(float x, float y) {
     for (const ZoneNotif& z : g_zones_notifs)
         if (x >= z.a.x && x < z.b.x && y >= z.a.y && y < z.b.y) return presser(z.i), true;
     return false;
+}
+
+// ---- notifications à répondre pendant la partie (hold_button, dismiss_button : sar_ui.h)
+uint32_t tenir_notifications(bool actif, uint32_t pad, const int entree[5]) {
+    static Horloge::time_point avant{};
+    static uint32_t garder = 0;   // entrées qui ont pressé ou écarté : gardées au jeu jusqu'à leur relâchement
+    const auto t = Horloge::now();
+    const float dt = avant == Horloge::time_point{} ? 0.0f : std::min(0.1f, std::chrono::duration<float>(t - avant).count());
+    avant = t;
+    garder &= pad;
+    uint32_t pris = garder;
+    NotifR n;
+    if (actif) {
+        std::lock_guard<std::mutex> lk(g_mx);
+        for (size_t i = g_notifs.size(); i-- > 0;)   // la plus récente a les boutons
+            if (g_notifs[i].tenir || g_notifs[i].ecarter) {
+                n = g_notifs[i];
+                break;
+            }
+    }
+    if (!n.num) {
+        g_tenue = Tenue();
+        return pris;
+    }
+    if (g_tenue.num != n.num) {   // une autre carte : rien n'est tenu tant que ses boutons n'ont pas été relâchés
+        g_tenue = Tenue();
+        g_tenue.num = n.num;
+    }
+    auto bit_de = [&](uint32_t b) -> uint32_t {
+        return b >= SAR_UI_BUTTON_Y && b <= SAR_UI_BUTTON_B && entree[b] > 0 && entree[b] < 32 ? 1u << entree[b] : 0;
+    };
+    const uint32_t bt = bit_de(n.tenir), be = bit_de(n.ecarter) & ~bt;
+    pris |= bt | be;
+    if (!(pad & bt)) g_tenue.arme_t = true;
+    if (!(pad & be)) g_tenue.arme_e = true;
+    if (be && g_tenue.arme_e && (pad & be)) {   // écartée tout de suite
+        garder |= be;
+        g_tenue = Tenue();
+        ecarter_num(n.num);
+        return pris;
+    }
+    if (bt && g_tenue.arme_t && (pad & bt)) g_tenue.part += dt / n.tenir_s;
+    else g_tenue.part = std::max(0.0f, g_tenue.part - dt / 0.25f);   // relâchée trop tôt : l'anneau se vide vite
+    if (g_tenue.part >= 1) {   // pleine : pressée (page, puis activate)
+        garder |= bt;
+        g_tenue = Tenue();
+        presser_num(n.num);
+    }
+    return pris;
+}
+
+// ---- raccourcis : les éléments SHORTCUT de l'accueil du launcher, dans la barre des invites du menu (sar_ui.h)
+std::vector<Raccourci> raccourcis() {
+    if (modal() || g_saisie) return {};
+    std::vector<AccueilR> v;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        for (auto& [k, e] : g_accueil)
+            if (e.genre == SAR_UI_HOME_SHORTCUT && !(e.drapeaux & SAR_UI_HIDDEN) && plugin_actif(e.g) && !g_gr[e.g].panne)
+                v.push_back(e);
+    }
+    std::stable_sort(v.begin(), v.end(), [](const AccueilR& a, const AccueilR& b) {   // l'ordre de l'accueil
+        return a.ordre != b.ordre ? a.ordre < b.ordre : a.seq < b.seq;
+    });
+    std::vector<Raccourci> r;
+    bool pris_y = false, pris_x = false;
+    for (const AccueilR& e : v) {
+        Raccourci q;
+        q.g = e.g;
+        q.id = e.id;
+        q.titre = titre_de(e.g, e.titre, e.titre_cle);
+        if (e.badge > 99) q.titre += " (99+)";
+        else if (e.badge > 0) q.titre += " (" + std::to_string(e.badge) + ")";
+        else if (e.badge < 0) q.titre += " \xE2\x80\xA2";   // le point
+        q.actif = !(e.drapeaux & SAR_UI_DISABLED);
+        bool* pris = e.bouton == SAR_UI_BUTTON_Y ? &pris_y : e.bouton == SAR_UI_BUTTON_X ? &pris_x : nullptr;
+        if (pris) {   // le premier dans l'ordre a le bouton ; les autres, le clic seulement
+            q.bouton = *pris ? SAR_UI_BUTTON_NONE : e.bouton;
+            *pris = true;
+        }
+        r.push_back(std::move(q));
+    }
+    return r;
+}
+bool raccourci(uint32_t bouton) {
+    if (bouton == SAR_UI_BUTTON_NONE) return false;
+    for (const Raccourci& r : raccourcis())
+        if (r.bouton == bouton) return activer_raccourci(r.g, r.id);
+    return false;
+}
+bool activer_raccourci(int g, const std::string& id) {
+    if (modal() || g_saisie) return false;
+    AccueilR e;
+    uint32_t present = SAR_UI_PRESENT_PAGE;
+    bool page = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        const auto it = g_accueil.find({g, id});
+        if (it == g_accueil.end() || it->second.genre != SAR_UI_HOME_SHORTCUT) return false;
+        e = it->second;
+        if (!e.page.empty() && e.page.compare(0, 5, "core:") != 0) {
+            const auto p = g_gr[g].pages.find(e.page);
+            if (p != g_gr[g].pages.end()) page = true, present = p->second.present;
+        }
+    }
+    if (e.drapeaux & SAR_UI_DISABLED) return true;
+    if (e.page == "core:mods") ouvrir_onglet(-1);
+    if (page) {   // par-dessus le menu : un tiroir à droite ; une page qui n'est pas un tiroir, en fenêtre surgissante
+        g_surg = std::make_unique<Surface>(surface_page(g, e.page));
+        g_surg->present = present == SAR_UI_PRESENT_DRAWER ? SAR_UI_PRESENT_DRAWER : SAR_UI_PRESENT_POPUP;
+        g_surg_seule = false;
+    }
+    if (e.activer) sous_garde(g, "shortcut activate", [&] { e.activer(e.user); });
+    return true;
 }
 
 }  // namespace mods

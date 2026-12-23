@@ -182,7 +182,12 @@ In the game (`runtime/os/ui_mods.cpp`), the in-game menu (F1) is the overlay:
   callbacks. The row's help is the mod's folder.
 - **Pages.** `CONTENT` and `SIDEBAR_CONTENT` (the sidebar at the left, `start_entry` honoured); `open` pushes a page
   over the tab's, Back returns. `DRAWER` and `POPUP` pages show in a frame over the menu; `popup` (or `open` while the
-  menu is closed) opens the menu for that frame alone, and the game waits for no input while it shows.
+  menu is closed) opens the menu for that frame alone, and the game waits for no input while it shows. `open_entry`
+  opens a `SIDEBAR_CONTENT` page on one of its entries.
+- **Columns.** `column` / `columns_end`: side by side, by weight, where the content is at least 900 units wide (a
+  popup whose page has columns is wider for that), else one under another. Left and Right go to the column beside.
+- **Shortcuts.** `SHORTCUT` home items show in the menu's bottom bar, before its own hints, with their badge as a
+  count: Y and X on a controller, F and X on a keyboard, or a click, while nothing is open over the menu.
 - **Rows.** toggle, choice, range, text (`SAR_INPUT_PASSWORD`, `DIGITS`, `CODE`, `NAME`, `min_chars`/`max_chars`), action,
   button (normal, primary, danger), card, list items with badge, tone, subtitle and up to 4 actions (Left/Right
   select one), progress (a bar, or the spinner with NaN), busy, text, heading, section, spacer, documents (Markdown:
@@ -194,7 +199,9 @@ In the game (`runtime/os/ui_mods.cpp`), the in-game menu (F1) is the overlay:
   it has `SAR_UI_ASK_SHOW_NOW` (`SarUiAsk.flags`): the menu then opens for it alone, as for a popup, and closes once
   it is answered (a first-run prompt).
 - **Toasts.** At the top right over anything, menu open or not; F2 (the View button) presses the newest one that has a
-  `page` or `activate`.
+  `page` or `activate`. With `hold_button` or `dismiss_button`, a toast is answered during play: those buttons are kept
+  from the game while its card shows, a ring fills while the first is held, and `dismissed` tells the plugin when the
+  toast went without being pressed.
 - **Text.** A text row being edited shows an on-screen keyboard at the bottom of the picture, its keys after the
   row's flags (digits; capitals and digits for `CODE`; letters, digits, `_` and `-` for `NAME`; else letters,
   digits, Shift and a page of signs), with the row's rule and a count. A controller's directions choose a key and the
@@ -250,8 +257,7 @@ builder and the keyboard are the game's, `runtime/os/ui_coeur.cpp`):
   modal card as in the game.
 - **Not drawn there.** Tabs (the in-game menu's), canvases (their box stays empty), `NAMED` icons.
 
-In the game, home items and welcome steps are kept and not shown. Not drawn yet: `NAMED` icons, columns (their
-descriptors follow one under the other).
+In the game, the other home items and welcome steps are kept and not shown. Not drawn yet: `NAMED` icons.
 
 `tools/plugin/probe_ui.c` registers one of everything and logs what comes back (build line at its top);
 `PROBE_UI_FAULT=build`, `canvas` or `answer` makes that callback read address 0, to try the guard.

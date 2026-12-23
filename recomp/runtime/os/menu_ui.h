@@ -124,11 +124,14 @@ inline void ombre(Ctx& c, ImVec2 a, ImVec2 b, float etendue, float force) {
 }
 
 // ---- les invites : les touches, ou les boutons d'une manette repérés par leur position (toute disposition) ----
-enum Signe { kHautBas, kGaucheDroite, kOnglets, kValider, kRetour, kTouche_ };
+// kNord, kOuest : les boutons du haut et de gauche de la façade (Y et X d'une manette Xbox ; F et X au clavier), ceux des
+// raccourcis des mods ; kSansSigne : le mot seul (un raccourci sans bouton, pour la souris)
+enum Signe { kHautBas, kGaucheDroite, kOnglets, kValider, kRetour, kTouche_, kNord, kOuest, kSansSigne };
 struct Invite {
     Signe g;
     const char* quoi;
     const char* touche = nullptr;   // kTouche_ : le nom d'une touche, montré au clavier comme à la manette
+    bool eteinte = false;           // le mot en gris (un raccourci SAR_UI_DISABLED)
 };
 /// Un signe en p (son coin haut gauche ; la ligne fait px + 10 points de haut) ; rend sa largeur. dessine faux : mesure
 inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
@@ -141,6 +144,7 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
         }
         return w;
     };
+    if (in.g == kSansSigne) return 0;
     if (in.g == kTouche_) return touche(p.x, in.touche);
     if (!c.pad) {
         switch (in.g) {
@@ -160,6 +164,8 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
             return w + 3 * s + touche(p.x + w + 3 * s, "E");
         }
         case kValider: return touche(p.x, in.touche ? in.touche : "Enter");
+        case kNord: return touche(p.x, "F");
+        case kOuest: return touche(p.x, "X");
         default: return touche(p.x, in.touche ? in.touche : "Esc");
         }
     }
@@ -186,7 +192,7 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
         c.d->AddRectFilled(m - ImVec2(lg, bras), m + ImVec2(lg, bras), v ? kEteint : kEncre, bras * 0.5f);
         c.d->AddRectFilled(m - ImVec2(bras, bras), m + ImVec2(bras, bras), kEncre);
     } else {   // les boutons de façade, quatre points : celui qui valide ou qui revient est plein
-        const int plein = in.g == kValider ? c.point_valider : c.point_retour;
+        const int plein = in.g == kValider ? c.point_valider : in.g == kNord ? 0 : in.g == kOuest ? 2 : c.point_retour;
         const ImVec2 en[4] = {m + ImVec2(0, -r * 0.5f), m + ImVec2(r * 0.5f, 0), m + ImVec2(-r * 0.5f, 0), m + ImVec2(0, r * 0.5f)};
         for (int i = 0; i < 4; i++) {
             if (i == plein) c.d->AddCircleFilled(en[i], r * 0.27f, kEncre);
@@ -199,9 +205,13 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
 inline float invites(Ctx& c, ImVec2 p, const Invite* liste, int n, float px, bool dessine) {
     const float s = c.s, hh = px + 10 * s, x0 = p.x;
     for (int i = 0; i < n; i++) {
-        if (dessine) texte_milieu(c, c.f.texte, px, p.x, p.y + hh * 0.5f, kTexte, liste[i].quoi);
-        p.x += taille_de(c.f.texte, px, liste[i].quoi).x + 7 * s;
-        p.x += signe(c, px, p, liste[i], dessine) + 22 * s;
+        if (dessine) texte_milieu(c, c.f.texte, px, p.x, p.y + hh * 0.5f, liste[i].eteinte ? kGris : kTexte, liste[i].quoi);
+        p.x += taille_de(c.f.texte, px, liste[i].quoi).x;
+        if (liste[i].g != kSansSigne) {
+            p.x += 7 * s;
+            p.x += signe(c, px, p, liste[i], dessine);
+        }
+        p.x += 22 * s;
     }
     return n ? p.x - x0 - 22 * s : 0;
 }

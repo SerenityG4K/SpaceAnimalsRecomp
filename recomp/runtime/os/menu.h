@@ -44,6 +44,9 @@ void manette(uint32_t entrees, int32_t lx, int32_t ly, int32_t ry);   // ry : st
 // Le jeu ne doit recevoir aucune entrée : menu ouvert, ou juste fermé et un bouton de la fermeture encore appuyé
 // (`neutre` : aucun bouton du jeu appuyé à cette lecture, ce qui lève l'attente).
 bool masquer(bool neutre);
+// Menu fermé, les entrées (bits Settings::P_*) que la notification d'un mod à répondre pendant la partie prend au jeu
+// (SarUiToast.hold_button, dismiss_button) : le jeu ne voit pas les boutons de la Switch qui leur sont donnés.
+uint32_t entrees_prises();
 
 // ---- présentation (menu_vk.cpp, fil qui présente) ----
 // Une fois par image présentée : entrées traitées ; vrai s'il y a quelque chose à dessiner (menu ouvert, compteur

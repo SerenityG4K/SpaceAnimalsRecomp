@@ -75,6 +75,11 @@ struct NotifR {
     void* user = nullptr;
     bool montree = false;
     Horloge::time_point debut{};
+    // à répondre pendant la partie (sar_ui.h) : SAR_UI_BUTTON_* à tenir et à presser pour l'écarter
+    uint32_t tenir = 0, ecarter = 0;
+    float tenir_s = 1;
+    void (*ecartee)(void*) = nullptr;   // dismissed
+    uint64_t num = 0;   // la même carte (gardé quand le greffon la change par son id) : un appui tenu la suit
 };
 struct QuestionR {
     int g = -1;
@@ -109,6 +114,9 @@ struct Greffe {
 
 enum Genre {
     D_SECTION, D_TITRE, D_TEXTE, D_OCCUPE, D_ESPACE, D_IMAGE, D_TOILE, D_PROGRES, D_DOCUMENT, D_LISTE_VIDE,
+    // SarUiBuilder.column (part : poids, style : SAR_UI_ALIGN_*, hauteur : marge en unités, dessin : le fond,
+    // drapeaux : SAR_UI_COLUMN_*) et columns_end : sans hauteur, ils découpent la page en colonnes
+    D_COLONNE, D_FIN_COLONNES,
     // ceux qui prennent le focus
     D_BASCULE, D_CHOIX, D_PLAGE, D_SAISIE, D_ACTION, D_BOUTON, D_CARTE, D_ELEMENT,
 };
@@ -272,6 +280,12 @@ void saisie_debut(const Desc& d);
 // ---- notifications et questions de la file
 bool notification_vivante(NotifR& n, Horloge::time_point t);
 bool presser(size_t i);   // la notification numéro i de g_notifs : sa page (g_ouvertures), puis activate
+bool presser_num(uint64_t num);   // la même, par son numéro (NotifR.num)
+// notifications parties sans être pressées (dismissed) : mises de côté sous g_mx (ecarter_sous_verrou), leur rappel
+// appelé hors du verrou, sous garde, sur le fil de l'hôte (ecartees_traiter, chaque image)
+void ecarter_sous_verrou(const NotifR& n);
+bool ecarter_num(uint64_t num);   // dismiss_button : retirée, puis son rappel
+void ecartees_traiter();
 extern bool g_q_actif;
 extern int g_q_choix;
 bool question_file(QuestionR* q);

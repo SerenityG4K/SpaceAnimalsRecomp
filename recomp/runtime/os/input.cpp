@@ -689,6 +689,9 @@ HostPad host_poll_input() {
         const bool branchee = p.xinput;
         p = HostPad{};
         p.xinput = branchee;
+    } else if (const uint32_t pris = menu::entrees_prises()) {   // les boutons d'une notification d'un mod à tenir
+        for (int i = 0; i < Settings::PAD_NB; i++)
+            if (settings().pad[i] > 0 && settings().pad[i] < 32 && (pris >> settings().pad[i] & 1)) p.buttons &= ~kBoutons[i];
     }
     // diagnostic : RECOMP_AUTOPRESS=1 appuie sur A 100 ms toutes les 2 s (tests sans écran) ;
     // RECOMP_AUTOPRESS_UNTIL=s : seulement pendant les s premières secondes (écran titre), le jeu se

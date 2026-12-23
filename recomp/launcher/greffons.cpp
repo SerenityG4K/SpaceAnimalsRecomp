@@ -678,6 +678,7 @@ void fermer_page() {
 }
 
 void traiter_demandes() {
+    uic::ecartees_traiter();   // les rappels dismissed des notifications parties
     std::vector<std::pair<int, std::string>> ouv, surg;
     std::vector<int> pannes;
     {
@@ -826,7 +827,7 @@ std::vector<hos::uic::NotifR> notifications() {
     std::lock_guard<std::mutex> lk(uic::g_mx);
     const auto t = uic::Horloge::now();
     for (auto it = uic::g_notifs.begin(); it != uic::g_notifs.end();)
-        if (!uic::notification_vivante(*it, t)) it = uic::g_notifs.erase(it);
+        if (!uic::notification_vivante(*it, t)) uic::ecarter_sous_verrou(*it), it = uic::g_notifs.erase(it);
         else ++it;
     return std::vector<uic::NotifR>(uic::g_notifs.begin(), uic::g_notifs.end());
 }
