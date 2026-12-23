@@ -176,6 +176,13 @@ SpaceAnimalsRecomp under the NVIDIA RTX SDKs license (NVIDIA-DLSS-SDK-LICENSE.tx
 use it with this application, and you may not modify it, reverse engineer it or redistribute it on its own. No source
 code is available for it.
 This application uses NVIDIA DLSS. NVIDIA, GeForce RTX and DLSS are trademarks of NVIDIA Corporation.
+
+The optional DLSS 5 pass follows Longshot PRs #2503 and #2513 (GPL-3.0-or-later). Credit goes to HypeZ85 (Valerio85),
+TheDevil, PMWork and the Longshot contributors, and to the Bloodborne PC port and Dagherbou's OptiScaler DLSS-NR fork.
+The local FP16 forwarder is adapted from Longshot's forwarder and carries its source notice. The NVIDIA neural rendering
+models are supplied by the player and are not distributed with this project.
+https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/2503
+https://git.magicbean.dev/MagicBeanDev/Longshot/pulls/2513
 The NVIDIA driver loads it when DLSS is enabled in recomp.ini, on NVIDIA RTX cards only (recomp/runtime/os/dlss.cpp).
 
 

@@ -1,5 +1,6 @@
 // Réglages de l'exécutable (voir settings.h) : recomp.ini, variables RECOMP_*, ligne de commande.
 #include "settings.h"
+#include "dlss_modele.h"
 
 #include "hos.h"
 
@@ -116,6 +117,7 @@ const char* const kCleDlss = R"(
 ; dlss4_j (DLSS 4, modèle J : moins de traînées, plus de scintillement), dlss45 (DLSS 4.5, modèle M, plus fin, plus
 ; coûteux, pensé pour performance) ou dlss45_l (DLSS 4.5, modèle L, le plus net et le plus coûteux, pensé pour
 ; ultra_performance). Les modèles DLSS 4.5 sont lourds sur les RTX 20 et 30.
+; dlss5 ajoute le rendu neuronal au modèle M sous Windows avec une bibliothèque séparée.
 ; NVIDIA DLSS instead of the game's anti-aliasing: off, dlaa (native rendering), or, as experimental upscaling,
 ; quality (3D rendering at 67%), balanced (58%), performance (50%) or ultra_performance (33%): DLSS then enlarges the
 ; image and render_scale is not used. NVIDIA RTX cards only (see gpu), with nvngx_dlss.dll next to recomp_main.exe;
@@ -123,6 +125,7 @@ const char* const kCleDlss = R"(
 ; model J: less ghosting, more flickering), dlss45 (DLSS 4.5, model M, sharper, costlier, meant for performance) or
 ; dlss45_l (DLSS 4.5, model L, sharpest and costliest, meant for ultra_performance). The DLSS 4.5 models are heavy
 ; on RTX 20 and 30 cards.
+; dlss5 adds neural rendering to model M on Windows with a separate runtime.
 dlss = off
 dlss_model = dlss4
 )";
@@ -357,12 +360,8 @@ void apply(const std::string& key, const std::string& val, const char* src) {
                   src, v.c_str());
     } else if (k == "dlss_model") {
         const std::string m = lower(v);
-        if (m == "dlss4" || m == "4" || m == "k" || m == "dlss4_k") g_settings.dlss_modele = 1;
-        else if (m == "dlss45" || m == "dlss4.5" || m == "4.5" || m == "45" || m == "m" || m == "dlss45_m")
-            g_settings.dlss_modele = 2;
-        else if (m == "dlss4_j" || m == "j") g_settings.dlss_modele = 3;
-        else if (m == "dlss45_l" || m == "l") g_settings.dlss_modele = 4;
-        else HLOG("cfg", "%s: dlss_model = '%s' invalid (dlss4, dlss4_j, dlss45, dlss45_l): ignored", src, v.c_str());
+        if (const int modele = dlss::lire_modele(m)) g_settings.dlss_modele = modele;
+        else HLOG("cfg", "%s: dlss_model = '%s' invalid (dlss4, dlss4_j, dlss45, dlss45_l, dlss5): ignored", src, v.c_str());
     } else if (k == "fsr") {
         const char* const* modes = kModesFsr;
         const std::string m = lower(v);
@@ -794,9 +793,7 @@ void settings_init(int argc, char** argv) {
     if (s.dlss) {
         static const char* const modes[] = {"off", "DLAA", "Quality (67 %)", "Balanced (58 %)", "Performance (50 %)",
                                             "Ultra Performance (33 %)"};
-        HLOG("cfg", "DLSS requested: %s, %s", modes[s.dlss],
-             s.dlss_modele == 2 ? "DLSS 4.5 (model M)" : s.dlss_modele == 3 ? "DLSS 4 (model J)"
-                                : s.dlss_modele == 4 ? "DLSS 4.5 (model L)" : "DLSS 4 (model K)");
+        HLOG("cfg", "DLSS requested: %s, %s", modes[s.dlss], dlss::cle_modele(s.dlss_modele));
     }
     if (s.fsr) {
         static const char* const modes[] = {"off", "Native AA", "Quality (67 %)", "Balanced (59 %)", "Performance (50 %)",
