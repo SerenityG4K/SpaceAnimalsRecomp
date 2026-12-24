@@ -376,6 +376,8 @@ python link.py                                   # after modifying the runtime
 |---|---|
 | `RECOMP_RESOLUTION` | overrides `resolution` from `recomp.ini` (`720`, `1080`, `1440`, `2160`, `auto`) |
 | `RECOMP_REFRESH` | overrides `refresh_rate` from `recomp.ini` (Hz) |
+| `RECOMP_ASPECT` | overrides `aspect_ratio` from `recomp.ini` (`16:9`, `21:9`, `32:9`, a `w:h` ratio from 4:3 to 4:1, `auto`) |
+| `RECOMP_HUD_EDGES` | overrides `hud_edges` from `recomp.ini` (`true`, `false`) |
 | `RECOMP_NATIVE_RES` | overrides `native_resolution` from `recomp.ini` (`0`: rendering at 50% like the console) |
 | `RECOMP_CVARS="name=value;…"` | engine variables appended to `veclipse_build.cvar` |
 | `RECOMP_FRAMES_IN_FLIGHT` | frames waiting to be displayed before acquisition blocks (2 by default) |
@@ -4579,3 +4581,34 @@ Launcher › Settings › Audio output and F1 › Game › Audio output, at the 
   the user's 1.3.1).
 - Left: letters outside the ANSI code page (Cyrillic on a French Windows…) are lost wherever the runtime takes ANSI
   paths (`GetModuleFileNameA`, `fopen`).
+
+## Ultrawide, 21:9 and 32:9 (2026-12-24; not published)
+
+- Issue #2. Same approach as PR #52 (sKuhLight): announce a wider virtual screen and give the camera its format, so the
+  engine renders natively at that size. Without HDR, and on 1.3.2. Off by default (`aspect_ratio = 16:9`).
+- **Virtual screen** (`hle_gfx.cpp`, `wide_display`): height of the `resolution` setting, width of the format. "21:9" is a
+  trade name (3440 x 1440 is 43:18, 2560 x 1080 is 64:27): within 4% of the PC screen's format, the screen's is used.
+  `QueryDisplayBufferMaxResolution` only knows 16:9 sizes and the engine clamps to them component by component: in a wide
+  format it now fails (0xC72) and the engine keeps the screen's size.
+- **Camera** (`svc_fs.cpp`): `render.aspect_ratio_x` and `_y`. Without them the picture is stretched. The vertical field of
+  view does not change; the game sees wider.
+- **Interface**: its canvas (`render.ui_canvas_mode` 1) widens with the screen and most of it is laid out from the centre.
+  Whole screens placed as a 1280 x 720 panel at the top left (Tactical Advice, mission report) stayed on the left:
+  `decalage_panneau` (`nvn_exec.cpp`) recognizes the panel by its first rectangle and shifts it to the middle. Mode 3
+  (centered) was tried: it leaves fades and black bars at 16:9.
+- **Space background** of the title and cutscenes (`cin_space_planet`, `cin_space_backplate`): a card barely wider than
+  16:9. Stretched in width only (`etirement_fond`); enlarged both ways, the planet left the title screen in 32:9. The
+  black sky asks for a depth equal to the prepass's, which only covers the original width: it is drawn with "in front or
+  equal" and writes its depth.
+- **HUD at the edges** (`hud_edges`, F1 only, applied at once, off by default): `decalage_hud`. Nothing in the engine's data
+  says which edge an element belongs to, so its place says it: the top band goes left or right, and lower down only what
+  touches a side (boss gauge, off-screen enemy arrows, radar). Dialogue and messages stay in the middle; what follows an
+  object (reticle, wingman names) has its own transform and never moves. The health block's background, always drawn
+  first, opens the HUD; a menu's full-width veil closes it, otherwise the pause menu moved too.
+- Tried (Windows, RTX 4090; a scripted game, hidden window, then full screen at 3440 x 1440 with the F1 rows): 21:9 and 32:9 from the title to the second mission's opening
+  (loading screens, briefing, Corneria, its boss, cutscenes, report, map), HUD at its 16:9 place; HUD at the edges in
+  Corneria (21:9 to the boss, 32:9 the first minutes) and pause; 720p, 1440p and 2160p; DLSS, DLAA, FSR 3.1, neither;
+  `render_scale` 67; `auto`, a `w:h` ratio, 4:3 (stays 16:9) and an invalid value.
+- **Left**: Linux and AMD cards not tried; vehicles other than the Arwing, and multiplayer, not tried (their HUD may have
+  other signatures: it then stays at its 16:9 place). In the mission report, a dark part of the hangar shows to the right
+  of the panel. The main menus stay near the left edge, as the engine places them. `aspect_ratio` needs a restart.

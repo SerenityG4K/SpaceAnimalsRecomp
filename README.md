@@ -198,12 +198,12 @@ SpaceAnimalsRecomp so far.
 | 🔧 | NVIDIA DLSS | 70% | Experimental since 1.1.0, RTX cards only: DLAA or upscaling, DLSS 4 or 4.5 model |
 | 🔧 | AMD FSR | 70% | Experimental since 1.1.0, all cards: FSR 3.1, or FSR 4 on some Radeon cards (FSR 4 untested so far) |
 | 🔧 | 5.1 surround sound | 70% | Experimental: the game's own 5.1 mix, sent to Windows when the output device has 6 channels (asked for in #28). Launcher › Settings › Audio output, or F1 › Game |
+| 🔧 | Ultrawide (21:9, 32:9) | 70% | Experimental, off by default: the game renders natively in the wider format and sees wider (asked for in #2). Launcher › Graphics › Aspect ratio, or F1 › Graphics, where the HUD can also go to the screen edges |
 | 🔧 | Mod support | 60% | Experimental: native mods (plugins) installed from a zip on the launcher's MODS page, with their options in the launcher and F1. Only install mods you trust |
 | 🔧 | Online play | 50% | Through [SpaceAnimalsMP](https://github.com/InfinityMP/SpaceAnimalsMP), the community mod by the Infinity team (InfinityMP, not made by this project), installed and updated from the launcher's MODS page |
 | 🗺️ | Frame generation | 0% | Planned: generated frames between the ones the game draws, for a higher frame rate on screen |
 | 🗺️ | amiibo | 0% | Planned: the game's amiibo features |
 | 🗺️ | Several controllers at once | 0% | Planned |
-| 🗺️ | Ultrawide (21:9, 32:9) | 0% | Possibly feasible, not started (asked for in #2) |
 | 🗺️ | HDR | 0% | Planned: the game has HDR built in, it has to be turned on for PC screens (asked for in #30) |
 
 ✅ done · 🔧 in progress · 🗺️ roadmap

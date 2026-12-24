@@ -67,6 +67,12 @@ const Texte TEXTES[] = {
     {"res_auto", "Auto (écran)", "Auto (screen)"},
     {"res_aide", "Taille de l'image que le jeu dessine. Auto : celle de votre écran.",
      "Size of the picture the game draws. Auto: your screen's."},
+    {"format", "Format de l'image", "Aspect ratio"},
+    {"format_aide", "Plus large que 16:9, le jeu voit plus large ; son interface reste au centre. Expérimental.",
+     "Wider than 16:9, the game sees wider; its interface stays in the middle. Experimental."},
+    {"hud", "Affichage aux bords", "HUD at the edges"},
+    {"hud_aide", "Santé, score et radar aux bords d'une image plus large que 16:9, au lieu de leur place 16:9.",
+     "Health, score and radar at the edges of a picture wider than 16:9, instead of their 16:9 place."},
     {"hz", "Images par seconde", "Frames per second"},
     {"hz_aide", "Cadence du jeu. 90 à 165 ne sont pas encore stables.", "The game's frame rate. 90 to 165 are not stable yet."},
     {"cadence", "Cadence régulière", "Frame pacing"},
@@ -290,6 +296,7 @@ std::string pourcent(int v) {
 struct Choix {
     int plein_ecran = 1;   // 0 fenêtré, 1 plein écran sans bordure
     int resolution = 0;    // 0 auto, puis kResolutions
+    int format = 0;        // format de l'image : kFormats, puis auto (aspect_ratio)
     int hz = 0;            // kCadences
     int echelle = 0;       // kEchelles
     int dlss = 0;          // Settings::dlss
@@ -303,12 +310,14 @@ struct Choix {
     int langue = 0;        // 0 auto, puis kLanguages
     int fps = 0;           // compteur d'images
     int taille = 1;        // 0 petit, 1 moyen, 2 grand
+    int hud = 0;           // affichage de jeu aux bords (hud_edges)
     int cadence = 1;       // cadence régulière (frame_pacing)
     int brouillard = 1;    // brouillard volumétrique (volumetric_fog ; ligne montrée sous Linux, comme dans le launcher)
     int souris_vitesse = 100;   // mode souris : vitesse en % (mouse_speed)
     int son = 0;                // sortie audio : 0 auto, 1 stéréo, 2 5.1 (audio_channels)
 };
 constexpr int kResolutions[] = {0, 720, 1080, 1440, 2160};
+constexpr int kFormats[][2] = {{16, 9}, {21, 9}, {32, 9}, {0, 0}};   // 0:0 : auto, celui de l'écran
 constexpr int kCadences[] = {60, 90, 120, 144, 165};
 constexpr int kModelesDlss[] = {3, 1, 4, 2};   // settings().dlss_modele dans l'ordre de la ligne : J, K, L, M
 constexpr int kEchelles[] = {100, 85, 75, 67};
@@ -331,6 +340,12 @@ Choix choix_de(const Settings& s) {
     Choix c;
     c.plein_ecran = s.borderless;
     c.resolution = plus_proche(kResolutions, s.resolution);
+    if (!s.aspect_y) {
+        c.format = 3;
+    } else {   // un format écrit à la main (43:18) : le plus proche
+        const double r = (double)s.aspect_x / s.aspect_y;
+        c.format = r < 2.05 ? 0 : r < 2.9 ? 1 : 2;
+    }
     c.hz = plus_proche(kCadences, s.refresh_rate);
     c.echelle = plus_proche(kEchelles, s.render_scale);
     c.dlss = std::clamp(s.dlss, 0, 5);
@@ -348,6 +363,7 @@ Choix choix_de(const Settings& s) {
         if (s.language == kLanguages[i]) c.langue = i + 1;
     c.fps = s.show_fps;
     c.taille = std::clamp(s.menu_size, 1, 3) - 1;
+    c.hud = s.hud_edges;
     c.cadence = s.frame_pacing;
     c.brouillard = s.volumetric_fog;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
@@ -357,6 +373,8 @@ Choix choix_de(const Settings& s) {
 void vers(const Choix& c, Settings& s) {
     s.borderless = c.plein_ecran != 0;
     s.resolution = kResolutions[c.resolution];
+    s.aspect_x = kFormats[std::clamp(c.format, 0, 3)][0];
+    s.aspect_y = kFormats[std::clamp(c.format, 0, 3)][1];
     s.refresh_rate = kCadences[c.hz];
     s.render_scale = kEchelles[c.echelle];
     s.dlss = c.dlss;
@@ -369,6 +387,7 @@ void vers(const Choix& c, Settings& s) {
     s.language = c.langue >= 1 && c.langue <= kNbLanguages ? kLanguages[c.langue - 1] : "auto";
     s.show_fps = c.fps != 0;
     s.menu_size = c.taille + 1;
+    s.hud_edges = c.hud != 0;
     s.frame_pacing = c.cadence != 0;
     s.volumetric_fog = c.brouillard != 0;
     s.mouse_speed = c.souris_vitesse;
@@ -380,6 +399,10 @@ std::string tx_aff(int v) { return T(v ? "aff_plein" : "aff_fenetre"); }
 std::string tx_res(int v) {
     if (!v) return T("res_auto");
     return std::to_string(kResolutions[v]) + (kResolutions[v] == 2160 ? "p (4K)" : "p");
+}
+std::string tx_format(int v) {
+    if (v == 3) return T("res_auto");
+    return std::to_string(kFormats[v][0]) + ":" + std::to_string(kFormats[v][1]);
 }
 std::string tx_hz(int v) { return std::to_string(kCadences[v]); }
 std::string tx_echelle(int v) { return v ? pourcent(kEchelles[v]) : T("echelle_natif"); }
@@ -419,6 +442,7 @@ void ap_vib(int v) { settings_vivants().vibration = v; }
 void ap_volume(int v) { audio_out::set_volume(v); }
 void ap_fps(int v) { settings_vivants().show_fps = v != 0; }
 void ap_taille(int v) { settings_vivants().menu_size = v + 1; }
+void ap_hud(int v) { settings_vivants().hud_edges = v != 0; }         // lu à chaque dessin de l'interface (nvn_exec.cpp)
 void ap_cadence(int v) { settings_vivants().frame_pacing = v != 0; }   // lu à chaque image (nvn_gpu.cpp)
 void ap_souris(int v) { settings_vivants().mouse_speed = v; }           // lu à chaque état de la souris (hle_kbm.cpp)
 
@@ -454,6 +478,8 @@ void lignes_init() {
     };
     choix(V_GRAPHISMES, "aff", &Choix::plein_ecran, 1, tx_aff, false, "window_mode", ap_aff);
     choix(V_GRAPHISMES, "res", &Choix::resolution, 4, tx_res, true, "resolution");
+    choix(V_GRAPHISMES, "format", &Choix::format, 3, tx_format, true, "aspect_ratio");
+    choix(V_GRAPHISMES, "hud", &Choix::hud, 1, tx_oui_non, false, "hud_edges", ap_hud);
     choix(V_GRAPHISMES, "hz", &Choix::hz, 4, tx_hz, true, "refresh_rate");
     choix(V_GRAPHISMES, "cadence", &Choix::cadence, 1, tx_oui_non, false, "frame_pacing", ap_cadence);
     choix(V_GRAPHISMES, "echelle", &Choix::echelle, 3, tx_echelle, true, "render_scale");

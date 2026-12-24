@@ -273,6 +273,10 @@ void gfx_screen_size(int* w, int* h) {
     *w = (int)lround(GetSystemMetrics(SM_CXSCREEN) / k);
     *h = (int)lround(GetSystemMetrics(SM_CYSCREEN) / k);
 }
+void gfx_screen_pixels(int* w, int* h) {   // (le processus est compatible DPI : pixels réels)
+    *w = GetSystemMetrics(SM_CXSCREEN);
+    *h = GetSystemMetrics(SM_CYSCREEN);
+}
 
 void gfx_count_frame(uint64_t frame) {
     using namespace std::chrono;
@@ -837,6 +841,15 @@ void gfx_screen_size(int* w, int* h) {
     if (const char* e = getenv("RECOMP_DPI")) k = (float)atoi(e) / 96.0f;
     *w = (int)lround(m->w * m->pixel_density / k);
     *h = (int)lround(m->h * m->pixel_density / k);
+}
+
+void gfx_screen_pixels(int* w, int* h) {
+    gfx_screen_size(w, h);   // attend la vidéo de SDL ; 1920 × 1080 si elle manque
+    const SDL_DisplayID d = SDL_GetPrimaryDisplay();
+    const SDL_DisplayMode* m = d ? SDL_GetDesktopDisplayMode(d) : nullptr;
+    if (!m) return;
+    *w = (int)lround(m->w * m->pixel_density);
+    *h = (int)lround(m->h * m->pixel_density);
 }
 
 void gfx_count_frame(uint64_t frame) {

@@ -159,6 +159,25 @@ const char* const kCleAudio = R"(
 audio_channels = auto
 )";
 
+// Apparu après la 1.3.2 (format de l'image, hle_gfx.cpp gfx_virtual_display)
+const char* const kCleFormat = R"(
+; Format de l'image : 16:9 (celui de la console), 21:9, 32:9, ou auto (celui de l'écran). Plus large que 16:9, le jeu
+; dessine nativement à ce format et voit plus large ; ses menus et son affichage gardent leur taille. La hauteur
+; est celle de resolution. Expérimental.
+; Aspect ratio: 16:9 (the console's), 21:9, 32:9, or auto (the screen's). Wider than 16:9, the game renders natively in
+; that format and sees wider; its menus and HUD keep their size. The height is that of resolution. Experimental.
+aspect_ratio = 16:9
+)";
+
+// Apparu après la 1.3.2 (affichage de jeu aux bords, nvn_exec.cpp decalage_hud)
+const char* const kCleHud = R"(
+; Affichage de jeu aux bords : true ou false. À un format plus large que 16:9, la santé, le score et le radar vont aux
+; bords de l'image au lieu de rester à leur place 16:9. Réglable en jeu (F1, Graphismes). Sans effet en 16:9.
+; HUD at the screen edges: true or false. In a format wider than 16:9, the health, score and radar go to the edges of
+; the picture instead of staying at their 16:9 place. Can be changed in game (F1, Graphics). No effect in 16:9.
+hud_edges = false
+)";
+
 const char* const kCleSouris = R"(
 ; Souris et clavier : true ou false. La manette émulée devient une paire de Joy-Con 2 et la souris du PC le Joy-Con 2
 ; droit posé comme une souris : le jeu passe dans son mode souris (sensibilité réglable dans ses options). Le curseur
@@ -426,6 +445,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.fast_rendering = b;
         else HLOG("cfg", "%s: fast_rendering = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "hud_edges") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.hud_edges = b;
+        else HLOG("cfg", "%s: hud_edges = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "mouse_keyboard") {
         bool b;
         if (parse_bool(v, &b)) g_settings.mouse_keyboard = b;
@@ -506,6 +529,18 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) (k == "texture_release" ? g_settings.texture_release : g_settings.shaders_on_demand) = b;
         else HLOG("cfg", "%s: %s = '%s' invalid (true or false): ignored", src, k.c_str(), v.c_str());
+    } else if (k == "aspect_ratio") {
+        // 16:9, 21:9, 32:9, auto, ou tout « l:h » entre 4:3 et 4:1 (43:18 pour un écran 3440 × 1440 par exemple)
+        const std::string l = lower(v);
+        int x = 0, y = 0;
+        char reste = 0;
+        if (l == "auto") {
+            g_settings.aspect_x = g_settings.aspect_y = 0;
+        } else if (sscanf(l.c_str(), "%4d:%4d%c", &x, &y, &reste) == 2 && x > 0 && y > 0 && x * 3 >= y * 4 && x <= y * 4) {
+            g_settings.aspect_x = x, g_settings.aspect_y = y;
+        } else {
+            HLOG("cfg", "%s: aspect_ratio = '%s' invalid (16:9, 21:9, 32:9 or auto): ignored", src, v.c_str());
+        }
     } else if (k == "audio_channels") {
         const std::string m = lower(trim(v));
         long n = 0;
@@ -554,6 +589,8 @@ void load_file(const std::string& path, bool create) {
             fputs(kCleGpu, w);
             fputs(kCleSouris, w);
             fputs(kCleAudio, w);
+            fputs(kCleFormat, w);
+            fputs(kCleHud, w);
             fputs(kClePerf, w);   // (sections [performance] puis [menu] : après les réglages sans section)
             fputs(kCleMenu, w);
             fclose(w);
@@ -605,6 +642,8 @@ void load_file(const std::string& path, bool create) {
         if (!vues.count("gpu")) ajout += kCleGpu;
         if (!vues.count("mouse_keyboard")) ajout += kCleSouris;
         if (!vues.count("audio_channels")) ajout += kCleAudio;
+        if (!vues.count("aspect_ratio")) ajout += kCleFormat;
+        if (!vues.count("hud_edges")) ajout += kCleHud;
         if (!vues.count("staging_arena_mb")) ajout += kClePerf;
         if (!vues.count("show_fps")) ajout += kCleMenu;
         if (!ajout.empty()) {
@@ -749,6 +788,8 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_FSR_SHARPNESS")) apply("fsr_sharpness", e, "RECOMP_FSR_SHARPNESS");
     if (const char* e = getenv("RECOMP_GPU")) apply("gpu", e, "RECOMP_GPU");
     if (const char* e = getenv("RECOMP_MOUSE_KEYBOARD")) apply("mouse_keyboard", e, "RECOMP_MOUSE_KEYBOARD");
+    if (const char* e = getenv("RECOMP_ASPECT")) apply("aspect_ratio", e, "RECOMP_ASPECT");
+    if (const char* e = getenv("RECOMP_HUD_EDGES")) apply("hud_edges", e, "RECOMP_HUD_EDGES");
     if (const char* e = getenv("RECOMP_WINDOW")) apply("window_mode", e, "RECOMP_WINDOW");
     if (const char* e = getenv("RECOMP_LANGUAGE")) apply("language", e, "RECOMP_LANGUAGE");
     if (const char* e = getenv("RECOMP_VIBRATION")) apply("vibration", e, "RECOMP_VIBRATION");
@@ -805,6 +846,8 @@ void settings_init(int argc, char** argv) {
              s.fsr_version == 3 ? "FSR 3.1" : s.fsr_version == 4 ? "FSR 4" : "automatic", s.fsr_sharpness);
     }
     if (s.gpu != "auto") HLOG("cfg", "graphics card requested: '%s'", s.gpu.c_str());
+    if (!s.aspect_x) HLOG("cfg", "aspect ratio: the screen's (auto)");
+    else if (s.aspect_x * 9 != s.aspect_y * 16) HLOG("cfg", "aspect ratio: %d:%d", s.aspect_x, s.aspect_y);
     if (s.mouse_keyboard) {
         auto nom = [](int8_t b) { return b < 0 ? "none" : kNomsActions[b]; };
         HLOG("cfg", "mouse mode: Joy-Con 2 pair, mouse = right Joy-Con 2 mouse at %d %%; buttons left %s, right %s, "
