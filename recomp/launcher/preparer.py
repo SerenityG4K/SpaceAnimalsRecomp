@@ -1026,7 +1026,8 @@ def releve_shaders(a):
     except OSError:
         pass
     env = outils_env()
-    env.update({"RECOMP_SAVE_DIR": save, "RECOMP_WINDOW": "windowed", "RECOMP_VOLUME": "0", "RECOMP_WINDOW_HIDDEN": "1"})
+    env.update({"RECOMP_SAVE_DIR": save, "RECOMP_WINDOW": "windowed", "RECOMP_VOLUME": "0", "RECOMP_WINDOW_HIDDEN": "1",
+                "RECOMP_ASPECT": "16:9"})
     dire("@info jeu")
     p = subprocess.Popen([exe, "--log", journal], cwd=FULL, env=env, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)

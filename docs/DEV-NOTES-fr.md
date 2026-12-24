@@ -373,6 +373,8 @@ python link.py                                   # après modification du runtim
 |---|---|
 | `RECOMP_RESOLUTION` | remplace `resolution` de `recomp.ini` (`720`, `1080`, `1440`, `2160`, `auto`) |
 | `RECOMP_REFRESH` | remplace `refresh_rate` de `recomp.ini` (Hz) |
+| `RECOMP_ASPECT` | remplace `aspect_ratio` de `recomp.ini` (`16:9`, `21:9`, `32:9`, un rapport `l:h` de 4:3 à 4:1, `auto`) |
+| `RECOMP_HUD_EDGES` | remplace `hud_edges` de `recomp.ini` (`true`, `false`) |
 | `RECOMP_NATIVE_RES` | remplace `native_resolution` de `recomp.ini` (`0` : rendu à 50 % comme la console) |
 | `RECOMP_CVARS="nom=valeur;…"` | variables du moteur ajoutées à `veclipse_build.cvar` |
 | `RECOMP_FRAMES_IN_FLIGHT` | images en attente d'affichage avant blocage de l'acquisition (2 par défaut) |
@@ -4454,3 +4456,37 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   racine reste le 1.3.1 du joueur).
 - Reste : les lettres hors de la page de code ANSI (cyrillique sur un Windows français…) sont perdues partout où le
   runtime prend des chemins ANSI (`GetModuleFileNameA`, `fopen`).
+
+## Ultra-large, 21:9 et 32:9 (2026-12-24 ; non publié)
+
+- Issue n° 2. Même démarche que la PR n° 52 (sKuhLight) : annoncer un écran virtuel plus large et donner son format à la
+  caméra ; le moteur dessine alors nativement à cette taille. Sans le HDR, et sur la 1.3.2. Coupé par défaut
+  (`aspect_ratio = 16:9`).
+- **Écran virtuel** (`hle_gfx.cpp`, `wide_display`) : hauteur du réglage `resolution`, largeur du format. « 21:9 » est un nom
+  commercial (3440 x 1440 fait 43:18, 2560 x 1080 64:27) : à moins de 4 % du format de l'écran du PC, c'est le sien.
+  `QueryDisplayBufferMaxResolution` ne connaît que des tailles 16:9 et le moteur s'y ramène composante par composante : en
+  format large elle échoue maintenant (0xC72) et le moteur garde la taille de l'écran.
+- **Caméra** (`svc_fs.cpp`) : `render.aspect_ratio_x` et `_y`. Sans elles l'image est étirée. Le champ vertical ne change
+  pas ; le jeu voit plus large.
+- **Interface** : son canevas (`render.ui_canvas_mode` 1) s'élargit avec l'écran et presque tout s'y place depuis le centre.
+  Les écrans entiers posés comme un panneau de 1280 x 720 en haut à gauche (conseil tactique, rapport de mission)
+  restaient à gauche : `decalage_panneau` (`nvn_exec.cpp`) reconnaît le panneau à son premier rectangle et le décale au
+  milieu. Le mode 3 (centré) a été essayé : il laisse les fondus et les bandes noires en 16:9.
+- **Fond d'espace** du titre et des cinématiques (`cin_space_planet`, `cin_space_backplate`) : un rectangle à peine plus large
+  que 16:9. Étiré en largeur seulement (`etirement_fond`) ; agrandi dans les deux sens, la planète sortait de l'écran-titre
+  en 32:9. Le ciel noir demande une profondeur égale à celle de la prépasse, qui ne couvre que la largeur d'origine : il
+  est dessiné « devant ou égal » et écrit sa profondeur.
+- **Affichage de jeu aux bords** (`hud_edges`, F1 seulement, appliqué aussitôt, coupé par défaut) : `decalage_hud`. Rien dans
+  les données du moteur ne dit à quel bord tient un élément, c'est donc sa place qui le dit : la bande du haut va à gauche
+  ou à droite, et plus bas seulement ce qui touche un côté (jauge du boss, flèches des ennemis hors champ, radar). Les
+  dialogues et messages restent au milieu ; ce qui suit un objet (viseur, nom des équipiers) a sa propre transformation et
+  ne bouge jamais. Le fond du bloc de santé, toujours dessiné le premier, ouvre l'affichage ; le voile d'un menu, de toute
+  la largeur, le ferme, sinon le menu de pause bougeait aussi.
+- Essayé (Windows, RTX 4090 ; partie scriptée, fenêtre cachée, puis plein écran en 3440 x 1440 avec les lignes de F1) : 21:9 et 32:9 du titre à l'ouverture de la deuxième mission
+  (chargements, briefing, Corneria, son boss, cinématiques, rapport, carte), affichage à sa place 16:9 ; affichage aux
+  bords dans Corneria (21:9 jusqu'au boss, 32:9 les premières minutes) et pause ; 720p, 1440p et 2160p ; DLSS, DLAA,
+  FSR 3.1, aucun ; `render_scale` 67 ; `auto`, un rapport `l:h`, 4:3 (reste en 16:9) et une valeur invalide.
+- **Reste** : Linux et les cartes AMD non essayés ; les véhicules autres que l'Arwing et le multijoueur non essayés (leur
+  affichage peut avoir d'autres signatures : il reste alors à sa place 16:9). Dans le rapport de mission, une partie sombre
+  du hangar se voit à droite du panneau. Les menus principaux restent près du bord gauche, là où le moteur les pose.
+  `aspect_ratio` demande de relancer le jeu.

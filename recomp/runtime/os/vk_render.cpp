@@ -9126,6 +9126,9 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
             if ((int64_t)W * ch > (int64_t)H * cw) dw = (int)((int64_t)H * cw / ch);
             else dh = (int)((int64_t)W * ch / cw);
         }
+        // proportions presque égales (arrondi d'un format large, mise à l'échelle du bureau) : pleine fenêtre plutôt qu'une
+        // bande noire d'un ou deux pixels
+        if (W - dw <= 2 && H - dh <= 2) dw = W, dh = H;
         const int dx = (W - dw) / 2, dy = (H - dh) / 2;
         if (dw != W || dh != H) {
             VkClearColorValue black{{0.0f, 0.0f, 0.0f, 1.0f}};

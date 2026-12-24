@@ -714,6 +714,7 @@ void reglages_lire() {
         const std::string k = trim(l.substr(0, eq)), v = trim(l.substr(eq + 1));
         if (k == "refresh_rate") g.reglages.hz = std::clamp(atoi(v.c_str()), 30, 240);
         else if (k == "resolution") g.reglages.resolution = v == "auto" ? 0 : atoi(v.c_str());
+        else if (k == "aspect_ratio") g.reglages.format = v.empty() ? std::string("16:9") : minuscules(v);
         else if (k == "native_resolution") {   // ancien « Comme la console » : 67 % (si render_scale manque)
             bool natif = true;
             if (lire_bool(v, &natif) && !natif && !echelle_lue) g.reglages.echelle = 67;
@@ -782,6 +783,7 @@ void reglages_ecrire() {
     std::vector<std::pair<std::string, std::string>> cles = {
         {"refresh_rate", std::to_string(g.reglages.hz)},
         {"resolution", g.reglages.resolution ? std::to_string(g.reglages.resolution) : "auto"},
+        {"aspect_ratio", g.reglages.format},
         {"native_resolution", "true"},   // jeux construits avant render_scale : rendu natif
         {"render_scale", std::to_string(g.reglages.echelle)},
         {"dlss", DLSS_MODES[std::clamp(g.reglages.dlss, 0, 5)]},
@@ -912,6 +914,20 @@ void reglages_ecrire() {
             } else {
                 v.insert(v.end(), bloc.begin(), bloc.end());
             }
+            continue;
+        }
+        if (!fait && k == "aspect_ratio") {   // apparu après la 1.3.2 : expliqué (comme le jeu, settings.cpp kCleFormat)
+            const std::vector<std::string> bloc = {
+                "",
+                "; Format de l'image : 16:9 (celui de la console), 21:9, 32:9, ou auto (celui de l'écran). Plus large que 16:9, le jeu",
+                "; dessine nativement à ce format et voit plus large ; ses menus et son affichage gardent leur taille. La hauteur",
+                "; est celle de resolution. Expérimental.",
+                "; Aspect ratio: 16:9 (the console's), 21:9, 32:9, or auto (the screen's). Wider than 16:9, the game renders natively in",
+                "; that format and sees wider; its menus and HUD keep their size. The height is that of resolution. Experimental.",
+                k + " = " + val};
+            auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return trim(l) == "[keyboard]"; });
+            while (pos != v.end() && pos != v.begin() && trim(*(pos - 1)).empty()) --pos;   // avant la ligne vide de la section
+            v.insert(pos, bloc.begin(), bloc.end());
             continue;
         }
         if (!fait && k == "mouse_keyboard") {   // apparu après la 1.1.0 : expliqué (comme le jeu, settings.cpp kCleSouris),
@@ -2256,6 +2272,12 @@ void action(int z) {
     case Z_FERMER_PAGE: g.page = Page::Aucune; return;
     case Z_RES_G:
     case Z_RES_D: cycler(g.reglages.resolution, {0, 720, 1080, 1440, 2160}, z == Z_RES_D ? 1 : -1); reglages_ecrire(); return;
+    case Z_FORMAT_G:
+    case Z_FORMAT_D:
+        cycler(g.reglages.format, {std::string("16:9"), std::string("21:9"), std::string("32:9"), std::string("auto")},
+               z == Z_FORMAT_D ? 1 : -1);
+        reglages_ecrire();
+        return;
     case Z_HZ_G:
     case Z_HZ_D: cycler(g.reglages.hz, {60, 90, 120, 144, 165}, z == Z_HZ_D ? 1 : -1); reglages_ecrire(); return;
     case Z_NATIF_G:

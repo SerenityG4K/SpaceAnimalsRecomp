@@ -1,11 +1,14 @@
 // Exécution des listes de commandes NVN : suivi de l'état graphique, compteurs, et analyse d'une
 // image (RECOMP_FRAME_STATS=N : chaque commande et chaque dessin de l'image N dans le journal).
 // Le moteur de rendu Vulkan (vk_render.cpp) se branche sur ce suivi d'état.
+#include "gfx.h"
 #include "nvn_exec.h"
+#include "settings.h"
 #include "vk_render.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #ifdef _WIN32
 #include <direct.h>
 #else
@@ -158,6 +161,98 @@ void draw_dump(const GfxState& s, const Op& o, int nth) {
     fclose(f);
 }
 
+// Panneaux 16:9 de l'interface à un format plus large (réglage aspect_ratio). Le canevas de l'interface s'élargit avec
+// l'écran et la plupart de ses éléments s'y centrent, mais quelques écrans entiers (conseil tactique des chargements,
+// rapport de mission) sont des panneaux de 1280 × 720 unités posés en haut à gauche : à 3440 × 1440 ils restaient collés à
+// gauche. Les sommets de l'interface sont déjà en pixels (x, y, u, v, couleur : 20 octets) : un rectangle couvrant 16:9
+// depuis x = 0 sur toute la hauteur ouvre un panneau, décalé au centre avec les dessins qui le suivent dans la même cible.
+// Un dessin de toute la largeur (fond, fondu) n'est jamais décalé.
+struct PanneauUi {
+    uint64_t rt = 0;
+    int dx = 0;
+    bool hud = false;   // affichage de jeu en cours de dessin (decalage_hud)
+};
+PanneauUi g_panneau;
+
+// Rectangle englobant (x0, x1, y0, y1, en pixels) des n premiers indices d'un dessin de l'interface ; faux s'il est illisible.
+bool etendue_ui(const GfxState& s, const uint64_t* a, size_t n, float e[4]) {
+    if (a[1] != 1 || n < 6 || !a[3] || !mem_valid(a[3], n * 2)) return false;
+    const uint16_t* ib = (const uint16_t*)a[3];
+    const auto [bas, haut] = std::minmax_element(ib, ib + n);
+    const int64_t o0 = ((int64_t)*bas + (int32_t)a[4]) * 20, o1 = ((int64_t)*haut + (int32_t)a[4] + 1) * 20;
+    if (o0 < 0 || (uint64_t)o1 > s.vb[0].size || !mem_valid(s.vb[0].addr + o0, (uint64_t)(o1 - o0))) return false;
+    e[0] = e[2] = 1e9f, e[1] = e[3] = -1e9f;
+    for (size_t k = 0; k < n; k++) {
+        float xy[2];
+        memcpy(xy, (const void*)(s.vb[0].addr + (uint64_t)(((int64_t)ib[k] + (int32_t)a[4]) * 20)), 8);
+        e[0] = std::min(e[0], xy[0]), e[1] = std::max(e[1], xy[0]);
+        e[2] = std::min(e[2], xy[1]), e[3] = std::max(e[3], xy[1]);
+    }
+    return true;
+}
+
+// Affichage de jeu aux bords d'une image plus large que 16:9 (réglage hud_edges). Le moteur le pose dans le 16:9 du milieu
+// et rien dans ses données ne dit à quel bord tient un élément : on le lit à sa place. Le fond du bloc de santé, en haut à
+// gauche du 16:9, est toujours dessiné le premier : il ouvre l'affichage ; un menu posé dessus (pause : un voile de toute
+// la largeur) le ferme. Ensuite, ce qui tient dans la bande du haut va du côté où il est, et plus bas seulement ce qui
+// touche un bord (jauge du boss, flèches des ennemis hors champ, radar). Le milieu (dialogues, messages) ne bouge pas, ni
+// ce qui suit un objet du décor (viseur, nom d'un équipier), qui n'a pas la transformation de tout l'écran (-1, 1).
+int decalage_hud(const GfxState& s, const uint64_t* a, int w, int h) {
+    if (!s.ubo[0][0].addr || s.ubo[0][0].size < 8 || !mem_valid(s.ubo[0][0].addr, 8)) return 0;
+    float m[2], e[4];
+    memcpy(m, (const void*)s.ubo[0][0].addr, 8);
+    if (m[0] != -1 || m[1] != 1 || !etendue_ui(s, a, (size_t)a[2], e)) return 0;
+    const float l = h * 16.0f / 9, marge = (w - l) / 2;
+    const float x0 = (e[0] - marge) / l, x1 = (e[1] - marge) / l, y1 = e[3] / h;   // dans le 16:9 du milieu, de 0 à 1
+    if (!g_panneau.hud) {
+        if (a[2] < 1000 || std::fabs(x0) > 0.01f || std::fabs(x1 - 0.25f) > 0.02f || y1 > 0.23f) return 0;
+        g_panneau.hud = true;
+    }
+    const bool haut = y1 <= 0.23f;
+    if (x1 <= (haut ? 0.45f : 0.16f)) return -(int)std::lround(marge);
+    if (x0 >= (haut ? 0.55f : 0.81f)) return (int)std::lround(marge);
+    return 0;
+}
+
+int decalage_panneau(const GfxState& s, const uint64_t* a) {
+    static int w = 0, h = 0;
+    static const bool large = gfx_virtual_display(&w, &h);
+    if (!large || s.nrt != 1 || s.nstream != 1 || s.streams[0][0] != 20 || s.nattr != 3) return 0;
+    if (s.vp[0] || s.vp[1] || s.vp[2] != w || s.vp[3] != h) return 0;
+    if (g_panneau.rt != s.rt[0]) g_panneau = {};
+    // étendue du dessin : ses 30 premiers indices (un rectangle et son liseré d'anticrénelage)
+    float e[4];
+    if (!etendue_ui(s, a, std::min<size_t>((size_t)a[2], 30), e)) return g_panneau.dx;
+    const float x0 = e[0], x1 = e[1], y0 = e[2], y1 = e[3];
+    const float l = h * 16.0f / 9;
+    if (x0 <= 2 && x1 >= w - 2) {   // toute la largeur : jamais décalé ; le voile d'un menu ferme l'affichage de jeu
+        if (y1 > h * 0.3f) g_panneau.hud = false;
+        return 0;
+    }
+    const float tol = h / 120.0f;   // liseré, et le rapport de mission qui flotte d'un ou deux pixels
+    if (a[2] <= 30 && std::fabs(x0) <= tol && std::fabs(x1 - l) <= tol && std::fabs(y0) <= tol && std::fabs(y1 - h) <= tol)
+        g_panneau = {s.rt[0], (int)std::lround((w - l) / 2)};
+    if (g_panneau.dx || !settings_vivants().hud_edges) return g_panneau.dx;
+    if (!g_panneau.rt) g_panneau.rt = s.rt[0];
+    return decalage_hud(s, a, w, h);
+}
+
+// Fond d'espace des cinématiques et du titre (matériaux cin_space_planet et cin_space_backplate : la planète, le ciel noir,
+// un rectangle chacun, posé devant la caméra) : à peine plus large que 16:9, il s'arrêtait avant les bords d'une image plus
+// large (décor du niveau visible de chaque côté à l'arrivée sur Corneria). Étiré en largeur autour du centre, dans le
+// rapport des deux formats : il couvre toute l'image et la planète garde sa hauteur (agrandie dans les deux sens, elle
+// sortait de l'écran-titre en 32:9). Rend 0 quand le dessin n'est pas ce fond.
+float etirement_fond(const GfxState& s, const uint64_t* a) {
+    static int w = 0, h = 0;
+    static const bool large = gfx_virtual_display(&w, &h);
+    if (!large || a[2] != 6 || s.nrt < 1) return 0;
+    ProgramInfo pi;
+    if (!g_prog.find_key(s.program, &pi) || (pi.label.find("/cin_space_planet.") == std::string::npos &&
+                                              pi.label.find("/cin_space_backplate.") == std::string::npos))
+        return 0;
+    return w / (h * 16.0f / 9);
+}
+
 // Horodatage « GPU » des compteurs : même base que nvnDeviceGetCurrentTimestampInNanoseconds
 // (horloge du jeu, compteur invité à 31,25 MHz) ; le moteur compare les deux pour régler sa cadence.
 uint64_t gpu_ns() { return (uint64_t)((unsigned __int128)rt_cntvct() * 1000000000ull / rt_cntfrq()); }
@@ -212,6 +307,7 @@ void nvn_execute(const std::vector<Op>& ops) {
         const uint64_t* a = o.a;
         switch (o.t) {
         case OpType::RenderTargets: {
+            g_panneau = {};
             if (snap_sub) {   // cibles de la passe qui se termine
                 static int nsub = 0;
                 static const void* last_ops = nullptr;
@@ -374,6 +470,26 @@ void nvn_execute(const std::vector<Op>& ops) {
             d.prim = a[0], d.index_type = (uint32_t)a[1], d.count = (uint32_t)a[2], d.index_addr = a[3];
             d.base_vertex = (int32_t)a[4];
             if (o.t == OpType::DrawElementsInstanced) d.base_instance = (uint32_t)a[5], d.instances = (uint32_t)a[6];
+            if (const int dx = decalage_panneau(s, a)) {   // interface d'une image plus large que 16:9
+                const int vx = s.vp[0], sx = s.sc[0];
+                s.vp[0] += dx;
+                if (s.sc[2] > 0 && s.sc[2] < s.vp[2]) s.sc[0] += dx;
+                vkr::draw(d);
+                s.vp[0] = vx, s.sc[0] = sx;
+                break;
+            }
+            if (const float k = etirement_fond(s, a)) {
+                const int vx = s.vp[0], vw = s.vp[2];
+                const uint8_t ecrit = s.ds[1], test = s.ds[2];
+                s.vp[2] = (int)std::lround(vw * k);
+                s.vp[0] -= (s.vp[2] - vw) / 2;
+                // le ciel noir est opaque : sa profondeur, déjà posée par la prépasse à la largeur d'origine, est demandée
+                // égale (3). Devant ou égale (7, profondeur inversée) et écrite, sinon les côtés ajoutés seraient refusés
+                if (test == 3) s.ds[1] = 1, s.ds[2] = 7;
+                vkr::draw(d);
+                s.vp[0] = vx, s.vp[2] = vw, s.ds[1] = ecrit, s.ds[2] = test;
+                break;
+            }
             vkr::draw(d);
             break;
         }

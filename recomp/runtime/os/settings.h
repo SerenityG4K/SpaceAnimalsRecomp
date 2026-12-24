@@ -56,6 +56,13 @@ struct Settings {
     // 6 5.1 ; le jeu mixe lui-même en 5.1 quand on le lui dit (issue n° 28). Clé audio_channels, comme le recomp de
     // Mario Kart World (AUDIO_CHANNELS).
     int audio_channels = 0;
+    // Format de l'image (aspect_ratio ; hle_gfx.cpp, gfx_virtual_display) : largeur et hauteur de l'écran virtuel annoncé
+    // au jeu, qui dessine alors nativement à ce format (champ de vision plus large). 16:9 : celui de la console ; 0:0
+    // (auto) : celui de l'écran du PC. Plus étroit que 16:9 : 16:9.
+    int aspect_x = 16, aspect_y = 9;
+    // Affichage de jeu (vies, bombes, score, radar) aux bords d'une image plus large que 16:9, au lieu de sa place 16:9
+    // (hud_edges ; nvn_exec.cpp, decalage_hud)
+    bool hud_edges = false;
     // Touches du clavier, une par action de la manette (recomp.ini, clés key_a, key_ls_up… écrites par la page
     // Contrôles du launcher) : scancodes, c'est-à-dire la position physique de la touche (0xE0xx : touche étendue, les
     // flèches par exemple) ; 0 = aucune touche. Valeurs par défaut : celles du jeu depuis la 1.0.0, par position

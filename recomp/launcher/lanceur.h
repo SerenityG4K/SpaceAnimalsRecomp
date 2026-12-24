@@ -98,7 +98,7 @@ enum Zone : int {
     Z_AUCUNE = 0, Z_PRINCIPAL, Z_MENU_REGLAGES, Z_MENU_CONTROLES, Z_MENU_CONSTRUCTION, Z_MENU_QUITTER, Z_COPIE,
     Z_LANGUES, Z_LANGUE0, Z_LANGUE_FIN = Z_LANGUE0 + NB_LANGUES - 1,   // barre du haut : menu des langues, une langue
     Z_REDUIRE, Z_FERMER, Z_PARCOURIR, Z_FERMER_PAGE,
-    Z_RES_G, Z_RES_D, Z_HZ_G, Z_HZ_D, Z_NATIF_G, Z_NATIF_D, Z_AFF_G, Z_AFF_D, Z_VOL_G, Z_VOL_D, Z_FOND_G, Z_FOND_D,
+    Z_RES_G, Z_RES_D, Z_FORMAT_G, Z_FORMAT_D, Z_HZ_G, Z_HZ_D, Z_NATIF_G, Z_NATIF_D, Z_AFF_G, Z_AFF_D, Z_VOL_G, Z_VOL_D, Z_FOND_G, Z_FOND_D,
     Z_FILS_G, Z_FILS_D, Z_RECONSTRUIRE, Z_ANNULER, Z_JOURNAL, Z_LANGUE_G, Z_LANGUE_D,
     Z_AFF_PLEIN, Z_AFF_FEN, Z_MAJ, Z_MAJ_AUTO_G, Z_MAJ_AUTO_D, Z_VIB_G, Z_VIB_D, Z_MENU_RAPPORT, Z_DESINSTALLER, Z_MAJ_JEU,
     Z_PRESET_G, Z_PRESET_D,                                   // page Contrôles : préréglage du clavier
@@ -140,6 +140,7 @@ inline const int FSR_ECHELLES[6] = {0, 100, 67, 59, 50, 33};
 struct ReglagesJeu {   // recomp.ini du jeu
     int hz = 60;                // 60, 90, 120
     int resolution = 0;         // 0 auto, 720, 1080, 1440, 2160
+    std::string format = "16:9";   // format de l'image (aspect_ratio) : 16:9 (console), 21:9, 32:9 ou auto (l'écran)
     int echelle = 100;          // échelle du rendu 3D en % : 100 (natif), 85, 75, 67 (render_scale)
     // DLSS de NVIDIA (dlss) : 0 non, 1 DLAA, 2 qualité, 3 équilibré, 4 performances, 5 ultra performances (valeurs de
     // recomp.ini : DLSS_MODES)
