@@ -410,6 +410,10 @@ void apply(const std::string& key, const std::string& val, const char* src) {
         bool b;
         if (parse_bool(v, &b)) g_settings.volumetric_fog = b;
         else HLOG("cfg", "%s: volumetric_fog = '%s' invalid (true or false): ignored", src, v.c_str());
+    } else if (k == "anti_aliasing") {
+        bool b;
+        if (parse_bool(v, &b)) g_settings.anti_aliasing = b;
+        else HLOG("cfg", "%s: anti_aliasing = '%s' invalid (true or false): ignored", src, v.c_str());
     } else if (k == "memory_saver") {
         bool b;
         if (parse_bool(v, &b)) g_settings.memory_saver = b;
@@ -768,6 +772,7 @@ void settings_init(int argc, char** argv) {
     if (const char* e = getenv("RECOMP_FAST_RENDERING")) apply("fast_rendering", e, "RECOMP_FAST_RENDERING");
     if (const char* e = getenv("RECOMP_FRAME_PACING")) apply("frame_pacing", e, "RECOMP_FRAME_PACING");
     if (const char* e = getenv("RECOMP_VOLUMETRIC_FOG")) apply("volumetric_fog", e, "RECOMP_VOLUMETRIC_FOG");
+    if (const char* e = getenv("RECOMP_ANTI_ALIASING")) apply("anti_aliasing", e, "RECOMP_ANTI_ALIASING");
     if (const char* e = getenv("RECOMP_SHOW_FPS")) apply("show_fps", e, "RECOMP_SHOW_FPS");
     for (int i = 1; i + 1 < argc; i++) {
         std::string a = argv[i];

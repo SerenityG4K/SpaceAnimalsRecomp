@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.3.3 — light outline in full screen, anti-aliasing option, attempted fix for black squares
+
+- #66, #100: a thin light line could show along the edges of the picture in full screen. Fixed.
+- #44, #134, #31: an attempt at fixing the black squares over parts of the picture. The game could still draw with
+  textures that had already been freed, and now almost never does. We never saw the squares on our side, so we can't be
+  sure this was the cause: please tell us in #44 if they are gone or if you still get them.
+- #22: new **Anti-aliasing** option in the launcher (Graphics) and in the F1 menu, applied at the next launch. Turn it
+  off for a sharper but more jagged picture. It is on by default, and has no effect with DLSS or FSR, which replace the
+  game's anti-aliasing.
+- #138 (found by Vega0bscura): on Windows, with an old Microsoft Visual C++ component, the build failed at the shaders
+  after a long wait, with no explanation. The launcher now checks this before the long part, and tells you to install the
+  latest "Microsoft Visual C++ Redistributable" (x64) if yours is too old or missing.
+- **Mods with a controller** (contributed by anarqz, #135): when a mod asks a question, you can now pick any answer with
+  a controller or the keyboard, not only "Cancel". The on-screen keyboard gets a text cursor: LB and RB move it, X
+  erases, Start confirms.
+- **Launcher on Linux** (contributed by anarqz, #117): it no longer needs OpenGL for its window, which could keep it from
+  starting under X11 with some NVIDIA drivers.
+- **Building from source** (contributed by anarqz, #136): the tools can be installed with an older Python (before
+  3.11.4, as on Debian 12), and archives are checked more strictly when they are extracted.
+
 ## 1.3.2 — fixes for launcher crashes and accented folder names
 
 - #129, #131: with 1.3.1, on Windows and Linux, the launcher could crash at a random moment while building the game.

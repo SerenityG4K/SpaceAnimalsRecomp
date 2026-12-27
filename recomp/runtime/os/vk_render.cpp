@@ -70,6 +70,7 @@ uint64_t rt_stall_cache_ms();
 #include <sstream>
 #include <immintrin.h>   // désentrelacement (AVX2, écritures non temporelles)
 #include <thread>
+#include <tuple>
 
 namespace hos {
 uint64_t mem_release_part(uint64_t addr, uint64_t size, uint64_t* id);   // memory.cpp : un morceau d'un rendu
@@ -270,6 +271,11 @@ struct Vk {
     // Plusieurs objets texture NVN peuvent décrire la même mémoire (cible de rendu, puis texture
     // enregistrée dans le pool) : ils partagent alors la même image Vulkan.
     std::unordered_map<uint64_t, uint64_t> alias;   // clé objet texture → clé de l'image partagée
+    // Objets texture finalisés qui partageaient l'image d'un autre (issue GitHub n° 44, 2026-12-23) : clé de l'objet →
+    // clé de l'image. Sur la console, le descripteur du pool de textures ne vise que la mémoire : le jeu peut finaliser
+    // l'objet et garder son descripteur (effets des lasers et des explosions). L'image reste trouvée par le descripteur
+    // tant qu'elle existe (bind_tex_id), et ses lectures la gardent hors du cache des images sans objet.
+    std::unordered_map<uint64_t, uint64_t> alias_mort;
     // adresse mémoire → clés des images créées à cette adresse (une par forme et disposition : le jeu réutilise
     // sa mémoire pour des ressources de formats différents, qui ne peuvent pas partager une image Vulkan)
     std::unordered_map<uint64_t, std::vector<uint64_t>> by_addr;
@@ -333,6 +339,7 @@ struct Vk {
     uint64_t frame_dispatches = 0;
     VkImage gray = VK_NULL_HANDLE;
     bool dummies = false;   // jeu de textures entièrement rempli de descripteurs factices valides
+    VkImageView dummy_sv[7] = {};   // vues factices par type (1D, 2D, 3D, Cube, 1DArray, 2DArray, CubeArray)
     std::vector<std::pair<VkImage, VkImageAspectFlags>> att;   // cibles de la passe de rendu en cours
     VkBuffer dbgbuf = VK_NULL_HANDLE;   // RECOMP_DBG_SSBO
     VkDeviceMemory dbgmem = VK_NULL_HANDLE;
@@ -1530,6 +1537,8 @@ uint64_t drop_images(const std::vector<uint64_t>& dk) {
     }
     for (auto it = g.alias.begin(); it != g.alias.end();)
         it = dead.count(it->second) ? g.alias.erase(it) : std::next(it);
+    for (auto it = g.alias_mort.begin(); it != g.alias_mort.end();)
+        it = dead.count(it->second) ? g.alias_mort.erase(it) : std::next(it);
     for (auto it = g.by_addr.begin(); it != g.by_addr.end();) {
         auto& v = it->second;
         v.erase(std::remove_if(v.begin(), v.end(), [&](uint64_t k) { return dead.count(k) != 0; }), v.end());
@@ -2222,6 +2231,7 @@ void fill_dummy_descriptors() {   // dans un tampon de commandes en cours d'enre
                          dummy_view(i3, VK_IMAGE_VIEW_TYPE_3D, 1),       dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE, 6),
                          dummy_view(i1, VK_IMAGE_VIEW_TYPE_1D_ARRAY, 1), dummy_view(i2, VK_IMAGE_VIEW_TYPE_2D_ARRAY, 1),
                          dummy_view(ic, VK_IMAGE_VIEW_TYPE_CUBE_ARRAY, 6)};
+    for (uint32_t k = 0; k < 7; k++) g.dummy_sv[k] = sv[k];
     std::vector<VkDescriptorImageInfo> ii(TEX_MAX);
     for (uint32_t k = 0; k < 7; k++) {
         if (!sv[k]) continue;
@@ -4389,6 +4399,68 @@ void bind_handle(uint64_t handle, uint64_t texpool, uint64_t samppool, const std
     bind_tex_id(handle & 0xfffff, texpool, types, handle);
     bind_samp_id((handle >> 20) & 0xfff, samppool);
 }
+// Liaisons sans image (issue GitHub n° 44, diagnostic, 2026-12-23) : une poignée absente du pool de textures, ou un
+// descripteur dont l'objet texture n'a pas (ou plus) d'image Vulkan. L'emplacement du jeu de textures garde alors ce
+// qui y avait été écrit avant (l'image d'une autre texture, ou le descripteur factice) : le dessin lit autre chose que
+// ce que le jeu demande. Comptées (ligne « texture bindings without an image » toutes les 1 800 images), les premières
+// notées au journal avec le shader du dessin.
+uint64_t g_sans_image[2] = {};   // 0 : poignée absente du pool ; 1 : objet sans image
+uint64_t g_par_objet_finalise = 0;   // liaisons dont l'image est trouvée par un objet finalisé (g.alias_mort)
+const char* g_lie_shader = nullptr;
+// ce que chaque emplacement a reçu en dernier (emplacement × 8 + type) : l'image d'origine, pour dire ce que lit un
+// dessin dont la texture n'a plus d'image (la vue d'une image détruite depuis, ou celle d'une image vivante)
+struct SlotVu {
+    uint64_t addr = 0, frame = 0, objet = 0;
+    uint32_t w = 0, h = 0, fmt = 0;
+};
+std::unordered_map<uint32_t, SlotVu> g_slot_vu;
+std::map<std::string, uint64_t> g_sans_image_shader;   // dessins par shader, depuis la dernière ligne périodique
+std::map<std::string, uint64_t> g_detruite_shader;     // dont l'emplacement visait une image détruite depuis
+void liaison_sans_image(int cause, uint32_t tid, uint64_t texkey, uint64_t handle) {
+    g_sans_image[cause]++;
+    const std::string sh = g_lie_shader ? g_lie_shader : "?";
+    g_sans_image_shader[sh]++;
+    bool detruite = false;
+    for (uint32_t k = 0; k < 8 && !detruite; k++)
+        if (auto it = g_slot_vu.find(tid * 8 + k); it != g_slot_vu.end()) detruite = g.by_addr.count(it->second.addr) == 0;
+    if (detruite) {
+        g_detruite_shader[sh]++;
+        // RECOMP_TEX_DESTROYED_LOG=1 (essais) : une ligne par image et par shader qui lit une image détruite, pour
+        // retrouver les instantanés à regarder
+        static const bool par_image = getenv("RECOMP_TEX_DESTROYED_LOG") != nullptr;
+        static std::set<std::pair<uint64_t, std::string>> notes;
+        static int nl = 0;
+        if (par_image && nl < 4000 && notes.insert({g.cur_frame + 1, sh}).second) {
+            nl++;
+            if (notes.size() > 64) notes.erase(notes.begin());
+            HLOG("vk", "frame %llu: shader %s reads a destroyed image (texture %u)", (unsigned long long)g.cur_frame + 1,
+                 sh.c_str(), tid);
+        }
+    }
+    // la première fois par shader, emplacement et état de l'image visée
+    static std::set<std::tuple<std::string, uint32_t, bool>> vus;
+    if (vus.size() >= 400 || !vus.insert({sh, tid, detruite}).second) return;
+    nvn::Tex t;
+    const bool objet = cause && texkey && nvn::g_tex.find_key(texkey, &t);
+    char d[160] = "", s[200] = " slot never written";
+    if (objet)
+        snprintf(d, sizeof d, " (object %ux%u fmt %u target %u at %llx)", (unsigned)t.b.w, (unsigned)t.b.h, t.b.format,
+                 t.b.target, (unsigned long long)t.addr);
+    else if (cause)
+        snprintf(d, sizeof d, " (texture object gone)");
+    for (uint32_t k = 0; k < 8; k++) {
+        auto it = g_slot_vu.find(tid * 8 + k);
+        if (it == g_slot_vu.end()) continue;
+        const SlotVu& v = it->second;
+        const bool vivant = g.by_addr.count(v.addr) != 0;
+        snprintf(s, sizeof s, " slot last held %ux%u fmt %u at %llx (object %llx%s), written at frame %llu, image %s", v.w,
+                 v.h, v.fmt, (unsigned long long)v.addr, (unsigned long long)v.objet, v.objet == texkey ? ", same" : "",
+                 (unsigned long long)v.frame, vivant ? "alive" : "destroyed");
+        break;
+    }
+    HLOG("vk", "frame %llu: texture %u (handle %llx) %s%s; shader %s;%s", (unsigned long long)g.cur_frame + 1, tid,
+         (unsigned long long)handle, cause ? "has no image" : "is not in the texture pool", d, sh.c_str(), s);
+}
 Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string>& types, uint64_t handle) {
     nvn::TexDesc td;
     bool have_t = false;
@@ -4406,8 +4478,38 @@ Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string
             HLOG("vk", "texture id %u ≥ %u (handle %llx, %s from the pool)", tid, TEX_MAX, (unsigned long long)handle,
                  have_t ? "present" : "missing");
     }
+    if (!have_t) liaison_sans_image(0, tid, 0, handle);
     if (have_t && tid < TEX_MAX) {
         Image* im = get_image(td.tex);
+        static const bool ancien = getenv("RECOMP_OLD_FINALIZED_TEXTURES") != nullptr;
+        if (!im && !ancien) {   // objet finalisé, descripteur encore lu : l'image qu'il partageait (g.alias_mort)
+            auto m = g.alias_mort.find(td.tex);
+            if (m != g.alias_mort.end()) {
+                auto ai = g.images.find(m->second);
+                if (ai != g.images.end()) {
+                    ai->second.last_use = g.cur_frame;   // lue : hors du cache des images sans objet pour 300 images
+                    im = &ai->second;
+                    g_par_objet_finalise++;
+                } else {
+                    g.alias_mort.erase(m);
+                }
+            }
+        }
+        if (!im) {
+            liaison_sans_image(1, tid, td.tex, handle);
+            // Plus d'image : l'emplacement reçoit le descripteur factice du type lu. Il gardait sinon la vue d'une
+            // autre texture, ou celle d'une image détruite depuis (lecture indéfinie : carrés sur les effets).
+            static const char* noms[] = {"1d", "2d", "3d", "cube", "1darray", "2darray", "cubearray"};
+            for (auto& ty : ancien ? std::vector<std::string>{} : types)
+                for (uint32_t k = 0; k < 7; k++)
+                    if (ty == noms[k] && g.dummy_sv[k]) {
+                        auto& w = g.tex_written[tid * 8 + k];
+                        if (w == (uint64_t)g.dummy_sv[k]) continue;
+                        w = (uint64_t)g.dummy_sv[k];
+                        g_slot_vu.erase(tid * 8 + k);
+                        tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, g.dummy_sv[k], VK_IMAGE_LAYOUT_GENERAL});
+                    }
+        }
         dbg_tex("tex", (int)tid, td.tex);
         if (g.dbg) {
             HLOG("vkdbg", "    view flags %u format %u target %u levels %u+%u layers %u+%u swizzle %u %u %u %u; image levels %u "
@@ -4444,6 +4546,7 @@ Image* bind_tex_id(uint32_t tid, uint64_t texpool, const std::vector<std::string
                                      im->swz[3]);
                         }
                         w = key;
+                        g_slot_vu[tid * 8 + k] = {im->addr, g.cur_frame + 1, td.tex, im->w, im->h, im->nvnfmt};
                         tex_write(k, tid, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, {VK_NULL_HANDLE, v, VK_IMAGE_LAYOUT_GENERAL});
                     }
         }
@@ -4565,7 +4668,9 @@ void bind_tex_c(uint32_t tid, const LieGens& l, const ShaderMod& sm, uint32_t ma
         }
     }
     g_lie_faits++;
+    g_lie_shader = sm.hash.c_str();
     Image* im = bind_tex_id(tid, l.texpool, sm.tex, handle);
+    g_lie_shader = nullptr;
     // retenue avec le tampon d'après la liaison : une image détruite pendant celle-ci (drop_images) l'a changé
     if (l.actif && tid < TEX_MAX && l.tampon == lie_tampon())
         for (uint32_t k = 0; k < 7; k++)
@@ -5006,6 +5111,8 @@ bool readback_half(Image& im, const int32_t* crop, uint32_t& w2, uint32_t& h2) {
     return true;
 }
 void snapshot(Image& im, uint64_t frame, const int32_t* crop) {
+    static const bool entier = getenv("RECOMP_SNAPSHOT_UNCROPPED") != nullptr;   // diagnostic : texture entière
+    if (entier) crop = nullptr;
     uint32_t w2, h2;
     if (!readback_half(im, crop, w2, h2)) return;
     char path[160];
@@ -5041,6 +5148,15 @@ void texture_released(uint64_t texkey) {
     if (al != g.alias.end()) {
         ik = al->second;
         g.alias.erase(al);
+        static const bool ancien = getenv("RECOMP_OLD_FINALIZED_TEXTURES") != nullptr;
+        if (!ancien) {
+            if (g.alias_mort.size() >= 200000)   // borné : les objets dont l'image n'a pas été lue depuis 60 s partent
+                for (auto m = g.alias_mort.begin(); m != g.alias_mort.end();) {
+                    auto i = g.images.find(m->second);
+                    m = i == g.images.end() || g.cur_frame - i->second.last_use > 3600 ? g.alias_mort.erase(m) : std::next(m);
+                }
+            g.alias_mort[texkey] = ik;
+        }
     }
     auto it = g.images.find(ik);
     if (it == g.images.end()) return;
@@ -9141,6 +9257,52 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
         bl.dstOffsets[0] = {dx, dy, 0};
         bl.dstOffsets[1] = {dx + dw, dy + dh, 1};
         const bool exact = dw == cw && dh == ch;
+        // Liseré blanc ou violet en bas et à droite (issues GitHub n° 66 et 100, 2026-12-23) : la zone présentée est un
+        // recadrage d'une texture plus grande (3840×2160 en 1080p) et le filtre linéaire de vkCmdBlitImage borne ses
+        // lectures à l'image entière, pas à la zone : au bord, il mêlait la colonne et la ligne d'à côté, jamais
+        // écrites par le jeu (gris uni des images neuves, 188 sur 255 mesuré). Seulement quand l'image est agrandie
+        // (plein écran à une autre définition que celle du jeu), d'où « en plein écran, pas en fenêtré ». La première
+        // colonne et la première ligne hors de la zone reçoivent une copie du bord de la zone avant l'agrandissement :
+        // le filtre lit le bord deux fois, comme s'il était borné à la zone. RECOMP_OLD_PRESENT_EDGES=1 : sans cette
+        // copie.
+        static const bool bords_ancien = getenv("RECOMP_OLD_PRESENT_EDGES") != nullptr;
+        static const bool bords_essai = getenv("RECOMP_PRESENT_EDGES_TEST") != nullptr;   // essais : même pixel pour pixel
+        if ((!exact || bords_essai) && !bords_ancien && cw > 0 && ch > 0) {
+            std::vector<VkImageCopy> cps;
+            auto bande = [&](int32_t sx, int32_t sy, int32_t tx, int32_t ty, uint32_t w, uint32_t h) {
+                if (tx < 0 || ty < 0 || tx + (int64_t)w > (int64_t)src->w || ty + (int64_t)h > (int64_t)src->h) return;
+                VkImageCopy c{};
+                c.srcSubresource = c.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+                c.srcOffset = {sx, sy, 0};
+                c.dstOffset = {tx, ty, 0};
+                c.extent = {w, h, 1};
+                cps.push_back(c);
+            };
+            bande(cx + cw - 1, cy, cx + cw, cy, 1, (uint32_t)ch);   // colonne à droite
+            bande(cx, cy, cx - 1, cy, 1, (uint32_t)ch);              // colonne à gauche
+            bande(cx, cy + ch - 1, cx, cy + ch, (uint32_t)cw, 1);   // ligne d'après (en mémoire)
+            bande(cx, cy, cx, cy - 1, (uint32_t)cw, 1);              // ligne d'avant
+            if (!cps.empty()) {
+                // copies dans la même image, sans recouvrement : l'image est en GENERAL
+                VkMemoryBarrier2 mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+                mb.dstStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_MEMORY_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                VkDependencyInfo mdi{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+                mdi.memoryBarrierCount = 1;
+                mdi.pMemoryBarriers = &mb;
+                vkCmdPipelineBarrier2(g.cb, &mdi);
+                // un seul appel : les zones lues (dans le cadre) et écrites (hors du cadre) ne se recouvrent pas ; les
+                // coins hors du cadre restent tels quels (un quart de poids au plus, sur le seul pixel du coin)
+                vkCmdCopyImage(g.cb, src->img, VK_IMAGE_LAYOUT_GENERAL, src->img, VK_IMAGE_LAYOUT_GENERAL,
+                               (uint32_t)cps.size(), cps.data());
+                mb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+                mb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+                mb.dstAccessMask = VK_ACCESS_2_TRANSFER_READ_BIT;
+                vkCmdPipelineBarrier2(g.cb, &mdi);
+            }
+        }
         vkCmdBlitImage(g.cb, src->img, VK_IMAGE_LAYOUT_GENERAL, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &bl,
                        exact ? VK_FILTER_NEAREST : VK_FILTER_LINEAR);
         static int nlog = 0;
@@ -9411,6 +9573,23 @@ bool present(uint64_t texkey, uint64_t frame, const int32_t* crop) {
     tex_release_pending();   // sources des textures envoyées : rendues peu à peu (voir tex_release_later)
     transit_tailler();       // réserve des tampons de transit
     if (frame % 1800 == 0) tex_release_log(frame);
+    if (frame % 1800 == 0 && g_par_objet_finalise) {
+        HLOG("vk", "frame %llu: %llu texture bindings found through a finalized texture object (%zu such objects kept)",
+             (unsigned long long)frame, (unsigned long long)g_par_objet_finalise, g.alias_mort.size());
+        g_par_objet_finalise = 0;
+    }
+    if (frame % 1800 == 0 && !g_sans_image_shader.empty()) {
+        std::string par;
+        for (const auto& [sh, n] : g_sans_image_shader) par += " " + sh + "×" + std::to_string(n);
+        g_sans_image_shader.clear();
+        if (!g_detruite_shader.empty()) par += "; reading a destroyed image:";
+        for (const auto& [sh, n] : g_detruite_shader) par += " " + sh + "×" + std::to_string(n);
+        g_detruite_shader.clear();
+        HLOG("vk", "frame %llu, texture bindings without an image: %llu handles not in the texture pool, %llu textures "
+                   "without an image in all (issue 44 diagnostic); since the last line, by shader:%s",
+             (unsigned long long)frame, (unsigned long long)g_sans_image[0], (unsigned long long)g_sans_image[1],
+             par.c_str());
+    }
     if (g.libs_sur_demande && frame % 1800 == 0)
         HLOG("vk", "frame %llu, shader libraries created at first use so far: %llu", (unsigned long long)frame,
              (unsigned long long)g.libs_on_demand);

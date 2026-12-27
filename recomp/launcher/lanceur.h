@@ -59,7 +59,7 @@ constexpr float LARGEUR = 1000.f, HAUTEUR = 600.f;   // taille logique de la fen
 // les clics restent dans le repère logique de 1000 × 600 : c'est l'échelle d'affichage (g.dpi) qui est multipliée
 // (lanceur.cpp, dpi_fenetre). Réduit de lui-même sur un écran trop petit.
 constexpr float ECHELLE = 1.2f;
-constexpr const wchar_t* VERSION = L"1.3.2";            // si recomp/VERSION est absent
+constexpr const wchar_t* VERSION = L"1.3.3";            // si recomp/VERSION est absent
 constexpr const wchar_t* NOM = L"StarFox Remake [recompiled]";
 constexpr const wchar_t* DEPOT = L"SerenityG4K/SpaceAnimalsRecomp";   // releases GitHub (mises à jour)
 
@@ -107,6 +107,7 @@ enum Zone : int {
     Z_FSR_G, Z_FSR_D, Z_FSRV_G, Z_FSRV_D,                     // page Graphismes : mode et version du FSR d'AMD
     Z_GPU_G, Z_GPU_D,                                         // page Graphismes : carte graphique
     Z_BROUIL_G, Z_BROUIL_D,                                   // page Graphismes (Linux) : brouillard volumétrique
+    Z_AA_G, Z_AA_D,                                           // page Graphismes : anticrénelage du jeu
     Z_FSR4_LIB, Z_FSR4_EFFACER,                               // page Graphismes (Linux) : bibliothèque FSR 4 du joueur
     Z_DEPLACER, Z_RACCOURCI,                                  // page Réglages : emplacement du jeu, raccourci
     Z_Q_OUI, Z_Q_NON,                                         // question à l'écran : OUI (ou OK), NON
@@ -160,6 +161,9 @@ struct ReglagesJeu {   // recomp.ini du jeu
     // brouillard volumétrique du moteur (volumetric_fog, page Graphismes sous Linux) : coupé, la cinématique du prologue
     // passe de 13-22 à 55-60 img/s sur le Steam Deck
     bool brouillard = true;
+    // anticrénelage du jeu (anti_aliasing, page Graphismes, issue GitHub n° 22) : coupé, image plus nette et crénelée ;
+    // sans effet quand le DLSS ou le FSR sert (ils remplacent l'anticrénelage du jeu)
+    bool anticrenelage = true;
     // Linux : bibliothèque FSR 4 fournie par le joueur (fsr4_library ; vide : aucune), choisie par PARCOURIR sur la page
     // Graphismes. AMD ne publie pas le FSR pour Linux ; le launcher ne dit pas où la trouver (comme Longshot).
     std::wstring fsr4_lib;
@@ -227,6 +231,7 @@ struct Construction {
     int courante = -1;
     double progres = 0;                // de l'étape courante
     std::wstring info, erreur;
+    std::string erreur_code;           // erreur que le launcher dit dans la langue du joueur (« @erreur_code »)
     std::vector<std::wstring> journal;
     ULONGLONG debut = 0, fin = 0;
     HANDLE job = nullptr, processus = nullptr;

@@ -72,6 +72,9 @@ const Texte TEXTES[] = {
     {"cadence", "Cadence régulière", "Frame pacing"},
     {"cadence_aide", "Chaque image est montrée à un instant fixe, pour un défilement régulier. À désactiver si l'image saccade.",
      "Each frame is shown at a fixed instant, for smooth scrolling. Turn it off if the picture stutters."},
+    {"anticrenelage", "Anticrénelage", "Anti-aliasing"},
+    {"anticrenelage_aide", "Anticrénelage du jeu (TAA). Désactivé : image plus nette mais crénelée. Sans effet avec le DLSS ou le FSR.",
+     "The game's anti-aliasing (TAA). Off: a sharper but jagged picture. No effect with DLSS or FSR."},
     {"brouillard", "Brouillard", "Fog"},
     {"brouillard_aide", "Brouillard volumétrique du jeu. Désactivé : bien plus rapide sur une petite carte graphique (Steam Deck).",
      "The game's volumetric fog. Off: much faster on a small graphics card (Steam Deck)."},
@@ -305,6 +308,7 @@ struct Choix {
     int taille = 1;        // 0 petit, 1 moyen, 2 grand
     int cadence = 1;       // cadence régulière (frame_pacing)
     int brouillard = 1;    // brouillard volumétrique (volumetric_fog ; ligne montrée sous Linux, comme dans le launcher)
+    int anticrenelage = 1;   // anticrénelage du jeu (anti_aliasing)
     int souris_vitesse = 100;   // mode souris : vitesse en % (mouse_speed)
     int son = 0;                // sortie audio : 0 auto, 1 stéréo, 2 5.1 (audio_channels)
 };
@@ -350,6 +354,7 @@ Choix choix_de(const Settings& s) {
     c.taille = std::clamp(s.menu_size, 1, 3) - 1;
     c.cadence = s.frame_pacing;
     c.brouillard = s.volumetric_fog;
+    c.anticrenelage = s.anti_aliasing;
     c.souris_vitesse = std::clamp(s.mouse_speed, 10, 1000);
     c.son = s.audio_channels == 2 ? 1 : s.audio_channels == 6 ? 2 : 0;
     return c;
@@ -371,6 +376,7 @@ void vers(const Choix& c, Settings& s) {
     s.menu_size = c.taille + 1;
     s.frame_pacing = c.cadence != 0;
     s.volumetric_fog = c.brouillard != 0;
+    s.anti_aliasing = c.anticrenelage != 0;
     s.mouse_speed = c.souris_vitesse;
     s.audio_channels = c.son == 1 ? 2 : c.son == 2 ? 6 : 0;
 }
@@ -457,6 +463,7 @@ void lignes_init() {
     choix(V_GRAPHISMES, "hz", &Choix::hz, 4, tx_hz, true, "refresh_rate");
     choix(V_GRAPHISMES, "cadence", &Choix::cadence, 1, tx_oui_non, false, "frame_pacing", ap_cadence);
     choix(V_GRAPHISMES, "echelle", &Choix::echelle, 3, tx_echelle, true, "render_scale");
+    choix(V_GRAPHISMES, "anticrenelage", &Choix::anticrenelage, 1, tx_oui_non, true, "anti_aliasing");
     choix(V_GRAPHISMES, "dlss", &Choix::dlss, 5, tx_dlss, true, "dlss");
     choix(V_GRAPHISMES, "dlss_modele", &Choix::dlss_modele, 3, tx_dlss_modele, true, "dlss_model");
 #ifndef _WIN32   // brouillard volumétrique : réglage de la page Graphismes du launcher sous Linux (Steam Deck)
@@ -771,6 +778,8 @@ void touche_menu(const Ev& e) {
     if (mods::saisie()) {   // une ligne de texte d'un mod : les caractères viennent de WM_CHAR (retour arrière compris)
         if (e.tv == TV_ENTREE && !e.repetee) mods::saisie_valider();   // (pas la touche choisie du clavier à l'écran)
         else if (e.tv == TV_ECHAP && !e.repetee) agir(A_RETOUR);
+        else if (e.tv == TV_GAUCHE) mods::saisie_agir(mods::S_GAUCHE);
+        else if (e.tv == TV_DROITE) mods::saisie_agir(mods::S_DROITE);
         return;
     }
     if (e.tv == TV_F2 && !e.repetee) {   // la notification d'un mod la plus récente
@@ -908,6 +917,28 @@ void manette_menu() {
         }
     }
     if ((nouveaux & bit(Settings::P_BACK)) && !(e & bit(Settings::P_START))) mods::presser_notification();
+    // une ligne de texte d'un mod : LB et RB déplacent le curseur, le bouton de gauche efface (tenus, ils se répètent),
+    // Start garde le texte
+    if (mods::saisie()) {
+        static int tenu = -1;
+        static steady_clock::time_point tenu_t;
+        int acte = -1;
+        if (e & bit(Settings::P_EPAULE_G)) acte = mods::S_GAUCHE;
+        else if (e & bit(Settings::P_EPAULE_D)) acte = mods::S_DROITE;
+        else if ((e & bit(Settings::P_OUEST)) && Settings::P_OUEST != entree_valider() && Settings::P_OUEST != entree_retour()) acte = mods::S_EFFACER;
+        if (acte != tenu) {
+            tenu = acte;
+            tenu_t = t + milliseconds(380);
+            if (acte >= 0) mods::saisie_agir((mods::ActSaisie)acte);
+        } else if (acte >= 0 && t >= tenu_t) {
+            tenu_t = t + milliseconds(70);
+            mods::saisie_agir((mods::ActSaisie)acte);
+        }
+        if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
+        else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
+        else if ((nouveaux & bit(Settings::P_START)) && !(e & bit(Settings::P_BACK))) mods::saisie_agir(mods::S_FINIR);
+        return;
+    }
     if (nouveaux & bit(entree_valider())) agir(A_VALIDER);
     else if (nouveaux & bit(entree_retour())) agir(A_RETOUR);
     else if (nouveaux & bit(Settings::P_EPAULE_G)) agir(A_ONGLET_G);

@@ -124,7 +124,8 @@ inline void ombre(Ctx& c, ImVec2 a, ImVec2 b, float etendue, float force) {
 }
 
 // ---- les invites : les touches, ou les boutons d'une manette repérés par leur position (toute disposition) ----
-enum Signe { kHautBas, kGaucheDroite, kOnglets, kValider, kRetour, kTouche_ };
+// kOuest : le bouton de gauche de la façade (X d'une manette Xbox), qui efface à la saisie ; à la manette seulement
+enum Signe { kHautBas, kGaucheDroite, kOnglets, kValider, kRetour, kTouche_, kOuest };
 struct Invite {
     Signe g;
     const char* quoi;
@@ -186,7 +187,7 @@ inline float signe(Ctx& c, float px, ImVec2 p, const Invite& in, bool dessine) {
         c.d->AddRectFilled(m - ImVec2(lg, bras), m + ImVec2(lg, bras), v ? kEteint : kEncre, bras * 0.5f);
         c.d->AddRectFilled(m - ImVec2(bras, bras), m + ImVec2(bras, bras), kEncre);
     } else {   // les boutons de façade, quatre points : celui qui valide ou qui revient est plein
-        const int plein = in.g == kValider ? c.point_valider : c.point_retour;
+        const int plein = in.g == kValider ? c.point_valider : in.g == kOuest ? 2 : c.point_retour;
         const ImVec2 en[4] = {m + ImVec2(0, -r * 0.5f), m + ImVec2(r * 0.5f, 0), m + ImVec2(-r * 0.5f, 0), m + ImVec2(0, r * 0.5f)};
         for (int i = 0; i < 4; i++) {
             if (i == plein) c.d->AddCircleFilled(en[i], r * 0.27f, kEncre);

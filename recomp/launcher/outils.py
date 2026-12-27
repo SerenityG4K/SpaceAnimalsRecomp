@@ -297,7 +297,20 @@ def extraire(archive, dest, sans_racine):
                 if not cible.startswith(dest + os.sep) or os.path.isabs(nom) or ".." in nom.split("/"):
                     raise RuntimeError(f"path refused in {os.path.basename(archive)}: {m.name}")
                 m.name = nom
-                t.extract(m, dest, filter="tar")
+                # ni périphérique, ni lien qui sorte du dossier (le filtre « tar » de Python laisse passer ces liens)
+                if m.isdev():
+                    raise RuntimeError(f"device refused in {os.path.basename(archive)}: {m.name}")
+                if m.issym() or m.islnk():
+                    lien = m.linkname.replace("\\", "/")
+                    base = os.path.dirname(cible) if m.issym() else dest
+                    vers = os.path.abspath(os.path.join(base, lien))
+                    if os.path.isabs(lien) or not (vers == dest or vers.startswith(dest + os.sep)):
+                        raise RuntimeError(f"link refused in {os.path.basename(archive)}: {m.name} -> {m.linkname}")
+                if hasattr(tarfile, "tar_filter"):
+                    t.extract(m, dest, filter="tar")
+                else:   # Python sans filtre d'extraction (avant 3.11.4 et 3.12 ; Debian 12 : 3.11.2)
+                    m.mode &= 0o777   # ni setuid, ni setgid, ni sticky (comme le filtre « tar »)
+                    t.extract(m, dest)
         return
     with zipfile.ZipFile(archive) as z:
         for m in z.infolist():

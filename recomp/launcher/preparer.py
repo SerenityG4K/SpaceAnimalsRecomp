@@ -22,7 +22,8 @@ de plus ») : rien ici ne crée, ne remplace ni n'efface ces fichiers. « --etap
 (anciens launchers) sont acceptés et ignorés.
 
 Le launcher lit la sortie : lignes « @etapes … », « @etape <id> », « @progres <0-1> », « @info <texte> »,
-« @ok <id> », « @saute <id> », « @fini », « @erreur <texte> » ; les autres lignes vont au journal.
+« @ok <id> », « @saute <id> », « @fini », « @erreur <texte> » ; les autres lignes vont au journal. Juste avant
+« @erreur », « @erreur_code <id> » donne le texte que le launcher affiche à la place, dans la langue du joueur.
 
 Tout ce que produit ce script dérive de la copie du joueur et reste sur son PC (jamais distribué). Seuls les extraits
 fournis avec le paquet (gameplay enregistré par SerenityG4K) sont distribués, à sa demande.
@@ -36,6 +37,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import zlib
@@ -930,6 +932,113 @@ def e_lier(copie, a):
         raise Echec("the executable was not produced")
 
 
+# ---------------------------------------------------------------------------------------------- glslang (issue n° 138)
+# glslang.exe (Khronos, compilé avec Visual C++ 14.44) prend MSVCP140.dll dans Windows. Avec une version trop ancienne de
+# cette bibliothèque, il s'arrête en 0xC0000005 sur chaque shader, sans rien écrire : « 0 translated to SPIR-V » au bout
+# d'une longue construction. Mesuré le 2026-12-26 : 14.29.30133 (celle du joueur) et 14.36 plantent, 14.38 et 14.40
+# marchent ; « glslang --version » marche partout, il faut lui donner un vrai shader.
+# shaderc.py n'est pas changé : il fait partie de la signature de l'étape « shaders », que tous les joueurs referaient.
+VC_MINIMUM = (14, 38)
+VC_ADRESSE = "https://aka.ms/vs/17/release/vc_redist.x64.exe"
+MUET = "[glslang] ?"   # ligne de shaderc.py : glslang a échoué sans rien écrire
+
+
+def version_msvcp140(dossier):
+    """(version, chemin) de la MSVCP140.dll que prend un programme de `dossier` : à côté de lui, sinon celle de Windows ;
+    ((), "") si elle n'y est pas."""
+    import ctypes
+    for d in (dossier, os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32")):
+        p = os.path.join(d, "msvcp140.dll")
+        if not os.path.exists(p):
+            continue
+        v = ctypes.windll.version
+        n = v.GetFileVersionInfoSizeW(p, None)
+        b = ctypes.create_string_buffer(max(n, 1))
+        q, l = ctypes.c_void_p(), ctypes.c_uint()
+        if not n or not v.GetFileVersionInfoW(p, 0, n, b) or not v.VerQueryValueW(b, "\\", ctypes.byref(q), ctypes.byref(l)):
+            return (), p
+        h, b_ = struct.unpack_from("<II", ctypes.string_at(q.value, l.value), 8)   # VS_FIXEDFILEINFO, dwFileVersionMS et LS
+        return (h >> 16, h & 0xFFFF, b_ >> 16, b_ & 0xFFFF), p
+    return (), ""
+
+
+def lancer_glslang(source, etage):
+    """Un shader traduit à part, dans un dossier temporaire : (programme, code de sortie, ce qu'il a écrit) ; None si le
+    programme n'est pas là ou si l'essai lui-même n'a pas pu se faire (rien n'est alors conclu)."""
+    env = outils_env()
+    exe = env.get("RECOMP_GLSLANG")
+    if not exe or not os.path.exists(exe):
+        return None
+    avant = None
+    try:
+        with tempfile.TemporaryDirectory(prefix="sar_glslang_") as d:
+            # noms relatifs : le chemin du dossier temporaire (nom d'utilisateur) n'entre pas dans l'essai
+            with open(os.path.join(d, "essai.glsl"), "w", encoding="utf-8", newline="\n") as f:
+                f.write(source)
+            if os.name == "nt":   # pas de fenêtre « l'application a cessé de fonctionner » ou « DLL introuvable »
+                import ctypes
+                avant = ctypes.windll.kernel32.SetErrorMode(0x0001 | 0x0002)
+            r = subprocess.run([exe, "-V", "--target-env", "vulkan1.3", "-S", etage, "essai.glsl", "-o", "essai.spv"], cwd=d,
+                               env=env, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60,
+                               stdin=subprocess.DEVNULL)
+            return exe, r.returncode, (r.stdout + r.stderr).strip()
+    except (OSError, subprocess.SubprocessError) as e:
+        dire(f"glslang: test not possible ({type(e).__name__}: {e})")
+        return None
+    finally:
+        if avant is not None:
+            ctypes.windll.kernel32.SetErrorMode(avant)
+
+
+def juger_glslang(essai, sur):
+    """Écrit au journal un échec de glslang (code de sortie, ce qu'il a écrit, version de MSVCP140.dll). Lève Echec s'il
+    s'est arrêté tout seul (plantage, bibliothèque absente) : aucun shader ne passerait."""
+    if not essai or essai[1] == 0:
+        return
+    exe, code, texte = essai
+    if os.name == "nt":
+        code &= 0xFFFFFFFF
+    arret = code >= 0xC0000000 if os.name == "nt" else code < 0 or code in (126, 127)
+    dire(f"glslang: failed on {sur}: exit code {hex(code) if code > 255 else code}, "
+         + (f"it wrote: {texte[:300]}" if texte else "it wrote nothing"))
+    if not arret:   # erreur ordinaire : l'étape des shaders la jugera
+        return
+    nom = os.path.basename(exe)
+    if os.name == "nt":
+        version, chemin = version_msvcp140(os.path.dirname(exe))
+        lue = ".".join(map(str, version)) or ("version unknown" if chemin else "not found")
+        dire(f"glslang: MSVCP140.dll {lue}" + (f" ({chemin})" if chemin else ""))
+        if version < VC_MINIMUM:   # absente, illisible ou trop ancienne
+            dire("@erreur_code vc_runtime")
+            raise Echec(f"{nom}, which translates the shaders, cannot run with the Microsoft Visual C++ runtime of this PC "
+                        f"(MSVCP140.dll: {lue}). Install the latest Microsoft Visual C++ Redistributable (x64), "
+                        f"{VC_ADRESSE}, then start the build again: what is already done is kept")
+    raise Echec(f"{nom}, which translates the shaders, stops by itself (exit code {hex(code) if code > 255 else code})")
+
+
+def verifier_glslang():
+    """Avant la longue compilation : glslang marche-t-il sur ce PC ? (≈ 50 ms ; seulement si des shaders sont à traduire)"""
+    juger_glslang(lancer_glslang("#version 460\nlayout(local_size_x = 1) in;\nvoid main() {}\n", "comp"), "a test shader")
+
+
+def guetter_muet(vus):
+    """Fonction `analyse` de lancer : retient les lignes de shaderc.py où glslang a échoué sans rien écrire."""
+    return lambda l: vus.append(l) if MUET in l else None
+
+
+def expliquer_muet(vus):
+    """glslang a échoué sans un mot sur des shaders du jeu : l'un d'eux est repassé seul, pour le code de sortie."""
+    if not vus:
+        return
+    cache = os.path.join(FULL, "shader_cache")
+    for p in sorted(glob.glob(os.path.join(glob.escape(cache), "*.glsl"))):
+        racine, etage = os.path.splitext(p[:-len(".glsl")])
+        if not os.path.exists(racine + ".spv"):
+            with open(p, encoding="utf-8") as f:
+                juger_glslang(lancer_glslang(f.read(), etage[1:]), os.path.basename(p))
+            return
+
+
 def compter(dossier, motif):
     # glob.escape : un dossier d'installation qui contient [ ] * ou ? (« Jeux [Switch 2] ») n'est pas un motif. Sans
     # cela, rien n'était compté : la traduction des shaders restait à 35 % puis échouait (« trop peu de shaders
@@ -964,13 +1073,20 @@ def e_shaders(copie, a):
     dire("@info SPIR-V")
     t = threading.Thread(target=suivre, args=(cache, "*.spv", 2388, 0.35, 1.0, arret), daemon=True)
     t.start()
+    muets = []
     try:
-        lancer([sys.executable, "-X", "utf8", os.path.join(RECOMP, "shaders", "shaderc.py"), "-j", str(a.fils)], RECOMP)
+        lancer([sys.executable, "-X", "utf8", os.path.join(RECOMP, "shaders", "shaderc.py"), "-j", str(a.fils)], RECOMP,
+               guetter_muet(muets))
     finally:
         arret.set()
         t.join()
     n = compter(cache, "*.spv")
     dire(f"shaders: {compter(dump, 'h*_r.bin')} extracted from the game copy, {n} translated to SPIR-V ({cache})")
+    try:
+        expliquer_muet(muets)
+    except Echec:
+        if n < 2000:
+            raise
     if n < 2000:
         raise Echec(f"too few shaders translated ({n} out of ≈ 2 300: see the '[glslang]' lines of the log)")
 
@@ -1121,6 +1237,8 @@ def main():
         installer_outils_manquants()   # SDL3, FSR, DLSS… absents (issue n° 3) : téléchargés ici, jamais bloquant
         sig = signatures(copie.signature())
         verifier_pc(any(e in etapes and (a.forcer or not deja_fait(e, sig[e])) for e in ("recompiler", "lier")))
+        if "shaders" in etapes and (a.forcer or not deja_fait("shaders", sig["shaders"])):
+            verifier_glslang()   # avant la longue compilation (issue n° 138)
         dire("@ok verifier")
         for e in etapes:
             if e == "verifier":

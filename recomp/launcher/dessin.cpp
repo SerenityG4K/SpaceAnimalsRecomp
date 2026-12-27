@@ -890,9 +890,9 @@ void page_graphismes() {
     panneau(T("gra_titre"));
     float y = PY0 + 58;
 #ifdef _WIN32
-    const float pas = 33;   // neuf réglages depuis le FSR (2026-11-12)
+    const float pas = 31;   // dix réglages depuis l'anticrénelage (2026-12-23)
 #else
-    const float pas = 30;   // onze sous Linux : le brouillard volumétrique (2026-11-15) et la bibliothèque FSR 4 (2026-12-01)
+    const float pas = 28;   // douze sous Linux : le brouillard volumétrique (2026-11-15) et la bibliothèque FSR 4 (2026-12-01)
 #endif
     wchar_t v[64];
     {   // carte graphique : Automatique (la carte que le jeu prendra est nommée), puis chaque carte vue par Vulkan
@@ -1023,6 +1023,12 @@ void page_graphismes() {
     else if (g.reglages.echelle >= 100) swprintf(echelle, 48, L"%ls", T("natif"));
     else swprintf(echelle, 48, L"%d %%", g.reglages.echelle);
     selecteur(y, echelle, Z_NATIF_G, Z_NATIF_D, e_dlss == 0);
+    y += pas;   // anticrénelage du jeu (anti_aliasing, issue n° 22) : grisé quand le DLSS ou le FSR le remplace
+    {
+        const bool remplace = mode != 0 || fsr_sert;
+        libelle(y, "reg_aa", remplace ? (mode ? "reg_aa_dlss" : "reg_aa_fsr") : "reg_aa_aide");
+        selecteur(y, remplace || g.reglages.anticrenelage ? T("aa_oui") : T("aa_non"), Z_AA_G, Z_AA_D, !remplace);
+    }
 #ifndef _WIN32
     y += pas;   // brouillard volumétrique (volumetric_fog) : 82 % du GPU du Steam Deck dans les scènes brumeuses
     libelle(y, "reg_brouillard", "reg_brouillard_aide");
@@ -1737,7 +1743,8 @@ void page_construction(float t) {
     float ry = by + 36;
     if (c.finie) {
         if (c.annulee) texte(T("cons_annulee"), F_CORPS, PX0 + 24, ry, AMBRE);
-        else if (c.echec) texte_lignes(std::wstring(T("cons_echec")) + c.erreur, F_CORPS, PX0 + 24, ry, PX1 - PX0 - 48, AMBRE);
+        else if (c.echec) texte_lignes(std::wstring(T("cons_echec")) + (c.erreur_code == "vc_runtime" ? std::wstring(T("cons_err_vc")) : c.erreur),
+                                       F_CORPS, PX0 + 24, ry, PX1 - PX0 - 48, AMBRE);
         else texte(T(c.tache == Tache::Deplacement ? "dep_cons_fini" : "cons_fini"), F_GRAS, PX0 + 24, ry, VERT);
     } else if (c.active && c.courante >= 0 && c.courante < (int)c.etapes.size() && c.etapes[c.courante] == "pipelines" &&
                c.info == L"jeu") {   // relevé des shaders créés par le jeu (preparer.py, releve_shaders)
@@ -2493,6 +2500,12 @@ void clavier_greffon() {
     float tw = 0;
     if (vu.empty() && !d.sous.empty()) texte(w8(d.sous), F_VALEUR, x0 + bord + 8, cy0 + 3, GRIS, 0.8f);
     else tw = texte(w8(vu), F_VALEUR, x0 + bord + 8, cy0 + 3, BLANC, 1.f, 0.f, 0, w - 2 * bord - 20);
+    // le curseur, dans le texte (une espace juste avant lui compte)
+    if (!vu.empty() && uic::g_saisie_pos < uic::caracteres(vu)) {
+        const std::wstring avant = w8(vu.substr(0, uic::octet_de(vu, uic::g_saisie_pos)));
+        const float point = largeur_texte(mise(L".", F_VALEUR, 1000.f, 0.f));
+        tw = avant.empty() ? -1.f : std::min(tw, largeur_texte(mise(avant + L".", F_VALEUR, 20000.f, 0.f)) - point);
+    }
     if (GetTickCount64() % 1000 < 600) ligne(x0 + bord + 10 + tw, cy0 + 4, x0 + bord + 10 + tw, cy1 - 4, VERT, 1.f, 1.2f);
     // les touches
     float y = y0 + bord + hc + ec;

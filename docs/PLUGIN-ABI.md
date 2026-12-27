@@ -200,6 +200,7 @@ In the game (`runtime/os/ui_mods.cpp`), the in-game menu (F1) is the overlay:
   digits, Shift and a page of signs), with the row's rule and a count. A controller's directions choose a key and the
   confirm button presses it (OK keeps the text once `min_chars` is reached, Back drops it); a click presses a key. The
   PC's keyboard types at the same time (WM_CHAR, SDL text input on Linux): Enter keeps, Esc drops.
+  With a controller, LB and RB move the text cursor, X deletes the character before it and Start keeps the text.
 - **Images.** `texture_create` / `texture_update` / `texture_destroy` (RGBA8, straight alpha, copied; 128 per
   plugin, 1 to 4096 a side, 256 MiB of pixels for all plugins), drawn by `image`, by canvases and as the `TEXTURE`
   and `AVATAR` icons of cards and list items (an avatar without a texture is a coloured disc with the name's first
