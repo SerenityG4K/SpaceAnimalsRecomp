@@ -4406,7 +4406,9 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
 - Guide du modding : `recomp/MODDING.md`, exporté en `docs/MODDING.md` (`depot.py`), écrit par un agent d'après le
   code (ses exemples compilés avec la GCC 16.2 et le Clang 23 des outils ; commandes Linux et zig pas essayées).
 
-## Version 1.3.2 : dossier accentué, copie introuvable, launcher figé (2026-12-18 ; pas publié)
+## Version 1.3.2 : dossier accentué, copie introuvable, launcher figé (2026-12-18 ; publiée le 2026-12-23)
+- Publiée le 2026-12-23 vers 3 h 40 par la session des issues (release v1.3.2, commit c3c5119, 4 fichiers : zips
+  Windows de mise à jour et complet, AppImage et .deb faits le 2026-12-22 à 20 h 10 ; empreintes vérifiées sur GitHub).
 
 - Demande de l'utilisateur, relayée par la session des issues (ses mots : « Oui, prépare la 1.3.2 ») : les correctifs
   des issues n° 105, 96 et 122. Numéro dans `VERSION`, `lanceur.h`, `lanceur.rc`. Depuis la 1.3.1, la mise à jour ne
@@ -4456,6 +4458,86 @@ Launcher › Réglages › Sortie audio et F1 › Jeu › Sortie audio, au proch
   racine reste le 1.3.1 du joueur).
 - Reste : les lettres hors de la page de code ANSI (cyrillique sur un Windows français…) sont perdues partout où le
   runtime prend des chemins ANSI (`GetModuleFileNameA`, `fopen`).
+
+## Version 1.3.3 (en préparation, depuis le 2026-12-23)
+
+- Demande de la session des issues (« commence a envoyer d'autres issue pour travailler sur la 1.3.3 ») : #44/#134,
+  #9, #66, #76, #61, #22, #132. Compte rendu dans les notes partagées (`compte-rendu-1-3-3-2026-12-23.md`).
+- **#66 et #100, liseré clair en bas et à droite : corrigé** (`runtime/os/vk_render.cpp`, présentation). La zone
+  présentée (1920×1080 en 1080p) est un recadrage d'une texture de fenêtre de 3840×2160 ; hors de la zone, cette
+  texture est d'un gris uni (188 sur 255, la couleur des images neuves). Quand l'image est agrandie (plein écran à une
+  autre définition), le filtre linéaire de vkCmdBlitImage, borné à l'image entière, mêlait ce gris au bord. La
+  première colonne et la première ligne hors de la zone reçoivent maintenant une copie du bord. Vérifié sur la
+  texture entière (colonne 1920 = colonne 1919, ligne 1080 = ligne 1079), fenêtre d'essai de 2560×1421 ; pas sur un
+  écran visible. `RECOMP_OLD_PRESENT_EDGES=1` : sans cette copie. Diagnostics : `RECOMP_SNAPSHOT_UNCROPPED=1`
+  (instantanés de la texture entière), `RECOMP_PRESENT_EDGES_TEST=1` (copie faite même en pixel pour pixel).
+- #44 (carrés noirs) : pas reproduit en ≈ 75 min de jeu sans joueur (RTX 5070 Ti sans DLSS et en DLSS Performance
+  modèle K, carte AMD intégrée) ; textures périmées en jeu, permutations de canaux des images partagées et NaN écartés
+  par mesure.
+- **#44, tentative de correction** (gardée à ce titre par l'utilisateur le 2026-12-26 : cause probable, pas prouvée,
+  l'issue reste ouverte ; `runtime/os/vk_render.cpp`, `bind_tex_id`, `texture_released`). Le jeu
+  finalise des objets texture et garde leur descripteur dans le pool de textures (effets des lasers, réacteurs,
+  rivage, bloom, SSAO, FXAA) : sur la console, un descripteur ne vise que la mémoire. Quand l'objet partageait l'image
+  d'un autre, la liaison ne la retrouvait plus : l'emplacement gardait sa vue d'avant, sans compter comme une lecture.
+  L'image pouvait alors être détruite par le cache des images sans objet (plafonné à 256 Mo sous 5 Go validables
+  libres ou au-delà de 85 % de la mémoire vidéo, d'où plus fréquent avec le DLSS K) : lecture d'une vue détruite,
+  indéfinie (sur NVIDIA, une autre texture peut prendre sa place). Maintenant l'image est retrouvée par l'objet
+  finalisé (`alias_mort`) et ses lectures la gardent ; sans image, l'emplacement reçoit le descripteur factice.
+  12 min de Corneria, cache à zéro (`RECOMP_UNREF_CAP_MO=0`), même exécutable : ancien code 17 548 liaisons sans
+  image dont 7 982 lisaient une image détruite ; corrigé 61 (rivage, texture détruite faute de lecture pendant 5 s,
+  relue ensuite : descripteur factice), 18 410 retrouvées ; envois et mémoire vidéo comparables. Aucun carré vu à
+  l'image ici (une vue détruite montre encore l'ancienne mémoire sur cette carte) : pas prouvé chez les joueurs.
+  `RECOMP_OLD_FINALIZED_TEXTURES=1` : ancien comportement. Diagnostic au journal toutes les 1 800 images (« texture
+  bindings without an image », « found through a finalized texture object ») ; `RECOMP_TEX_DESTROYED_LOG=1` : une
+  ligne par image où un dessin lit une image détruite. Mise à jour : « lier ». Même essai en DLAA modèle M (#31) :
+  8 385 lectures d'images détruites → 58 (rivage, descripteur factice), toujours aucun carré à l'image. Question
+  ouverte : « seulement la première fois que je joue le niveau » n'est pas expliqué.
+- **#22, anticrénelage du jeu : réglage ajouté** (`anti_aliasing` de recomp.ini, `true` par défaut ;
+  `RECOMP_ANTI_ALIASING`). `false` coupe `render.aa_allowed` (TAA, FXAA et SMAA du moteur, `svc_fs.cpp`). Sans effet
+  quand le DLSS ou le FSR est prévu : ils remplacent l'anticrénelage temporel du jeu (dit au journal). Ligne
+  « Anticrénelage » dans la page Graphismes du launcher (grisée avec le DLSS ou le FSR, six langues) et dans le menu
+  en jeu (au prochain lancement). Mise à jour : « lier » seulement.
+- **#138, « 0 translated to SPIR-V » : prévenu dès le début** (ajouté le 2026-12-26, « Oui, ajoute-la »). glslang.exe
+  (Khronos, Visual C++ 14.44) prend MSVCP140.dll dans Windows ; avec une version trop ancienne, il s'arrête en
+  0xC0000005 sur chaque shader sans rien écrire. Reproduit avec la version du joueur (14.29.30133.0) posée à côté de
+  glslang : 14.16, 14.26, 14.29 et 14.36 plantent, 14.38 à 14.51 marchent ; `glslang --version` marche partout.
+  `preparer.py` traduit donc un petit shader avant la compilation (`verifier_glslang`, seulement si l'étape « shaders »
+  est à faire). S'il plante et que la bibliothèque est absente ou plus ancienne que 14.38 : arrêt, code de sortie et
+  version au journal, et « @erreur_code vc_runtime », que le launcher dit dans la langue du joueur (« Microsoft Visual
+  C++ Redistributable (x64) » à installer). Un échec muet pendant la traduction est repassé seul pour avoir son code de
+  sortie (`expliquer_muet`). `shaderc.py` n'est pas touché : il est dans la signature de l'étape « shaders », que tout
+  le monde referait. Le launcher et le jeu ne demandent pas MSVCP140.dll ; les DLL du FSR si (même 14.44), mais un jeu
+  dont les shaders sont traduits a forcément une version assez récente. Bibliothèque absente : simulé seulement.
+- **PR 117, 135 et 136 d'anarqz versées le 2026-12-26** (« Oui, prépare-la », accord de l'utilisateur donné dans la
+  session des issues), telles quelles :
+  - 117 (8e59267), `launcher/win32_linux.cpp` : la fenêtre du launcher Linux n'est plus dessinée par OpenGL
+    (`SDL_HINT_FRAMEBUFFER_ACCELERATION` à « 0 »). Défaut reproduit sur le portable (X11, RTX 3060, pilote
+    595.112.07), avec la SDL3 de l'AppImage et une fenêtre cachée : quand le pilote GL de NVIDIA est imposé
+    (`__GLX_VENDOR_LIBRARY_NAME=nvidia`) sur un écran tenu par la carte AMD, SDL s'arrête sur « X Error… BadValue,
+    NV-GLX ». Avec « 0 », plus aucune bibliothèque GL n'est chargée et la surface marche dans les trois cas essayés.
+    Le launcher entier n'a pas été essayé dans une vraie fenêtre X11 (le gnome-shell sans écran prévu pour cela n'a
+    jamais répondu).
+  - 135 (d7c8ce2), `ui_coeur`, `ui_mods`, `menu.cpp`, `greffons`, `dessin.cpp`, `lanceur.cpp` : à la manette, la
+    question d'un mod ne revient plus toujours sur « Annuler » ; un curseur dans la saisie de texte (L et R, X efface,
+    Start garde ; flèches au clavier). Essayé en jeu avec une manette virtuelle : question, réponse 1 choisie (avant :
+    toujours Annuler) ; « Fox » devient « Flx » par L, X, « l », Start (avant : inchangé) ; Retour avec X tenu ne perd
+    rien. Launcher, au clavier : « é » s'insère au curseur (1.3.2 : à la fin). Pas essayé : une vraie manette, l'image
+    du clavier à l'écran en jeu, la manette dans le launcher, le tiroir ouvert menu fermé.
+  - 136 (0f8f37b), `launcher/outils.py` et `construire.py` : archives .tar avec un Python sans filtre d'extraction ;
+    messages du compilateur lus en UTF-8. Essayée le 23 sur des archives fabriquées.
+- **Fichiers construits le 2026-12-26**, refaits le soir avec le #138 (`recomp/out/release-1.3.3`, quatre fichiers et
+  `SHA256SUMS.txt`, zips identiques à l'arbre) ; launcher
+  dans `recomp/out/lanceur-1.3.3`, celui de la racine reste le 1.3.1 du joueur. Pas publiés.
+- **Contrôle rapide du 2026-12-26 : 0 échec**, 14 contrôles en deux groupes lancés en même temps (sorties dans les
+  notes partagées, `controle-1-3-3-2026-12-26.txt` : le rapport du premier groupe a été écrasé par la passe suivante,
+  finie dans la même minute). Depuis la 1.3.2, « lier » seulement. Launcher Linux dessiné hors écran : accueil et page
+  Graphismes (ligne « Anticrénelage ») corrects, « VERSION 1.3.3 ». Pas couvert : une construction complète, le
+  .deb installé, une partie sous Linux, le plein écran visible (#66).
+- **#138, essais du 2026-12-26** : 12 cas sur les fonctions (vrai glslang avec six versions de MSVCP140.dll, faux
+  glslang) ; installation neuve du zip avec la version du joueur : arrêt en 1,2 s, rien d'extrait ni de compilé ; puis
+  avec celle de Windows : 2 308 shaders traduits, SPIR-V identiques à ceux de la 1.3.2 ; message vu dans les six
+  langues ; sous Linux, vrai glslang accepté, glslang qui plante arrêté. FSR avec la version du joueur : il s'est créé
+  et a tourné environ 8 s sans plantage. Contrôle rapide refait après ce changement.
 
 ## Ultra-large, 21:9 et 32:9 (2026-12-24 ; non publié)
 

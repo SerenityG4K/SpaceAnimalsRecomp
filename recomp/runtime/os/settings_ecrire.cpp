@@ -53,6 +53,7 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"show_fps", s.show_fps ? "true" : "false"},
         {"frame_pacing", s.frame_pacing ? "true" : "false"},
         {"volumetric_fog", s.volumetric_fog ? "true" : "false"},
+        {"anti_aliasing", s.anti_aliasing ? "true" : "false"},
         {"mouse_speed", std::to_string(s.mouse_speed)},
         {"menu_size", s.menu_size == 1 ? "small" : s.menu_size == 3 ? "large" : "medium"},
     };

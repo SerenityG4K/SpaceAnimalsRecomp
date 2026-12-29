@@ -743,6 +743,7 @@ void reglages_lire() {
         else if (k == "audio_channels") g.reglages.canaux_audio = v == "2" ? 2 : v == "6" ? 6 : 0;
         else if (k == "fsr4_library") g.reglages.fsr4_lib = wide(v);
         else if (k == "volumetric_fog") g.reglages.brouillard = !(v == "false" || v == "0" || v == "off" || v == "non");
+        else if (k == "anti_aliasing") g.reglages.anticrenelage = !(v == "false" || v == "0" || v == "off" || v == "non");
         else if (k == "mouse_keyboard") lire_bool(v, &g.reglages.souris);
         else if (k == "mouse_speed") {
             long n;
@@ -797,6 +798,7 @@ void reglages_ecrire() {
         {"vibration", std::to_string(g.reglages.vibration)},
         {"audio_channels", g.reglages.canaux_audio ? std::to_string(g.reglages.canaux_audio) : "auto"},
         {"mouse_keyboard", g.reglages.souris ? "true" : "false"},
+        {"anti_aliasing", g.reglages.anticrenelage ? "true" : "false"},   // page Graphismes (issue n° 22)
     };
 #ifndef _WIN32
     cles.push_back({"volumetric_fog", g.reglages.brouillard ? "true" : "false"});   // page Graphismes (Linux)
@@ -879,6 +881,23 @@ void reglages_ecrire() {
         if (!fait && k == "fsr_version") {   // juste après fsr, qui vient d'être écrit
             auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return trim(l).rfind("fsr =", 0) == 0; });
             v.insert(pos != v.end() ? pos + 1 : v.end(), k + " = " + val);
+            continue;
+        }
+        if (!fait && k == "anti_aliasing") {   // 2026-12-23 (issue n° 22) : expliqué, avant la section des touches
+            const std::vector<std::string> bloc = {
+                "",
+                "; Anticrénelage du jeu (TAA) : true ou false. false : image plus nette mais crénelée. Sans effet quand le",
+                "; DLSS ou le FSR sert : ils remplacent l'anticrénelage du jeu.",
+                "; The game's anti-aliasing (TAA): true or false. false: a sharper but jagged picture. No effect when DLSS",
+                "; or FSR is used: they replace the game's anti-aliasing.",
+                k + " = " + val};
+            auto pos = std::find_if(v.begin(), v.end(), [](const std::string& l) { return trim(l) == "[keyboard]"; });
+            if (pos != v.end()) {
+                while (pos != v.begin() && trim(*(pos - 1)).empty()) --pos;
+                v.insert(pos, bloc.begin(), bloc.end());
+            } else {
+                v.insert(v.end(), bloc.begin(), bloc.end());
+            }
             continue;
         }
         if (!fait && k == "volumetric_fog") {   // Linux (2026-11-15) : expliqué, avant la section des touches
@@ -1096,6 +1115,8 @@ void traiter_ligne(const std::string& s) {
     } else if (s.rfind("@erreur ", 0) == 0) {
         c.echec = true;
         c.erreur = wide(s.substr(8));
+    } else if (s.rfind("@erreur_code ", 0) == 0) {
+        c.erreur_code = trim(s.substr(13));
     } else if (s.rfind("@fini", 0) == 0) {
     } else {
         c.journal.push_back(wide(s));
@@ -1150,7 +1171,7 @@ bool lancer_tache(Tache t, std::wstring cmd, const std::wstring& dossier, const 
         c.tache = t;
         c.finie = c.echec = c.annulee = false;
         c.etapes.clear(), c.statut.clear(), c.journal.clear();
-        c.courante = -1, c.progres = 0, c.info.clear(), c.erreur.clear();
+        c.courante = -1, c.progres = 0, c.info.clear(), c.erreur.clear(), c.erreur_code.clear();
         c.debut = GetTickCount64(), c.fin = 0;
     }
     auto echec = [](const std::wstring& m) {
@@ -1209,7 +1230,7 @@ void lancer_construction(bool forcer) {
         std::lock_guard<std::mutex> l(g.cons.lk);
         g.cons.tache = Tache::Construction;
         g.cons.finie = g.cons.echec = true;
-        g.cons.erreur = m;
+        g.cons.erreur = m, g.cons.erreur_code.clear();
         g.cons.etapes.clear(), g.cons.statut.clear();
         g.cons.fin = GetTickCount64();
     };
@@ -2295,6 +2316,8 @@ void action(int z) {
     case Z_FSRV_D: cycler(g.reglages.fsr_version, {0, 4, 3}, z == Z_FSRV_D ? 1 : -1); reglages_ecrire(); return;
     case Z_BROUIL_G:
     case Z_BROUIL_D: g.reglages.brouillard = !g.reglages.brouillard; reglages_ecrire(); return;
+    case Z_AA_G:
+    case Z_AA_D: g.reglages.anticrenelage = !g.reglages.anticrenelage; reglages_ecrire(); return;
     case Z_FSR4_LIB: choisir_fsr4(); return;
     case Z_FSR4_EFFACER:
         g.reglages.fsr4_lib.clear();
@@ -2456,6 +2479,22 @@ void manette_naviguer() {
             const int sel = g.pad_nav && zone_presente(g.zone_survol) ? g.zone_survol : g.question.defaut;
             g.question.reponse = sel == Z_Q_OUI;
         }
+        return;
+    }
+    if (greffons::saisie() && g.capture < 0) {   // une ligne de texte d'un mod : LB et RB déplacent le curseur, X efface
+                                                 // (tenus, ils se répètent), Start garde le texte, B annule
+        static ULONGLONG repete = 0;
+        int acte = -1;
+        bool premier = false;
+        for (const auto& [p, a] : {std::make_pair((int)P_EPAULE_G, (int)greffons::S_GAUCHE), std::make_pair((int)P_EPAULE_D, (int)greffons::S_DROITE),
+                                   std::make_pair((int)P_OUEST, (int)greffons::S_EFFACER)})
+            if (acte < 0 && (m >> p & 1)) acte = a, premier = appui(p);
+        if (acte >= 0 && (premier || t >= repete)) {
+            repete = t + (premier ? 400 : 80);
+            greffons::saisie_agir((greffons::ActSaisie)acte);
+        }
+        if (appui(P_EST)) greffons::retour();
+        else if (appui(P_START)) greffons::saisie_agir(greffons::S_FINIR);
         return;
     }
     if (appui(P_EST)) {   // comme Échap
@@ -2690,6 +2729,8 @@ LRESULT CALLBACK proc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (greffons::saisie()) {   // une ligne de texte d'un mod : Entrée garde le texte, Échap l'annule (WM_CHAR tape)
             if (w == VK_RETURN) greffons::entree();
             else if (w == VK_ESCAPE) greffons::retour();
+            else if (w == 0x25) greffons::saisie_agir(greffons::S_GAUCHE);   // VK_LEFT
+            else if (w == 0x27) greffons::saisie_agir(greffons::S_DROITE);   // VK_RIGHT
 #ifndef _WIN32
             else if (w == VK_BACK) greffons::caractere(8);   // Windows le donne aussi en WM_CHAR, SDL non
 #endif

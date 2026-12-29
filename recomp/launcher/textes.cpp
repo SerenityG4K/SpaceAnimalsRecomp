@@ -126,6 +126,13 @@ const Texte TEXTES[] = {
     {"reg_hz", L"Images par s.", L"Frames per s."},
     {"reg_hz_aide", L"90 à 165 : pas encore stables", L"90 to 165: not yet stable"},
     {"reg_natif", L"Rendu 3D", L"3D rendering"},
+    // anticrénelage du jeu (page Graphismes, issue n° 22)
+    {"reg_aa", L"Anticrénelage", L"Anti-aliasing"},
+    {"reg_aa_aide", L"désactivé : image plus nette, crénelée", L"off: sharper picture, jagged edges"},
+    {"reg_aa_dlss", L"remplacé par le DLSS", L"replaced by DLSS"},
+    {"reg_aa_fsr", L"remplacé par le FSR", L"replaced by FSR"},
+    {"aa_oui", L"Activé", L"On"},
+    {"aa_non", L"Désactivé", L"Off"},
     // brouillard volumétrique (page Graphismes, Linux)
     {"reg_brouillard", L"Brouillard", L"Fog"},
     {"reg_brouillard_aide", L"désactivé : bien plus rapide (Steam Deck)", L"off: much faster (Steam Deck)"},
@@ -356,6 +363,8 @@ const Texte TEXTES[] = {
     {"cons_ecoule", L"écoulé", L"elapsed"},
     {"cons_fini", L"Terminé : le jeu est prêt.", L"Done: the game is ready."},
     {"cons_echec", L"Échec : ", L"Failed: "},
+    {"cons_err_vc", L"le composant Microsoft Visual C++ de ce PC est absent ou trop ancien. Installez le dernier « Microsoft Visual C++ Redistributable » (x64) depuis le site de Microsoft, puis relancez.",
+     L"this PC's Microsoft Visual C++ component is missing or too old. Install the latest \"Microsoft Visual C++ Redistributable\" (x64) from Microsoft's website, then try again."},
     {"cons_annulee", L"Construction annulée.", L"Build cancelled."},
     {"cons_attente", L"Compter environ 35 min sur 16 fils, et 4 Go libres sur le disque. Le launcher reste utilisable.",
      L"Allow about 35 min on 16 threads and 4 GB of free disk space. The launcher stays usable."},

@@ -124,6 +124,10 @@ struct Settings {
     // variante portable (recomp_cvars, svc_fs.cpp). Son calcul (volumetric_fog_light.comp) prend 25 ms par image sur
     // le Steam Deck, 82 % du GPU dans la cinématique du prologue ; coupé, celle-ci passe de 13-22 à 55-60 img/s.
     bool volumetric_fog = true;
+    // Anticrénelage du jeu (anti_aliasing, 2026-12-23, issue GitHub n° 22) : false coupe render.aa_allowed (recomp_cvars,
+    // svc_fs.cpp) : ni TAA, ni FXAA, ni SMAA, image plus nette et crénelée. Sans effet quand le DLSS ou le FSR sert : ils
+    // remplacent l'anticrénelage temporel du jeu (taa_resolve), qui doit alors rester.
+    bool anti_aliasing = true;
     // Mode souris du jeu (hle_kbm.cpp) : la manette émulée devient une paire de Joy-Con 2 (svc_hid.cpp) et la souris
     // du PC devient le capteur souris du Joy-Con 2 droit, que le jeu suit dans son mode souris. Le clavier pilote
     // toujours la manette (keys) ; les boutons de la souris appuient sur des boutons de la manette (mouse_buttons).

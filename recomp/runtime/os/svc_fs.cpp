@@ -30,6 +30,10 @@ namespace hos {
 std::atomic<uint64_t> g_campagne_ns{0};
 namespace dlss {
 double echelle_dlss();   // dlss.cpp (dlss.h demande les en-têtes Vulkan)
+bool dlss_prevu();
+}
+namespace fsr {
+bool prevu();            // fsr.cpp
 }
 namespace {
 
@@ -66,6 +70,20 @@ std::vector<std::pair<std::string, std::string>> recomp_cvars() {
     if (!settings().volumetric_fog) {   // brouillard volumétrique coupé (settings.h, volumetric_fog)
         v.push_back({"render.volumetric_fog_enabled", "false"});
         v.push_back({"render.volumetric_fog_handheld_enabled", "false"});
+    }
+    // Anticrénelage du jeu coupé (settings.h, anti_aliasing ; issue GitHub n° 22) : render.aa_allowed coupe TAA, FXAA
+    // et SMAA d'un coup (essai de Corneria du 2026-12-23 : image correcte, crénelée). Le DLSS et le FSR prennent la
+    // place de taa_resolve : quand l'un d'eux est prévu, le réglage est sans effet (dit une fois au journal).
+    if (!settings().anti_aliasing) {
+        static bool dit = false;
+        if (dlss::dlss_prevu() || fsr::prevu()) {
+            if (!dit) HLOG("cfg", "anti_aliasing = false ignored: %s replaces the game's anti-aliasing",
+                           dlss::dlss_prevu() ? "DLSS" : "FSR");
+        } else {
+            if (!dit) HLOG("cfg", "game anti-aliasing off (anti_aliasing = false: no TAA, FXAA or SMAA)");
+            v.push_back({"render.aa_allowed", "false"});
+        }
+        dit = true;
     }
     // Format plus large que 16:9 (réglage aspect_ratio) : celui de la caméra, 16:9 par défaut quelle que soit la taille de
     // l'écran (l'image serait étirée)
