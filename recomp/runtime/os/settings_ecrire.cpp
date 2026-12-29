@@ -48,6 +48,8 @@ std::vector<std::pair<std::string, std::string>> settings_lignes(const Settings&
         {"language", s.language.empty() ? "auto" : s.language},
         {"vibration", std::to_string(s.vibration)},
         {"audio_channels", s.audio_channels == 2 || s.audio_channels == 6 ? std::to_string(s.audio_channels) : "auto"},
+        {"aspect_ratio", s.aspect_x && s.aspect_y ? std::to_string(s.aspect_x) + ":" + std::to_string(s.aspect_y) : "auto"},
+        {"hud_edges", s.hud_edges ? "true" : "false"},
         {"show_fps", s.show_fps ? "true" : "false"},
         {"frame_pacing", s.frame_pacing ? "true" : "false"},
         {"volumetric_fog", s.volumetric_fog ? "true" : "false"},

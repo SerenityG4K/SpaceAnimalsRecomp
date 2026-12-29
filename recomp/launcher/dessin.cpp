@@ -890,9 +890,9 @@ void page_graphismes() {
     panneau(T("gra_titre"));
     float y = PY0 + 58;
 #ifdef _WIN32
-    const float pas = 31;   // dix réglages depuis l'anticrénelage (2026-12-23)
+    const float pas = 30;   // onze réglages avec le format et l'anticrénelage
 #else
-    const float pas = 28;   // douze sous Linux : le brouillard volumétrique (2026-11-15) et la bibliothèque FSR 4 (2026-12-01)
+    const float pas = 28;   // treize sous Linux avec le brouillard volumétrique et la bibliothèque FSR 4
 #endif
     wchar_t v[64];
     {   // carte graphique : Automatique (la carte que le jeu prendra est nommée), puis chaque carte vue par Vulkan
@@ -913,6 +913,9 @@ void page_graphismes() {
     else if (g.reglages.resolution == 2160) wcscpy(v, L"2160p (4K)");
     else swprintf(v, 64, L"%dp", g.reglages.resolution);
     selecteur(y, v, Z_RES_G, Z_RES_D);
+    y += pas;
+    libelle(y, "reg_format", "reg_format_aide");
+    selecteur(y, g.reglages.format == "auto" ? T("auto_ecran") : wide(g.reglages.format).c_str(), Z_FORMAT_G, Z_FORMAT_D);
     y += pas;
     libelle(y, "reg_hz", "reg_hz_aide");
     swprintf(v, 64, L"%d", g.reglages.hz);

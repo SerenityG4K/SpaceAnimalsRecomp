@@ -23,6 +23,7 @@
 
 #include <array>
 #include <atomic>
+#include <cmath>
 #include <map>
 #include <mutex>
 #include <unordered_map>
@@ -91,6 +92,37 @@ int display_mode() {
     return m;
 }
 
+// Format de l'image (réglage aspect_ratio). Le moteur prend la taille de l'écran (ListDisplays) comme taille de sa
+// swapchain, ramenée composante par composante à la résolution maximale du mode (QueryDisplayBufferMaxResolution, table
+// 16:9 : 1280 × 720 … 3840 × 2160). Plus large que 16:9 : l'écran virtuel a la hauteur du mode et la largeur du format
+// (3440 × 1440), vi_max_resolution ne répond plus (pas de réduction) et recomp_cvars (svc_fs.cpp) donne le format à la
+// caméra. Le moteur recrée alors lui-même ses textures de fenêtre à cette taille ; son interface garde sa taille
+// (panneaux entiers et affichage de jeu : nvn_exec.cpp, decalage_panneau et decalage_hud).
+bool wide_display(int* w, int* h) {
+    static const std::pair<int, int> wh = [] {
+        const int mode = display_mode();
+        const int dh = (int)kDisplayH[mode];
+        int dw = (int)kDisplayW[mode];
+        const Settings& s = settings();
+        double r = s.aspect_y ? (double)s.aspect_x / s.aspect_y : 0;   // 0 : auto
+        if (r > 0 && r <= 16.0 / 9 + 0.01) return std::make_pair(dw, dh);
+        int sw = 0, sh = 0;
+        gfx_screen_pixels(&sw, &sh);
+        const double ecran = sw > 0 && sh > 0 ? (double)sw / sh : 0;
+        // « 21:9 » est un nom commercial : 3440 × 1440 fait 43:18 (2,389), 2560 × 1080 64:27 (2,370), 3840 × 1600 12:5 ;
+        // 21:9 à la lettre (2,333) y laisserait des bandes. À moins de 4 % de celui de l'écran, le format est le sien.
+        if (r <= 0 || (ecran > 16.0 / 9 + 0.01 && std::fabs(r / ecran - 1) < 0.04)) r = std::min(ecran, 4.0);
+        if (r > 16.0 / 9 + 0.01) {
+            dw = (int)lround(dh * r / 2) * 2;   // largeur paire
+            HLOG("gfx", "virtual display widened: %dx%d (aspect ratio %.3f, screen %dx%d)", dw, dh, (double)dw / dh, sw, sh);
+        }
+        return std::make_pair(dw, dh);
+    }();
+    if (w) *w = wh.first;
+    if (h) *h = wh.second;
+    return wh.first != (int)kDisplayW[display_mode()];
+}
+
 void vi_list_displays(CPUState* ctx) {   // DisplayInfo (0x60 o) : nom[0x40], bool limite, i64 nb calques, i64 l, i64 h
     if (A(0) && (int32_t)A(1) > 0) {
         uint8_t* d = P<uint8_t>(A(0));
@@ -98,8 +130,10 @@ void vi_list_displays(CPUState* ctx) {   // DisplayInfo (0x60 o) : nom[0x40], bo
         memcpy(d, "Default", 8);
         d[0x40] = 1;
         *(int64_t*)(d + 0x48) = 1;
-        *(int64_t*)(d + 0x50) = kDisplayW[display_mode()];   // lu par le moteur : taille de l'écran
-        *(int64_t*)(d + 0x58) = kDisplayH[display_mode()];
+        int w = 0, h = 0;
+        wide_display(&w, &h);
+        *(int64_t*)(d + 0x50) = w;   // lu par le moteur : taille de l'écran
+        *(int64_t*)(d + 0x58) = h;
     }
     R(ctx, 1);
 }
@@ -122,6 +156,7 @@ FrameRec g_hist[16];
 uint64_t g_hist_n = 0;
 }  // namespace
 uint64_t vi_vblank_period() { return vblank_period(); }
+bool gfx_virtual_display(int* w, int* h) { return wide_display(w, h); }
 void vi_frame_displayed(uint64_t frame, uint64_t queued_tick, uint64_t shown_tick) {
     std::lock_guard<std::mutex> lk(g_hist_lk);
     g_hist[g_hist_n++ % 16] = {frame, queued_tick, shown_tick};
@@ -187,6 +222,10 @@ void vi_refresh_rate(CPUState* ctx) {   // nn::vi::RefreshRate : u32 en Hz (le m
     R(ctx, 0);
 }
 void vi_max_resolution(CPUState* ctx) {   // nn::vi::BufferMaxResolution : énumération u32 (0..3)
+    if (wide_display(nullptr, nullptr)) {   // plus large que 16:9 : aucune valeur ne convient. Échec (0xC72 : vi, non
+        R(ctx, 0xC72);                      // pris en charge) : le moteur garde la taille de l'écran, sans la réduire
+        return;
+    }
     if (A(0)) *P<uint32_t>(A(0)) = (uint32_t)display_mode();
     R(ctx, 0);
 }
@@ -538,7 +577,9 @@ NVN(nvnWindowInitialize) {   // (window, builder)
     w.active = (int32_t)b.tex.size();
     if (!b.tex.empty()) {
         Tex& t = g_tex[b.tex[0]];
-        gfx_open_window(t.b.w > 1 ? t.b.w : 1280, t.b.h > 1 ? t.b.h : 720);
+        int vw = 0, vh = 0;
+        if (wide_display(&vw, &vh)) gfx_open_window(vw, vh);   // fenêtre de l'hôte au format de l'écran virtuel
+        else gfx_open_window(t.b.w > 1 ? t.b.w : 1280, t.b.h > 1 ? t.b.h : 720);
         HLOG("nvn", "nvnWindowInitialize: %zu textures %dx%d (format %u)", b.tex.size(), t.b.w, t.b.h, t.b.format);
     }
     R(ctx, 1);

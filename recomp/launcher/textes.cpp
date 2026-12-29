@@ -121,6 +121,8 @@ const Texte TEXTES[] = {
     {"reg_res", L"Résolution", L"Resolution"},
     {"auto_ecran", L"Auto (écran)", L"Auto (screen)"},
     {"reg_res_aide", L"Auto : celle de votre écran", L"Auto: your screen's"},
+    {"reg_format", L"Format de l'image", L"Aspect ratio"},
+    {"reg_format_aide", L"plus large : expérimental", L"wider: experimental"},
     {"reg_hz", L"Images par s.", L"Frames per s."},
     {"reg_hz_aide", L"90 à 165 : pas encore stables", L"90 to 165: not yet stable"},
     {"reg_natif", L"Rendu 3D", L"3D rendering"},
